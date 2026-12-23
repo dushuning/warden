@@ -7,6 +7,7 @@
     "start": "cargo run --release -- serve",
     "package:app:macos": "node scripts/package-app-macos.mjs",
     "package:app:windows": "node scripts/package-app-windows.mjs",
+    "package:app:linux": "node scripts/package-app-linux.mjs",
     "build:backend": "cargo build --release",
     "version:set": "node scripts/set-version.mjs",
     "version:check": "node scripts/set-version.mjs --check",

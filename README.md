@@ -145,6 +145,14 @@ npm run package:app:windows
 
 需要 x64 Windows 10/11、Rust（MSVC 工具链）、Node 22.13+、NASM、Strawberry Perl（从源码编 OpenSSL 用）；生成安装程序还需要 Inno Setup 6。安装程序只为当前用户安装、不需要管理员权限，卸载时保留数据目录。**没有代码签名**，首次运行要在 SmartScreen 里点“仍要运行”。
 
+**Linux（x64，实验性）**
+
+```bash
+npm run package:app:linux
+```
+
+需要 x64 Linux、Rust 工具链、Node 22.13+，以及 Tauri 依赖的系统库（Debian / Ubuntu 上的包名见 `.github/workflows/release.yml` 里 linux 任务的 `apt-get install` 一行）。输出在 `dist/`：界面程序的 `.deb` 和单独的命令行网关压缩包。界面没有在真实的 Linux 桌面上验证过。
+
 Windows 与 macOS 的差别：没有钥匙串解锁和自动锁定；跳板隧道改用短暂的回环监听口（独占、只接受网关本进程的连接）。
 
 ## 关于开发方式
