@@ -45,8 +45,16 @@ const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 const run = (command, args, cwd = ROOT) => execFileSync(command, args, { cwd, stdio: 'inherit' });
 // Windows 上 npm 是 .cmd，要经 shell 才能运行；参数都是固定的字面量。
 const npm = (args, cwd) => execFileSync('npm', args, { cwd, stdio: 'inherit', shell: true });
+// 不把外层的 PSModulePath 传给它：从 PowerShell 7 里启动时（GitHub Actions 的默认 shell 就是），这个变量指向
+// 7 的模块目录，系统自带的 Windows PowerShell 5.1 会因此加载不了自己的安全模块，核对数字签名的命令就找不到。
+// 去掉之后 5.1 用它自己的默认值。
+const powershellEnv = (extra) => {
+    const env = { ...process.env, ...extra };
+    for (const name of Object.keys(env)) if (name.toLowerCase() === 'psmodulepath') delete env[name];
+    return env;
+};
 const powershell = (script, env = {}) => execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
-    { encoding: 'utf8', env: { ...process.env, ...env }, maxBuffer: MAX_CAPTURE_BYTES });
+    { encoding: 'utf8', env: powershellEnv(env), maxBuffer: MAX_CAPTURE_BYTES });
 const checksum = (file) => {
     const sha256 = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
     fs.writeFileSync(`${file}.sha256`, `${sha256}  ${path.basename(file)}\n`);
