@@ -88,7 +88,7 @@ AI 工具通过 MCP（AI 工具调用外部功能的通用协议）接入；不�
 |---|---|
 | macOS（Apple Silicon，14 及以上） | `.dmg` |
 | Windows 10 / 11（x64） | `-setup.exe` |
-| Linux（x64） | `.deb` 或 `.AppImage`，**实验性**：界面还没有在真实的 Linux 桌面上验证过 |
+| Linux（x64） | `.deb`（Debian / Ubuntu 系），**实验性**：界面还没有在真实的 Linux 桌面上验证过 |
 
 安装包没有签名：macOS 的包没有经过 Apple 公证，Windows 的包没有代码签名，首次打开会被系统拦截，需要手动允许。每个文件旁边有 `.sha256` 可以核对。
 

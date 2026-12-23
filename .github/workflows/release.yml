@@ -97,17 +97,18 @@ jobs:
       - run: npm test
         working-directory: app
       # 命令行网关和界面程序装在同一个目录（/usr/bin）：界面程序按“同目录”找它。
+      # 只出 deb，不出 AppImage：AppImage 要把 WebKitGTK 和 GTK 整套带上，一个文件 90 MB（deb 是 23 MB），
+      # 界面又没有在真实桌面上验证过，不值得多维护一个包。其他发行版用下面的命令行网关或自行编译。
       - name: Build desktop bundles
         working-directory: app
         run: >
-          npx tauri build --bundles deb,appimage --config
+          npx tauri build --bundles deb --config
           '{"productName":"Warden","identifier":"dev.local.warden","bundle":{"linux":{"deb":{"files":{"/usr/bin/warden-gateway":"../../target/release/warden-gateway"}}}}}'
       - name: Collect packages
         run: |
           version=$(node -p "require('./app/package.json').version")
           mkdir -p dist
           cp target/release/bundle/deb/*.deb "dist/Warden-${version}-linux-x64-experimental.deb"
-          cp target/release/bundle/appimage/*.AppImage "dist/Warden-${version}-linux-x64-experimental.AppImage"
           tar -C target/release -czf "dist/warden-gateway-${version}-linux-x64.tar.gz" warden-gateway
           cd dist && for f in *; do sha256sum "$f" > "$f.sha256"; done
       - uses: actions/upload-artifact@v4
