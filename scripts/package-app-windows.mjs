@@ -17,7 +17,7 @@ const SHELL_EXE = 'warden-app.exe';
 const GATEWAY_EXE = 'warden-gateway.exe';
 // 界面程序按“同目录下的 warden-gateway.exe”找命令行网关，所以两个程序必须放在一起。
 const APP_EXE = `${PRODUCT_NAME}.exe`;
-const RELEASE = `Warden-${metadata.version}-windows-x64-trial`;
+const RELEASE = `Warden-${metadata.version}-windows-x64`;
 const SETUP_NAME = `Warden-${metadata.version}-windows-x64-setup`;
 const OUTPUT = path.join(ROOT, 'dist');
 const ARCHIVE = path.join(OUTPUT, `${RELEASE}.zip`);
@@ -94,7 +94,7 @@ async function webview2Bootstrapper() {
 }
 
 if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('此构建脚本需要 x64 Windows');
-for (const file of [ARCHIVE, SETUP]) if (fs.existsSync(file)) throw new Error(`试用包已存在，请先移到 dist/archive 或提高版本号：${file}`);
+for (const file of [ARCHIVE, SETUP]) if (fs.existsSync(file)) throw new Error(`安装包已存在，请先移到 dist/archive 或提高版本号：${file}`);
 const iscc = findInnoSetup();
 const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-package-'));
 

@@ -1,0 +1,132 @@
+name: Release
+# 打安装包。两种触发方式：
+# - 推送 v 开头的标签（如 v1.1.0）：三个平台各打一份，传到一个“草稿”发布里，人工检查后再点发布。
+# - 在 Actions 页面手动运行：只打包并留作构建产物，不创建发布，用来在发版前试一遍。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
+      - run: npm ci
+        working-directory: app
+      # 脚本内部会先跑类型检查和界面测试，再构建、签名（本地 ad-hoc 签名，没有公证）、出 ZIP 和 DMG。
+      - run: npm run package:app:macos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            dist/*.zip
+            dist/*.dmg
+            dist/*.sha256
+          if-no-files-found: error
+  windows:
+    runs-on: windows-latest
+    # 没有缓存时要从源码编两遍 OpenSSL 加全部依赖，见 check.yml 里的说明。
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # 安装程序用 Inno Setup 生成；没有它脚本只出压缩包。
+      - run: choco install innosetup -y --no-progress
+      - run: npm ci
+      - run: npm ci
+        working-directory: app
+      - run: npm run package:app:windows
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            dist/*.exe
+            dist/*.sha256
+          if-no-files-found: error
+  # 实验性：Linux 上能编译、网关的测试能过，但桌面界面没有在真实的 Linux 桌面上验证过。
+  # 这个任务失败不影响另外两个平台出包。
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Tauri 在 Linux 上依赖系统的 WebKitGTK；托盘图标依赖 appindicator。
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - run: npm ci
+      - run: cargo build --release --locked
+      # 网关的单元测试在 Linux 上也跑一遍：platform/unix.rs 里有只在 Linux 上编译的分支。
+      - run: cargo test --locked
+      - run: npm ci
+        working-directory: app
+      - run: npm run check
+        working-directory: app
+      - run: npm test
+        working-directory: app
+      # 命令行网关和界面程序装在同一个目录（/usr/bin）：界面程序按“同目录”找它。
+      - name: Build desktop bundles
+        working-directory: app
+        run: >
+          npx tauri build --bundles deb,appimage --config
+          '{"productName":"Warden","identifier":"dev.local.warden","bundle":{"linux":{"deb":{"files":{"/usr/bin/warden-gateway":"../../target/release/warden-gateway"}}}}}'
+      - name: Collect packages
+        run: |
+          version=$(node -p "require('./app/package.json').version")
+          mkdir -p dist
+          cp target/release/bundle/deb/*.deb "dist/Warden-${version}-linux-x64-experimental.deb"
+          cp target/release/bundle/appimage/*.AppImage "dist/Warden-${version}-linux-x64-experimental.AppImage"
+          tar -C target/release -czf "dist/warden-gateway-${version}-linux-x64.tar.gz" warden-gateway
+          cd dist && for f in *; do sha256sum "$f" > "$f.sha256"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+          if-no-files-found: error
+  publish:
+    # 只在打标签时创建发布；建成草稿，检查过安装包再手动点发布。
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" packages/* --repo "$GITHUB_REPOSITORY" --draft --title "Warden ${GITHUB_REF_NAME#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

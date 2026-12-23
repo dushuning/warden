@@ -15,7 +15,7 @@ const PRODUCT_NAME = 'Warden';
 const IDENTIFIER = 'dev.local.warden';
 const GATEWAY = 'warden-gateway';
 const MINIMUM_MACOS = '14.0';
-const RELEASE = `Warden-${metadata.version}-macos-arm64-trial`;
+const RELEASE = `Warden-${metadata.version}-macos-arm64`;
 const OUTPUT = path.join(ROOT, 'dist');
 const ARCHIVE = path.join(OUTPUT, `${RELEASE}.zip`);
 const IMAGE = path.join(OUTPUT, `${RELEASE}.dmg`);
@@ -29,7 +29,7 @@ const checksum = (file) => {
 };
 
 if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('此构建脚本需要 Apple Silicon Mac');
-for (const file of [ARCHIVE, IMAGE]) if (fs.existsSync(file)) throw new Error(`试用包已存在，请先移到 dist/archive 或提高版本号：${file}`);
+for (const file of [ARCHIVE, IMAGE]) if (fs.existsSync(file)) throw new Error(`安装包已存在，请先移到 dist/archive 或提高版本号：${file}`);
 const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-package-'));
 
 try {
