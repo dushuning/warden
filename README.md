@@ -4,7 +4,7 @@
 
 Warden 是装在你自己电脑上的一个网关程序。数据库和服务器的账号密码只交给 Warden，加密存在本机；AI 工具只拿到一个令牌，通过 Warden 去访问。Warden 按每条连接的设置放行或拒绝，并记录每一次访问。
 
-支持 Claude Code、Cursor、Codex、VS Code，运行在 macOS 和 Windows 上。
+支持 Claude Code、Cursor、Codex、VS Code，运行在 macOS 和 Windows 上，Linux 版是实验性的。
 
 <p align="center">
   <img src="docs/screenshots/connections.png" width="760" alt="连接列表：每条连接的地址、环境标记、权限和可访问的令牌数" />
@@ -80,6 +80,18 @@ AI 工具通过 MCP（AI 工具调用外部功能的通用协议）接入；不�
 
 各类连接的权限细节见 [连接类型说明](docs/连接类型说明.md)。发现安全问题请按 [SECURITY.md](SECURITY.md) 报告。
 
+## 安装
+
+安装包在 [Releases](https://github.com/dushuning/warden/releases) 页面。
+
+| 系统 | 下载 |
+|---|---|
+| macOS（Apple Silicon，14 及以上） | `.dmg` |
+| Windows 10 / 11（x64） | `-setup.exe` |
+| Linux（x64） | `.deb` 或 `.AppImage`，**实验性**：界面还没有在真实的 Linux 桌面上验证过 |
+
+安装包没有签名：macOS 的包没有经过 Apple 公证，Windows 的包没有代码签名，首次打开会被系统拦截，需要手动允许。每个文件旁边有 `.sha256` 可以核对。
+
 ## 从源码运行
 
 需要 Rust 工具链和 Node 22.13+。
@@ -114,6 +126,8 @@ claude mcp add --scope user --transport http warden http://127.0.0.1:7788/mcp --
 不支持 MCP 的工具用命令行：`WARDEN_TOKEN=<令牌> target/release/warden-gateway sql <连接名> "<SQL>"`。
 
 ## 打包
+
+推送 `v` 开头的标签时，GitHub Actions 会在三个平台上各打一份包，传到草稿发布里（见 `.github/workflows/release.yml`）。下面是在本机打包的方式。
 
 **macOS（Apple Silicon）**
 
