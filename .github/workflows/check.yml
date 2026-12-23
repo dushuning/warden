@@ -1,0 +1,103 @@
+name: Checks
+# 检查比较耗时（macOS 和 Windows 各要完整编译一遍），所以只在真正需要时跑：
+# - 推到 master（合并之后）和提了合并请求时；功能分支上的每次推送不跑，本机提交前已经跑过同样的检查。
+# - 只改文档的提交不跑：文档不影响编译和测试。
+# - 需要时可以在 Actions 页面手动运行（比如想在合并前先看一眼 Windows 能不能编译）。
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  workflow_dispatch:
+# 同一个分支上接连推送时，只保留最新的一次：前一次还没跑完就取消，不为过时的提交花时间。
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # Both integration suites own port 7799 and must run sequentially.
+      - run: npm run test:backend
+  app:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      # The shell embeds the built pages at compile time, so they must exist before clippy.
+      - run: npx vite build
+      - run: cargo clippy --locked -p warden-app --all-targets -- -D warnings
+      - run: cargo test --locked -p warden-app
+      # Starts the embedded gateway on 7799 with a temporary vault and drives it through the
+      # same forwarding function the pages use.
+      - run: npm run test:smoke
+  # 两个平台各有只在自己那边才编译的代码（platform/unix.rs、platform/windows.rs、界面壳的平台分支），
+  # 只在 macOS 上检查的话，Windows 上编译不过要等人手动拉下来才发现。
+  windows:
+    runs-on: windows-latest
+    # 没有缓存时（缓存只在任务成功后保存，所以第一次、以及每次改了依赖之后）要从源码编两遍
+    # OpenSSL 加全部依赖：2026-12-02 实测到界面壳的 clippy 时已经 45 分钟，被原来的上限掐掉，
+    # 缓存也就一直存不下来。有缓存之后远用不到这么久。
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: npm run test:backend
+      - run: npm ci
+        working-directory: app
+      - run: npm run check
+        working-directory: app
+      - run: npm test
+        working-directory: app
+      - run: npx vite build
+        working-directory: app
+      - run: cargo clippy --locked -p warden-app --all-targets -- -D warnings
+      - run: npm run test:smoke
+        working-directory: app

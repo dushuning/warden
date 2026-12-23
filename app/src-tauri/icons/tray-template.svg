@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="72" height="72" viewBox="16 12 96 96" fill="none">
+  <!-- 菜单栏用的单色版：与品牌标识同样的盾牌、W 和通行节点，去掉底色。只有黑色和透明，系统按深浅色自动着色。 -->
+  <path d="M54 25 35 33v29c0 19 12 32 29 41 17-9 29-22 29-41V33l-19-8" stroke="black" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="m45 48 8 29 11-15 11 15 8-29" stroke="black" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="64" cy="23" r="5.5" fill="black"/>
+</svg>

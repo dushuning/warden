@@ -1,0 +1,79 @@
+[package]
+name = "warden-core"
+version = "1.1.0"
+edition = "2024"
+publish = false
+
+# 界面壳把网关直接链接进自己的进程，所以两者共用一个锁文件：界面里跑的网关依赖版本
+# 与这里测试过的完全一致。日常的 build / test / clippy 仍只针对网关（default-members）。
+[workspace]
+members = [".", "app/src-tauri"]
+default-members = ["."]
+
+[lib]
+path = "rust/src/lib.rs"
+
+[[bin]]
+name = "warden-gateway"
+path = "rust/src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = "0.4"
+libc = "0.2"
+# native-tls：与 PostgreSQL、HTTP 类连接用同一套系统 TLS 和系统信任库，不另带一套证书根。
+mysql = { version = "26", default-features = false, features = ["minimal-rust", "native-tls"] }
+openssl = { version = "0.10", features = ["vendored"] }
+rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ssh2 = "0.9"
+tiny_http = "0.12"
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+regex = "1"
+sqlparser = { version = "0.63", features = ["visitor"] }
+url = "2"
+toml_edit = "0.23"
+json5 = "0.4"
+tokio-postgres = "0.7"
+tokio = { version = "1", features = ["rt", "net", "time"] }
+futures-util = "0.3"
+mongodb = "3"
+# SQL Server（TDS 协议）。TLS 用 rustls：系统的 TLS 实现在 macOS 上连 SQL Server 握手失败（实测，见《开发记录》2026-11-20），
+# rustls 读的同样是系统信任库。不开 Windows 集成认证（winauth），只支持账号密码。
+tiberius = { version = "0.12", default-features = false, features = ["tds73", "rustls", "chrono"] }
+# tiberius 要的是 futures 的读写接口，这里把 tokio 的流（含跳板隧道）转给它。
+tokio-util = { version = "0.7", features = ["compat"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
+postgres-native-tls = "0.5"
+native-tls = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Windows 上 libssh2 默认用系统加密库，不能从内存加载私钥；改用已随网关编译的 OpenSSL，
+# 私钥才可以像 macOS 上一样只从保险箱进内存、不落盘。
+ssh2 = { version = "0.9", features = ["openssl-on-win32"] }
+# Win32 接口：访问控制、控制台回显、跳板隧道的回环通道。
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# 把应用图标编进 Windows 的可执行文件（用 Windows SDK 的资源编译器）。
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "主窗口只调用本程序自己的命令，另加逐条列出的系统能力：拖动窗口和双击标题区缩放（内容区自己画标题栏）、设置窗口的深浅色（手动指定外观时让系统材质跟着变）、新建并弹出原生菜单及释放菜单资源、系统的文件选择框和保存框（只把用户选中的路径交给页面，不读文件内容）、开发版里切换调试工具。不用 core:default：它还带着托盘、按路径读图片、路径解析、事件、窗口查询等页面用不到的命令。不开放文件读写、进程、网络等能力。",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-set-theme",
+    "core:menu:allow-new",
+    "core:menu:allow-popup",
+    "core:resources:allow-close",
+    "core:webview:allow-internal-toggle-devtools",
+    "dialog:allow-open",
+    "dialog:allow-save"
+  ]
+}

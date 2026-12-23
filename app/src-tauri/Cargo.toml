@@ -1,0 +1,26 @@
+[package]
+name = "warden-app"
+version = "1.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "warden-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# 网关直接链接进界面程序，在同一进程里运行：界面和网关同生同灭，不需要启动器和父进程监视。
+warden-core = { path = "../.." }
+# macos-private-api：macOS 上的透明窗口需要它（侧栏毛玻璃）；其他平台不受影响。
+# Tauri 的构建脚本要求这里的特性与配置里的 macOSPrivateApi 一致，且不分平台地检查，
+# 所以开关写在公共的 tauri.conf.json 里（只写在 tauri.macos.conf.json 的话 Windows 上编译不过）。
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+tauri-plugin-single-instance = "2"
+# 网关已经依赖 reqwest；这里只用它把管理接口请求转发到本机回环口。
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri-plugin-dialog = "2"

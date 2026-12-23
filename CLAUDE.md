@@ -1,0 +1,60 @@
+# Warden
+
+本机 AI 访问网关：替本机的 AI 工具加密保管数据库、Redis、Linux 服务器等连接的凭据。AI 只拿令牌，经网关访问；网关按连接和令牌的权限放行或拒绝，并审计每一次访问。个人项目。
+
+## 开工前先读
+
+- `docs/连接类型说明.md`：各类连接的权限语义（只读、SSH 三种模式、管道、sudo、路径限制、拒绝提示等）。
+- `docs/测试说明.md`：测试入口和隔离规则。
+- `README.md` 的“它防什么，不防什么”：已经定下的安全边界，不要推翻。
+- 代码注释里提到的《开发记录》是公开之前的内部开发日志，不在这个仓库里；相关的结论已经写在注释本身和上面几份文档里。
+
+## 结构
+
+- `rust/src/`：网关 `warden-core`（库）和 `warden-gateway`（命令行程序）：HTTP 管理接口 + MCP + 命令行。操作系统差异集中在 `platform.rs`（`platform/unix.rs`、`platform/windows.rs`）；新的平台差异放进去，不在别的模块各写 `cfg`。现有的例外：连接器里“驱动怎么进隧道”的几处（`connectors.rs`、`data_connectors.rs`）、各 AI 工具的配置路径（`integrations.rs`）、ssh 配置的位置（`ssh_config.rs`）。
+  - `server.rs` 路由、授权、审计落账；`policy.rs` 权限判定；`connectors.rs` / `data_connectors.rs` 各类连接的执行；`vault.rs` 加密保险箱；`audit.rs` 审计库；`integrations.rs` 写 AI 工具的配置；`ssh_config.rs` 解析本机 ssh 配置；`keychain.rs`、`service.rs`、`maintenance.rs` 是平台相关部分。
+- `app/`：桌面界面（Tauri + SolidJS）。
+  - `app/src-tauri`：界面壳。托盘、窗口生命周期、单实例；**网关在它的进程里运行**，页面经它转发管理接口（页面不直接请求网关）。
+  - `app/src`：页面。`screens/` 页面，`ui/` 样式件，`lib/` 状态、接口、文案和纯逻辑；平台差异集中在 `lib/platform.ts`。连接、令牌、审计三页各分成界面（`screens/Xxx.tsx`）和状态与操作（`screens/xxx/model.ts`），连接页的弹窗也在 `screens/connections/` 下。`lib/reactive.ts` 和 `ui/View.tsx` 是页面写法的基础（信号、容器、函数子元素的隔离），改之前先读文件头的说明。
+  - `app/tests`：vitest 测试；`fakeGateway.ts`、`harness.ts`、`nsh.ts` 是替身和操作助手。
+- `scripts/`：打包脚本和后端集成测试（Node 只用于这些，不是运行时）。
+
+## 必须遵守
+
+- **一律用中文回答**，文档和提交信息也用中文。
+- **测试只用端口 7799 和临时数据目录**，绝不能碰 7788 上用户真实的网关和保险箱。手动起测试网关：
+  `WARDEN_HOME=<临时目录> WARDEN_KEYCHAIN_MODE=disabled WARDEN_CLIENT_HOME=<临时目录>/ai-clients target/release/warden-gateway serve 7799`
+  设置 `WARDEN_CLIENT_HOME` 是为了不改写本机真实的 AI 工具配置。
+- **安全边界不能退让**：AI 永远拿不到任何凭据（密码、私钥、令牌原文）；凭据不进日志、审计和错误信息；授权检查在执行前，审计先落账再执行。涉及这些的改动要说明新的保证是什么。
+- **提交信息格式**：`type(scope): 中文描述`，空一行写正文，最后一行 `Commit-By: AI`。功能改动按模块拆开提交。
+- 界面风格：按 macOS 系统自带软件的规范，克制、原生；颜色只用系统语义色，状态色只用于状态。具体规则（颜色、字号、样式件、动效、平台差异）见 `DESIGN.md`，改界面前先读。文案集中在 `app/src/lib/messages.ts`，不要在组件里写死显示文字。
+- 代码约定：不重复实现；数字和字面量要有名字；函数和关键逻辑的注释写“为什么”而不是“做了什么”；不随意加依赖。
+- 每做完一项，在 `CHANGELOG.md` 里记一条：做了什么、为什么这样定。
+
+## 常用命令
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+npm run test:backend            # Rust 单测 + 构建 release + 两套协议集成测试（占用 7799，不能并行）
+npm run version:set -- 1.2.0    # 发版时改版本号：十一个文件里的十四处一起改；npm run version:check 只核对是否一致
+```
+
+界面（在 `app/` 目录下运行；开发和手动运行一律经 `scripts/isolated.mjs`，它固定用 7799 和临时数据目录）：
+
+```sh
+npm run check                   # 类型检查
+npm test                        # 组件与逻辑测试（假网关，不起真实网关）
+npm run dev                     # 开发运行（隔离环境）
+npm run test:smoke              # 真实网关冒烟：进程内网关 + 界面用的转发函数（占用 7799）
+npx tauri build --bundles app   # 开发用的包（名字是 Warden Next，与已安装的正式版并存）
+npm run package:app:macos       # 在仓库根运行：正式试用包（Warden.app 的 ZIP 和 DMG，输出到 dist/）
+npm run package:app:windows     # 在仓库根运行（Windows）：单文件安装程序和压缩包，输出到 dist/；需要 Inno Setup 6
+cargo clippy --locked -p warden-app --all-targets -- -D warnings   # 界面壳（在仓库根运行）
+```
+
+## 用户已明确不做的事
+
+备份恢复、应用内更新（在 App 里检查并点击更新）、拒绝事件的系统通知、批量测试连接、独立审批收件箱、把 SSH 首次信任改成人工确认。除非用户重新提出，不要主动加。
+
+2026-11-11 起有两项从“不做”改为“要做”，均已实现：系统托盘（点 × 缩到托盘，界面和网关同生同灭）；Windows 安装包覆盖升级时自动关闭旧版并重新打开。macOS 的升级仍由用户手动退出后安装。

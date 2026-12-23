@@ -1,0 +1,283 @@
+/* 样式入口。类名写法沿用 NSH 版界面（Tailwind），迁移页面时配色、字号、间距、圆角可以原样照搬。 */
+@import "tailwindcss";
+
+/* dark: 认根元素上的 data-theme，而不是直接认系统外观：设置页可以手动指定浅色或深色。 */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+/* NSH 的 selected: 状态变体：这里由控件自己标 data-selected。 */
+@custom-variant selected (&:where([data-selected]));
+
+/* 主题 token：取值与 NSH 的默认主题一致（中性灰），名字照旧，页面里的 bg-background、
+   text-muted-foreground 等类名不用改。 */
+:root {
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0 0);
+  --muted: oklch(0.97 0 0);
+  /* 比 NSH 默认主题的 0.556 深一点：说明文字多在浅灰的窗口底和侧栏上，原值在那里对比度不到 4.5。 */
+  --muted-foreground: oklch(0.52 0 0);
+  --border: oklch(0.922 0 0);
+}
+[data-theme="dark"] {
+  --background: oklch(0.145 0 0);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.205 0 0);
+  --card-foreground: oklch(0.985 0 0);
+  --popover: oklch(0.269 0 0);
+  --popover-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.269 0 0);
+  --muted-foreground: oklch(0.708 0 0);
+  --border: oklch(1 0 0 / 0.1);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  /* NSH 的文字行高约为字号的 1.2 倍（对照原界面截图量出），字号类不另带行高；
+     需要更松的地方页面里已经显式写了 leading-*。 */
+  --text-xs--line-height: 1.2;
+  --text-sm--line-height: 1.2;
+  --text-base--line-height: 1.2;
+  --text-lg--line-height: 1.2;
+  --text-xl--line-height: 1.2;
+  --text-2xl--line-height: 1.2;
+  /* 系统界面字体：macOS 是 SF 加苹方，Windows 是 Segoe UI 加微软雅黑。 */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI",
+    sans-serif;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  html {
+    color-scheme: light;
+  }
+  html[data-theme="dark"] {
+    color-scheme: dark;
+  }
+  body {
+    background: var(--background);
+    color: var(--foreground);
+    line-height: 1.2;
+    /* 原生软件里界面文字不能被拖选，也没有网页的橡皮筋滚动；输入框单独放开。 */
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: default;
+    overscroll-behavior: none;
+    overflow: hidden;
+  }
+  /* 滚动条用细的、不带底色的样式：macOS 本来就是浮动滚动条，这一条主要让 Windows 上不出现粗灰条。 */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklab, var(--foreground) 25%, transparent) transparent;
+  }
+  input,
+  textarea {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  button {
+    cursor: default;
+  }
+  /* View：NSH 的容器默认是纵向弹性布局，页面的类名都按这个前提写的。 */
+  #root,
+  .v {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+  /* 可拖动窗口的区域：点在里面的文字和图标上也要能拖。
+     标了 data-drag-self 的区域里有输入框和按钮，只有点在区域本身（空白处）才拖。 */
+  [data-tauri-drag-region]:not([data-drag-self]) * {
+    pointer-events: none;
+  }
+}
+
+/* ---------- 键盘焦点 ----------
+   按钮、开关、下拉这类控件用键盘走到时画一圈强调色的环（和系统“键盘导航”的焦点环一样）；
+   用鼠标点不出现。输入框的焦点样式是蓝色描边加光晕，由 Input 自己画，不在这里。
+   这段不放进 @layer：控件类名里的 outline-none 在 utilities 层，分层的规则压不过它。 */
+:root {
+  --focus-ring: #007aff80;
+}
+[data-theme="dark"] {
+  --focus-ring: #0a84ff99;
+}
+button:focus-visible,
+[role="option"]:focus-visible,
+span:has(> input[type="checkbox"]:focus-visible) {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+/* 整块可点的行（列表行、单选行）：环画在里面。它们贴着卡片的边，卡片又裁掉溢出的内容，
+   画在外面的环会被裁掉一半。 */
+div[role="button"]:focus-visible,
+div[role="radio"]:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: -3px;
+}
+
+/* ---------- 动效 ----------
+   只用系统软件里本来就有的那几种：出现时的淡入和轻微位移、状态切换的过渡。时长短、幅度小，
+   用来交代“东西从哪来”，不做装饰。系统开了“减弱动态效果”时全部关掉。 */
+:root {
+  --motion-fast: 120ms;
+  --motion-base: 180ms;
+  --motion-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(6px);
+  }
+}
+@keyframes popup-in {
+  from {
+    opacity: 0;
+    transform: scale(0.98) translateY(-3px);
+  }
+}
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+@keyframes page-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+/* 输错主密码时输入框左右轻晃，和系统登录界面一样。 */
+@keyframes shake {
+  20% {
+    transform: translateX(-6px);
+  }
+  40% {
+    transform: translateX(5px);
+  }
+  60% {
+    transform: translateX(-3px);
+  }
+  80% {
+    transform: translateX(2px);
+  }
+}
+/* 未读数变化时角标轻弹一下，提示“这里有新东西”。 */
+@keyframes pop {
+  40% {
+    transform: scale(1.18);
+  }
+}
+/* 网关在线的小圆点缓慢呼吸：表示它是活的状态，不是一张静态图。 */
+@keyframes breathe {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+/* 锁屏上的标识：整体轻轻落位，盾牌和 W 描画出来，通行节点随后亮起并缓慢呼吸。 */
+@keyframes mark-in {
+  from {
+    opacity: 0;
+    transform: scale(0.9);
+  }
+}
+@keyframes draw {
+  from {
+    stroke-dashoffset: var(--draw-length);
+  }
+}
+@keyframes node-glow {
+  50% {
+    opacity: 0.55;
+    transform: scale(0.82);
+  }
+}
+
+@layer components {
+  .anim-mark {
+    animation: mark-in 320ms var(--motion-ease);
+  }
+  .anim-draw {
+    stroke-dasharray: var(--draw-length);
+    animation: draw 620ms var(--motion-ease) both;
+  }
+  .anim-node {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation:
+      fade-in 300ms ease 520ms both,
+      node-glow 3.2s ease-in-out 900ms infinite;
+  }
+  .anim-fade {
+    animation: fade-in var(--motion-base) var(--motion-ease);
+  }
+  .anim-dialog {
+    animation: dialog-in var(--motion-base) var(--motion-ease);
+  }
+  .anim-popup {
+    animation: popup-in var(--motion-fast) var(--motion-ease);
+    transform-origin: top;
+  }
+  .anim-toast {
+    animation: toast-in var(--motion-base) var(--motion-ease);
+  }
+  .anim-page {
+    animation: page-in var(--motion-base) var(--motion-ease);
+  }
+  .anim-shake {
+    animation: shake 360ms ease-in-out;
+  }
+  .anim-pop {
+    animation: pop 320ms var(--motion-ease);
+  }
+  .anim-breathe {
+    animation: breathe 2.8s ease-in-out infinite;
+  }
+  /* 悬停、按下、选中的颜色变化带一点过渡，不再是硬切。 */
+  .motion-colors {
+    transition:
+      background-color var(--motion-fast) ease,
+      border-color var(--motion-fast) ease,
+      opacity var(--motion-fast) ease,
+      box-shadow var(--motion-fast) ease;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* ---------- macOS 侧栏毛玻璃 ----------
+   窗口本身透明、后面垫系统的侧栏材质：侧栏用半透明底透出材质，内容区仍是不透明的。
+   只在 macOS 上启用（由启动脚本在根元素上标 data-platform）；其他平台窗口不透明，侧栏照常用实色。 */
+html[data-platform="mac"],
+html[data-platform="mac"] body {
+  background: transparent;
+}

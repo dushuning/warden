@@ -1,0 +1,4157 @@
+//! HTTP/MCP share the same authorization path; the mutex protects vault mutations, never remote I/O.
+use crate::{audit::Audit, connectors, now, policy, settings::Settings, text, vault::Vault};
+use anyhow::{Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Read,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tiny_http::{Header, Request, Response, StatusCode};
+const SECRET_FIELDS: &[&str] = &["password", "privateKey", "passphrase"];
+const EDITABLE_FIELDS: &[&str] = &[
+    "name",
+    "type",
+    "host",
+    "port",
+    "username",
+    "database",
+    "tls",
+    "filePath",
+    "authDatabase",
+    "readonly",
+    "maskSecrets",
+    WRITE_APPROVAL_FIELD,
+    GROUP_FIELD,
+    "timeoutSecs",
+    "description",
+    "environment",
+    "via",
+    "commandAllowlist",
+    "sshPolicy",
+    "deniedPaths",
+    "sudoServices",
+    "allowSudo",
+    "configPaths",
+    "basePath",
+    "authHeader",
+    "httpPaths",
+    crate::sql_rules::DENIED_TABLES,
+    crate::sql_rules::DENIED_COLUMNS,
+    "password",
+    "privateKey",
+    "passphrase",
+];
+/// Fields that decide where a connection's saved secrets are sent, and over what channel.
+const DESTINATION_FIELDS: &[&str] = &["type", "host", "port", "via", "tls"];
+/// Body field carrying the master password that confirms such a change.
+const MOVE_CONFIRMATION_FIELD: &str = "masterPassword";
+/// Lets the desktop UI tell "ask for the master password" apart from an ordinary rejection.
+const MASTER_REQUIRED_CODE: &str = "master_required";
+/// The confirmation was given but did not verify; the UI keeps its prompt open on this one and
+/// treats every other failure as belonging to the save or test itself.
+const MASTER_REJECTED_CODE: &str = "master_rejected";
+/// Error code of a request refused only because the vault is locked.
+const LOCKED_CODE: &str = "locked";
+const HTTP_WORKERS: usize = 8;
+const MAX_FAILURES: u32 = 5;
+const KEYCHAIN_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const BLOCK_DURATION: Duration = Duration::from_secs(5 * 60);
+const HANDOVER_DELAY: Duration = Duration::from_millis(300);
+/// 自动锁定检查间隔：锁屏后最多几秒内锁定。
+const MAINTENANCE_TICK: Duration = Duration::from_secs(3);
+/// 审计清理间隔（按清醒时间计）；日志在每次维护检查时按大小轮转。
+const UPKEEP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const LOG_KEEP: usize = 2;
+const MAX_TOKEN_DAYS: u64 = 3650;
+/// 任务规则随 MCP 握手下发：Claude Code 等会把服务器 instructions 放进上下文，比只靠参数描述可靠。
+const MCP_INSTRUCTIONS: &str = "工具返回 policy_denied、out_of_scope 等拒绝时，表示权限限制而不是命令写错：请阅读返回的 hint，换一种允许的方式继续（例如拆成多条命令、改用查询语句或允许的命令），或向用户说明需要调整权限；不要原样重试。每次调用 Warden 工具都请带上 task_id 和 task。按用户要达成的目标归组，而不是按操作步骤或文本相似度。task_id 由你生成（如 t_ 加随机后缀），同一目标下的连接发现、跨连接或跨工具查询、诊断、修改、失败重试、方案调整和结果验证都沿用同一个 id，不因换连接、换工具、进入下一阶段或用户继续追问而换 id。只有用户提出可独立交付的新目标，或已结束后另行发起一项独立工作时才新建；不同目标即使使用相同连接或相似 SQL 也不要共用 id。并行处理不同目标时分别保留各自 id，恢复处理原目标时复用其 id。归属不明确时先结合用户上下文判断，不能仅凭时间间隔或措辞变化拆分，也不要把整个对话窗口一律归为一个需求。task 用一句话概括用户目标（60 字内），例如“排查订单重复原因”，不要写成“查询 orders 表”；理解变化时只更新 task，沿用 task_id，审计会显示最新描述。例如为排查订单重复依次查 MySQL、Redis、SSH 日志，再修复和验证，均属同一需求；另行统计本月销售额则应新建 id。这两个字段是 AI 自述，仅用于审计归组，不是客户端会话 id，不影响权限或审批。";
+const TASK_ID_DESCRIPTION: &str = "按用户目标生成的任务 id（如 t_ 加随机后缀）。同一目标下的查询、跨工具/连接、诊断、修改、重试、方案调整、验证和继续追问均复用；独立的新目标才新建。并行目标分别保留 id，恢复原目标时复用。不能仅按时间或文字相似度归组，也不要整个会话共用一个 id。只用于审计，不影响权限或审批。";
+const TASK_TITLE_DESCRIPTION: &str = "一句话概括用户要达成的整体目标（60 字内），例如“排查订单重复原因”，而不是“查询 orders 表”等单步操作。每次调用都带；理解变化时可更新标题，但保留同一目标的 task_id。只用于审计归类，不代表已完成，也不影响权限。";
+struct State {
+    // Monotonic service lifetime survives UI reconnects and ignores wall-clock changes.
+    started_at: Instant,
+    limits: crate::limits::Limits,
+    ai_capacity: crate::limits::AiCapacity,
+    approvals: crate::approvals::Queue,
+    vault: Vault,
+    // Shared outside the state lock so audit searches can run without blocking AI requests.
+    audit: Arc<Audit>,
+    settings: Settings,
+    sleeping: bool,
+    sessions: HashSet<String>,
+    failures: u32,
+    blocked: Option<Instant>,
+    mode: String,
+    /// Where the bundled CLI lives when it is not this process (embedded gateway).
+    cli: Option<PathBuf>,
+    auth_epoch: u64,
+    keychain_busy: bool,
+    keychain_last_attempt: Option<Instant>,
+    /// When a valid token last made a request; the desktop shows "the AI is at work" from it.
+    last_ai_request: Option<Instant>,
+    /// Secret known only to the desktop shell that hosts this gateway; `None` when standalone.
+    shell_key: Option<String>,
+}
+/// What an admin request presented about itself. Kept together so routes cannot read one
+/// credential and forget that the other exists.
+#[derive(Default)]
+struct Caller<'a> {
+    session: &'a str,
+    /// Proof that the request was forwarded by the desktop shell, not sent by another process.
+    shell_key: &'a str,
+}
+type Shared = Arc<Mutex<State>>;
+/// Machine-readable error codes let AI clients and scripts branch without parsing Chinese text.
+#[derive(Debug)]
+struct ApiError {
+    status: u16,
+    code: &'static str,
+    message: String,
+    /// Seconds the caller should wait; becomes the `Retry-After` header on 429.
+    retry_after: Option<u64>,
+    /// What the caller can do instead. Kept apart from `message` so audit records and people
+    /// still read the plain reason, while the AI gets a next step rather than a dead end.
+    hint: Option<String>,
+}
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+impl std::error::Error for ApiError {}
+/// Generic codes by status; sites that know a more specific cause use `coded`.
+fn default_code(status: u16) -> &'static str {
+    match status {
+        400 => "bad_request",
+        401 => "unauthorized",
+        403 => "forbidden",
+        404 => "not_found",
+        413 => "payload_too_large",
+        415 => "unsupported_media_type",
+        423 => "locked",
+        429 => "rate_limited",
+        502 => "execution_failed",
+        503 => "service_unavailable",
+        _ => "error",
+    }
+}
+fn error<T>(status: u16, message: impl Into<String>) -> Result<T> {
+    coded(status, default_code(status), message)
+}
+fn coded<T>(status: u16, code: &'static str, message: impl Into<String>) -> Result<T> {
+    Err(ApiError {
+        status,
+        code,
+        message: message.into(),
+        retry_after: None,
+        hint: None,
+    }
+    .into())
+}
+fn status(e: &anyhow::Error) -> u16 {
+    e.downcast_ref::<ApiError>()
+        .map(|e| e.status)
+        .unwrap_or(400)
+}
+fn code(e: &anyhow::Error) -> &'static str {
+    e.downcast_ref::<ApiError>()
+        .map(|e| e.code)
+        .unwrap_or_else(|| default_code(400))
+}
+fn hint(e: &anyhow::Error) -> Option<&str> {
+    e.downcast_ref::<ApiError>().and_then(|e| e.hint.as_deref())
+}
+/// An error that also tells the AI how to proceed.
+fn hinted<T>(status: u16, code: &'static str, message: impl Into<String>, hint: &str) -> Result<T> {
+    Err(ApiError {
+        status,
+        code,
+        message: message.into(),
+        retry_after: None,
+        hint: Some(hint.to_string()),
+    }
+    .into())
+}
+fn retry_after(e: &anyhow::Error) -> Option<u64> {
+    e.downcast_ref::<ApiError>().and_then(|e| e.retry_after)
+}
+/// Error body shared by HTTP and MCP so both audiences see the same code and text.
+fn error_body(e: &anyhow::Error) -> Value {
+    let mut value = json!({"error":format!("{e:#}"),"code":code(e)});
+    if let Some(seconds) = retry_after(e) {
+        value["retryAfterSecs"] = json!(seconds);
+    }
+    if let Some(hint) = hint(e) {
+        value["hint"] = json!(hint);
+    }
+    value
+}
+fn public(mut c: Value) -> Value {
+    for field in SECRET_FIELDS {
+        let has = !text(&c, field).is_empty();
+        c.as_object_mut().unwrap().remove(*field);
+        let mut chars = field.chars();
+        let key = format!(
+            "has{}{}",
+            chars.next().unwrap().to_uppercase(),
+            chars.as_str()
+        );
+        c[key] = json!(has);
+    }
+    c
+}
+/// Tokens without expiresAt never expire (older vaults and the 「永久」 option); a malformed date fails closed.
+fn expired(t: &Value) -> bool {
+    match t.get("expiresAt") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .is_none_or(|at| at <= chrono::Utc::now()),
+    }
+}
+/// 签发和续期共用：不传为永久，否则从现在起算若干天（1–3650）。
+fn expires_at(body: &Value) -> Result<Value> {
+    if let Some(value) = body.get("expiresAt").filter(|v| !v.is_null()) {
+        ensure!(
+            body["expiresInDays"].is_null(),
+            "有效期不能同时指定天数和到期时间"
+        );
+        let raw = value
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("到期时间格式无效"))?;
+        let at = chrono::DateTime::parse_from_rfc3339(raw)?;
+        let now = chrono::Utc::now();
+        ensure!(
+            at > now && at <= now + chrono::Duration::days(MAX_TOKEN_DAYS as i64),
+            "到期时间须在未来且不超过十年"
+        );
+        return Ok(json!(
+            at.with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        ));
+    }
+    match &body["expiresInDays"] {
+        Value::Null => Ok(Value::Null),
+        days => {
+            let days = days
+                .as_u64()
+                .filter(|d| (1..=MAX_TOKEN_DAYS).contains(d))
+                .ok_or_else(|| anyhow::anyhow!("令牌有效期无效"))?;
+            Ok(json!(
+                (chrono::Utc::now() + chrono::Duration::days(days as i64))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            ))
+        }
+    }
+}
+fn usable(t: &Value) -> bool {
+    t["revoked"] != true && t["disabled"] != true && !expired(t)
+}
+/// The connection itself, or a jump host on its way, that the administrator has switched off.
+/// A disabled jump host blocks everything behind it: reaching those still means going through
+/// the machine the administrator asked the AI to leave alone.
+fn disabled_hop<'a>(c: &'a Value, all: &'a [Value]) -> Option<&'a Value> {
+    let mut current = c;
+    // Saved chains are already validated to be acyclic and short; the bound only keeps a
+    // hand-edited vault from looping here.
+    for _ in 0..=policy::MAX_JUMP_DEPTH {
+        if current["disabled"] == true {
+            return Some(current);
+        }
+        let via = text(current, "via");
+        if via.is_empty() {
+            return None;
+        }
+        current = all.iter().find(|next| text(next, "id") == via)?;
+    }
+    None
+}
+fn public_token(mut token: Value) -> Value {
+    token["expired"] = json!(expired(&token));
+    token["hasSecret"] = json!(!text(&token, "secret").is_empty());
+    token.as_object_mut().unwrap().remove("secret");
+    token.as_object_mut().unwrap().remove("hash");
+    token
+}
+/// Where the vault keeps the settings that decide what the AI may do. settings.json is a plain
+/// file that any program of this user can rewrite, the AI's shell included; the copy in here is
+/// encrypted and authenticated, so only an unlocked admin session can change it.
+const SEALED_SETTINGS: &str = "settings";
+const SEALED_WRITE_APPROVAL: &str = "requireWriteApproval";
+const SETTINGS_FILE_OVERRULED: &str =
+    "settings.json 里的“写操作需人工确认”与保险箱里保存的不一致，已按保险箱里的为准";
+
+/// After an unlock, "writes need a person's approval" is whatever the vault says. Before this the
+/// switch was read from settings.json at start-up: editing that file turned approval off at the
+/// next launch, with nothing in the audit. The file's value is now only what a locked gateway
+/// reports and what a vault that has never stored the switch starts from.
+fn adopt_sealed_settings(s: &mut State) {
+    let Some(sealed) = s.vault.data[SEALED_SETTINGS][SEALED_WRITE_APPROVAL].as_bool() else {
+        // First unlock since the switch moved: there is nothing better to start from than the
+        // file, so its value is sealed once and never taken from there again.
+        if let Err(e) = seal_write_approval(s, s.settings.require_write_approval) {
+            crate::log("settings_seal_failed", &format!("{e:#}"));
+        }
+        return;
+    };
+    if sealed == s.settings.require_write_approval {
+        return;
+    }
+    crate::log(
+        "settings_file_overruled",
+        &format!(
+            "requireWriteApproval file={} vault={sealed}",
+            s.settings.require_write_approval
+        ),
+    );
+    s.settings.require_write_approval = sealed;
+    // A damaged file used to mean "approval forced on"; that sentence would now be untrue.
+    s.settings.load_warning = Some(SETTINGS_FILE_OVERRULED.into());
+    // Somebody other than Warden changed the file (or it was damaged): leave a trace where the
+    // user looks. Written after the fact, like every admin record; a failure only reaches the log.
+    admin_record(
+        &s.audit,
+        "settings_file_overruled",
+        &Value::Null,
+        SETTINGS_FILE_OVERRULED.into(),
+    );
+    // Put the file back in step so the next start does not report the same difference again.
+    if let Err(e) = crate::settings::save(&s.vault.dir, &s.settings) {
+        crate::log("settings_save_failed", &e.to_string());
+    }
+}
+fn seal_write_approval(s: &mut State, required: bool) -> Result<()> {
+    let mut data = s.vault.data.clone();
+    data[SEALED_SETTINGS][SEALED_WRITE_APPROVAL] = json!(required);
+    s.vault.commit(data)
+}
+/// Every way of unlocking ends here, which is why the sealed settings are taken up here: no
+/// route can hand out a session while the switch still holds what the file said.
+fn session(s: &mut State) -> Value {
+    adopt_sealed_settings(s);
+    let token = crate::random_token();
+    s.sessions.insert(token.clone());
+    json!({"ok":true,"session":token})
+}
+/// Saving is best-effort: a denied Keychain write must not undo successful vault creation or unlock.
+fn remember_master(s: &State, body: &Value, result: &mut Value) {
+    if body["remember"] == true
+        && let Err(e) = crate::keychain::account(&s.vault.dir)
+            .and_then(|account| crate::keychain::save(&account, text(body, "password")))
+    {
+        crate::log("keychain_save_failed", &e.to_string());
+        result["warning"] = json!(e.to_string());
+    }
+}
+/// The stored Instant is a deadline, not the start of a second blocking interval.
+fn master_blocked(deadline: Option<Instant>, now: Instant) -> bool {
+    deadline.is_some_and(|until| now < until)
+}
+/// Whether the desktop shell hosting this gateway forwarded the request. A standalone gateway
+/// has no shell, so nothing qualifies. Compared in constant time: the key is a bearer secret.
+fn from_shell(s: &State, caller: &Caller) -> bool {
+    s.shell_key.as_deref().is_some_and(|key| {
+        key.len() == caller.shell_key.len()
+            && openssl::memcmp::eq(key.as_bytes(), caller.shell_key.as_bytes())
+    })
+}
+/// A person asked for the lock, from the page (with a session) or from the tray (the shell).
+fn lock_by_administrator(s: &mut State, origin: &str) {
+    s.auth_epoch += 1;
+    s.vault.cancel_handover();
+    s.vault.lock();
+    s.sessions.clear();
+    crate::log("vault_locked", origin);
+}
+/// What the desktop shows next to "gateway online". Only for a logged-in session: the status
+/// route itself needs none, and when the AI works is nobody else's business.
+const AI_RECENT_SECONDS: u64 = 15;
+fn ai_activity(s: &State) -> Value {
+    let recent = s
+        .last_ai_request
+        .is_some_and(|at| at.elapsed().as_secs() < AI_RECENT_SECONDS);
+    json!({"active":s.ai_capacity.active(),"recent":recent})
+}
+/// Unauthenticated loopback callers cannot repeatedly prompt macOS or unlock an already open vault.
+fn keychain_request_allowed(
+    unlocked: bool,
+    busy: bool,
+    blocked: Option<Instant>,
+    last: Option<Instant>,
+    now: Instant,
+) -> Result<()> {
+    if unlocked {
+        return error(409, "保险箱已解锁，无需再次使用钥匙串");
+    }
+    if busy {
+        return error(409, "macOS 正在确认解锁，请稍候");
+    }
+    let retry = if let Some(until) = blocked.filter(|_| master_blocked(blocked, now)) {
+        until.saturating_duration_since(now)
+    } else if let Some(attempt) =
+        last.filter(|t| now.saturating_duration_since(*t) < KEYCHAIN_RETRY_INTERVAL)
+    {
+        KEYCHAIN_RETRY_INTERVAL.saturating_sub(now.saturating_duration_since(attempt))
+    } else {
+        return Ok(());
+    };
+    crate::log(
+        "keychain_unlock_throttled",
+        &format!("retry_after_secs={}", retry.as_secs() + 1),
+    );
+    Err(ApiError {
+        status: 429,
+        code: "rate_limited",
+        message: "钥匙串解锁请求过于频繁，请稍后重试".into(),
+        retry_after: Some(retry.as_secs() + 1),
+        hint: None,
+    }
+    .into())
+}
+fn master(s: &mut State, password: &str, unlock: bool) -> Result<()> {
+    ensure!(
+        !master_blocked(s.blocked, Instant::now()),
+        "主密码错误次数过多，请 5 分钟后再试"
+    );
+    let result = if unlock {
+        s.vault.unlock(password)
+    } else {
+        match s.vault.verify(password) {
+            Ok(true) => Ok(()),
+            Ok(false) => bail_master(),
+            Err(e) => Err(e),
+        }
+    };
+    match result {
+        Ok(()) => {
+            s.failures = 0;
+            s.blocked = None;
+            Ok(())
+        }
+        Err(e) => {
+            s.failures += 1;
+            if s.failures >= MAX_FAILURES {
+                s.failures = 0;
+                s.blocked = Some(Instant::now() + BLOCK_DURATION);
+            }
+            crate::log("master_password_rejected", "authentication failed");
+            Err(e)
+        }
+    }
+}
+fn bail_master() -> Result<()> {
+    bail!("主密码错误")
+}
+/// Header names that would break the request or impersonate the transport if used to carry
+/// the credential.
+const HTTP_API_RESERVED_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "content-type",
+    "accept",
+];
+/// The settings only an HTTP API connection has. Checked on save so that a path limit that
+/// would match nothing, or a header name the request cannot carry, is refused then and not
+/// discovered at the first request. Other types must not carry these fields at all.
+fn normalize_http_api(next: &mut Value) -> Result<()> {
+    const FIELDS: [&str; 3] = ["basePath", "authHeader", "httpPaths"];
+    if text(next, "type") != crate::catalog::HTTP_API {
+        for field in FIELDS {
+            let unset = match &next[field] {
+                Value::Null => true,
+                Value::String(text) => text.is_empty(),
+                Value::Array(items) => items.is_empty(),
+                _ => false,
+            };
+            ensure!(unset, "此连接类型不支持 HTTP 接口的设置");
+            next.as_object_mut().unwrap().remove(field);
+        }
+        return Ok(());
+    }
+    let base = text(next, "basePath")
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    ensure!(
+        base.is_empty() || policy::http_api_path_ok(&base),
+        "基础路径需要以 / 开头，不能带查询参数、% 转义或 .."
+    );
+    next["basePath"] = if base.is_empty() {
+        Value::Null
+    } else {
+        json!(base)
+    };
+    let header = text(next, "authHeader").trim().to_string();
+    ensure!(
+        header.is_empty()
+            || (header
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && !HTTP_API_RESERVED_HEADERS.contains(&header.to_ascii_lowercase().as_str())),
+        "鉴权头的名称只能是字母、数字、- 和 _，且不能是 Host、Content-Type 这类请求自身的头"
+    );
+    next["authHeader"] = if header.is_empty() {
+        Value::Null
+    } else {
+        json!(header)
+    };
+    let secret = text(next, "password");
+    ensure!(!secret.contains(['\r', '\n']), "鉴权头的值不能包含换行");
+    let mut prefixes: Vec<String> = Vec::new();
+    match &next["httpPaths"] {
+        Value::Null => {}
+        Value::Array(items) => {
+            ensure!(
+                items.len() <= policy::HTTP_API_MAX_PATHS,
+                "允许的路径最多 {} 条",
+                policy::HTTP_API_MAX_PATHS
+            );
+            for item in items {
+                let prefix = item.as_str().unwrap_or_default().trim();
+                ensure!(
+                    policy::http_api_path_ok(prefix),
+                    "允许的路径需要以 / 开头，不能带查询参数、% 转义或 ..：{prefix}"
+                );
+                let prefix = match prefix.trim_end_matches('/') {
+                    "" => "/",
+                    trimmed => trimmed,
+                };
+                if !prefixes.iter().any(|known| known == prefix) {
+                    prefixes.push(prefix.to_string());
+                }
+            }
+        }
+        _ => bail!("允许的路径格式无效"),
+    }
+    next["httpPaths"] = if prefixes.is_empty() {
+        Value::Null
+    } else {
+        json!(prefixes)
+    };
+    Ok(())
+}
+/// One destination field in a form that ignores how it was written (`"22"` vs `22`, a missing
+/// port vs the type's default, `null` vs `false`), so only a real change of target counts.
+fn destination_part(conn: &Value, field: &str) -> String {
+    match field {
+        // An unusable port is compared as written: it is rejected later, and until then two
+        // different bad values must not look like the same destination.
+        "port" => crate::connectors::port(conn)
+            .map(|port| port.to_string())
+            .unwrap_or_else(|_| conn["port"].to_string()),
+        "tls" => (conn["tls"] == true).to_string(),
+        "host" => text(conn, "host").trim().to_ascii_lowercase(),
+        _ => text(conn, field).to_string(),
+    }
+}
+/// Why saving or testing `body` would send secrets the administrator typed for one place to
+/// another, or `None` when it would not.
+///
+/// An empty secret field means "keep the saved one", which is what makes editing bearable but
+/// also means a session alone could repoint a connection at a listener of its choosing and
+/// have the gateway deliver the saved password there, sidestepping the one audited way to
+/// read a secret. Two shapes of that:
+/// - the connection itself moves while reusing a saved secret;
+/// - a jump host moves: every connection routed through it then hands its own secrets to
+///   whatever answers at the new address, even though the jump host's secrets were retyped.
+fn move_reuses_secrets(body: &Value, s: &State) -> Option<&'static str> {
+    let old = connections(s)
+        .iter()
+        .find(|c| c["id"] == body["id"] && !body["id"].is_null())?;
+    let mut new = old.clone();
+    for field in DESTINATION_FIELDS {
+        if let Some(value) = body.get(*field) {
+            new[*field] = value.clone();
+        }
+    }
+    if DESTINATION_FIELDS
+        .iter()
+        .all(|field| destination_part(old, field) == destination_part(&new, field))
+    {
+        return None;
+    }
+    if connections(s).iter().any(|c| c["via"] == old["id"]) {
+        return Some("这条连接是其他连接的跳板，修改它的地址前需要验证主密码");
+    }
+    let cleared = |field: &str| {
+        body["clearSecrets"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name == field))
+    };
+    SECRET_FIELDS
+        .iter()
+        .any(|field| {
+            !text(old, field).is_empty() && text(body, field).is_empty() && !cleared(field)
+        })
+        .then_some("修改了地址或跳板：请重新填写密码或私钥，或验证主密码以沿用已保存的凭据")
+}
+/// Gate for both saving and draft-testing. Guarantee: a saved secret is only ever sent to the
+/// destination it was entered for, unless the master password confirms the move. The master
+/// password is something a stolen session does not have.
+fn confirm_move(s: &mut State, body: &Value) -> Result<bool> {
+    let Some(reason) = move_reuses_secrets(body, s) else {
+        return Ok(false);
+    };
+    let password = text(body, MOVE_CONFIRMATION_FIELD);
+    if password.is_empty() {
+        crate::log("connection_move_unconfirmed", text(body, "id"));
+        return coded(403, MASTER_REQUIRED_CODE, reason);
+    }
+    if let Err(e) = master(s, password, false) {
+        return coded(403, MASTER_REJECTED_CODE, format!("{e:#}"));
+    }
+    Ok(true)
+}
+/// Connection fields that decide what the AI may do through it, with the names the audit
+/// page shows. Values are left out of the record on purpose: a command list can be long, and
+/// the point is that a human later sees *that* the rules changed, when, and on what.
+const POLICY_FIELDS: &[(&str, &str)] = &[
+    ("readonly", "只读"),
+    ("sshPolicy", "命令模式"),
+    ("commandAllowlist", "命令名单"),
+    ("allowSudo", "sudo"),
+    ("sudoServices", "sudo 服务"),
+    ("deniedPaths", "禁止路径"),
+    ("configPaths", "允许目录"),
+    (crate::sql_rules::DENIED_TABLES, "表限制"),
+    (crate::sql_rules::DENIED_COLUMNS, "列限制"),
+    ("maskSecrets", "敏感列打码"),
+    (WRITE_APPROVAL_FIELD, "写操作需人工确认"),
+    ("environment", "环境"),
+];
+/// Per-connection switch: writes through this connection wait for a person even when the global
+/// switch is off. The usual wish is "ask me on production, not on the test database"; one global
+/// switch made that all or nothing, and all was too noisy to keep on.
+const WRITE_APPROVAL_FIELD: &str = "requireWriteApproval";
+/// A free-form label the connection list is sectioned by. Presentation only: no rule reads it.
+const GROUP_FIELD: &str = "group";
+const GROUP_MAX_CHARS: usize = 30;
+/// Whether a write through `conn` must be approved: everywhere (the global switch, sealed in the
+/// vault) or on this connection. Every place that asks goes through here, so the dry run, the
+/// admission, the wait and the final recheck cannot disagree about it.
+fn write_approval_required(s: &State, conn: &Value) -> bool {
+    s.settings.require_write_approval || conn[WRITE_APPROVAL_FIELD] == true
+}
+/// Whether the desktop has to keep polling for approvals. It only polls when something can ask
+/// for one, and a request is refused outright when no reviewer has polled recently.
+fn approvals_in_use(s: &State) -> bool {
+    s.settings.require_write_approval
+        || s.vault.data["connections"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|c| c[WRITE_APPROVAL_FIELD] == true))
+}
+/// A policy field as it takes effect, so that only a real change of rules is reported: a field
+/// that was never saved means the same as its empty value (`false`, `""`, `[]`), and the form
+/// sends every field on each save. Masking is the exception, because it is on unless turned off.
+fn rule_value(conn: &Value, field: &str) -> Value {
+    let value = &conn[field];
+    if field == "maskSecrets" {
+        return json!(value != false);
+    }
+    let unset = match value {
+        Value::Null => true,
+        Value::Bool(on) => !on,
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(entries) => entries.is_empty(),
+        Value::Number(_) => false,
+    };
+    if unset { Value::Null } else { value.clone() }
+}
+/// Leaves a trace of an administrator's change next to the AI's own records. Changes that widen
+/// or remove access (saving a connection's rules, issuing or re-scoping a token, turning write
+/// approval off) used to reach only the log file, which the audit page does not show.
+/// Written after the change is committed, like the other admin records: by then the change has
+/// happened, so a failed write is logged instead of being reported as a failed change.
+fn admin_record(audit: &Audit, action: &str, connection: &Value, content: String) {
+    let event = json!({"client":"管理员","via":"app","connection":connection["name"],"connType":connection["type"],"environment":connection["environment"],"action":action,"content":content,"status":"ok"});
+    if let Err(e) = audit.record(&event) {
+        crate::log("audit_record_failed", &format!("{action} {e:#}"));
+    }
+}
+/// How a token's reach reads in an audit line.
+fn scope_summary(token: &Value) -> String {
+    match token["connections"].as_array() {
+        None => "全部连接（含未来新增）".into(),
+        Some(list) => format!("{} 条连接", list.len()),
+    }
+}
+fn connections(s: &State) -> &Vec<Value> {
+    s.vault.data["connections"].as_array().unwrap()
+}
+fn identity(s: &State, auth: &str) -> Result<Value> {
+    if !s.vault.unlocked() {
+        return coded(
+            423,
+            LOCKED_CODE,
+            "Warden 已锁定，请在 Warden 页面输入主密码解锁",
+        );
+    }
+    let token = auth
+        .split_once(' ')
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("bearer"))
+        .map(|(_, t)| t.trim())
+        .unwrap_or(auth.trim());
+    if token.is_empty() {
+        return coded(401, "token_missing", "缺少访问令牌");
+    }
+    let hash = crate::hash_token(token);
+    let found = s.vault.data["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["hash"] == hash && t["revoked"] != true);
+    if found.is_some_and(expired) {
+        return coded(401, "token_expired", "令牌已过期，请在 Warden 里重新签发");
+    }
+    if found.is_some_and(|t| t["disabled"] == true) {
+        return coded(
+            401,
+            "token_disabled",
+            "令牌已被管理员停用，请在 Warden 的「AI 令牌」里重新启用",
+        );
+    }
+    found.cloned().ok_or_else(|| {
+        ApiError {
+            status: 401,
+            code: "token_invalid",
+            message: "令牌无效或已吊销".into(),
+            retry_after: None,
+            hint: None,
+        }
+        .into()
+    })
+}
+fn list(s: &State, t: &Value) -> Result<Value> {
+    // Authentication and listing hold separate locks; lock/revoke/scope changes must win here too.
+    if !s.vault.unlocked() {
+        return error(423, "Warden 已锁定");
+    }
+    let live = s.vault.data["tokens"]
+        .as_array()
+        .and_then(|tokens| tokens.iter().find(|v| v["id"] == t["id"] && usable(v)));
+    let Some(t) = live else {
+        return coded(401, "token_invalid", "令牌已失效");
+    };
+    // A disabled connection is not offered at all; asking for it by name still gets a clear refusal.
+    Ok(json!(connections(s).iter().filter(|c| policy::allowed(t, c) && disabled_hop(c, connections(s)).is_none()).map(|c| {
+        let effective = effective_connection(t, c);
+        let mut value = json!({"name":c["name"], "type":c["type"], "readonly":effective["readonly"].as_bool().unwrap_or(false), "description":text(c,"description"), "environment":c["environment"], "maskSecrets":c["maskSecrets"] != false, "timeoutSecs":connectors::command_timeout(c).as_secs()});
+        // Which of several similar connections is meant is often only clear from its group.
+        if !text(c, GROUP_FIELD).is_empty() { value["group"] = c[GROUP_FIELD].clone(); }
+        // Lets the AI say "this will wait for your approval" before it tries, instead of after.
+        if c[WRITE_APPROVAL_FIELD] == true && effective["readonly"] != true { value["writesNeedApproval"] = json!(true); }
+        match text(c, "type") {
+            "mysql" | "mariadb" | "postgres" | "sqlserver" | "mongodb" | "clickhouse" if !text(c, "database").is_empty() => value["database"] = c["database"].clone(),
+            "http" => {
+                // What the caller needs to form a request; the credential header is not among it.
+                if !c["httpPaths"].is_null() { value["allowedPaths"] = c["httpPaths"].clone(); }
+                if !text(c, "basePath").is_empty() { value["basePath"] = c["basePath"].clone(); }
+            }
+            "redis" => value["db"] = json!(c["database"].as_u64().or_else(||text(c,"database").parse::<u64>().ok()).unwrap_or(0)),
+            "ssh" if effective["readonly"] == true || c["sshPolicy"] == "allowlist" => {
+                let original: Vec<&str> = match c["commandAllowlist"].as_array().filter(|a| c["sshPolicy"] == "allowlist" || !a.is_empty()) {
+                    Some(a) => a.iter().filter_map(Value::as_str).collect(),
+                    None if c["sshPolicy"] == "allowlist" => vec![],
+                    None => policy::DEFAULT_READ_COMMANDS.to_vec(),
+                };
+                value["commandSyntax"] = json!(policy::RESTRICTED_SYNTAX);
+                // Describe exactly the intersection enforced by the two execution checks.
+                value["allowedCommands"] = if t["connectionModes"][text(c, "id")] == "readonly" {
+                    json!(original.iter().flat_map(|original| policy::DEFAULT_READ_COMMANDS.iter().filter_map(move |read| {
+                        let a: Vec<_> = original.split_whitespace().collect();
+                        let b: Vec<_> = read.split_whitespace().collect();
+                        if a.starts_with(&b) { Some(*original) } else if b.starts_with(&a) && !a.is_empty() { Some(*read) } else { None }
+                    })).collect::<Vec<_>>())
+                } else { json!(original) };
+            }
+            _ => {}
+        }
+        // Telling the AI the boundary up front costs nothing: table and column names are not the
+        // secret, the rows are.
+        if crate::sql_rules::configured(c) {
+            let (tables, columns) = crate::sql_rules::describe(c);
+            value[crate::sql_rules::DENIED_TABLES] = json!(tables);
+            value[crate::sql_rules::DENIED_COLUMNS] = json!(columns);
+            value["accessRuleUsage"] = json!(if effective["readonly"] == true {
+                "deniedTables 中的表不能出现在语句里；deniedColumns 中的列不能在涉及该表的语句里出现。其余列照常查询；最外层 SELECT * 可用，被禁的列返回 ******。"
+            } else {
+                "deniedTables 中的表不能出现在语句里；deniedColumns 中的列不能在涉及该表的语句里出现，带列限制的表也不能改结构或复制到别处。其余列照常查询；最外层 SELECT * 可用，被禁的列返回 ******。"
+            });
+        }
+        if c["type"] == "ssh" {
+            value["deniedPaths"] = c["deniedPaths"].as_array().map(|a| json!(a)).unwrap_or(json!([]));
+            value["pathRestrictionMode"] = json!("auxiliary");
+            // The AI needs the exact accepted form, otherwise it guesses sudo variants that are all denied.
+            if let Some(grants) = c["sudoServices"].as_array().filter(|g| !g.is_empty()) {
+                let inspect_only = effective["readonly"] == true;
+                value["sudoServices"] = json!(grants);
+                value["sudoUsage"] = json!(if inspect_only {
+                    "仅接受 sudo systemctl <操作> <服务>，当前为只读权限，只能使用查看类操作"
+                } else {
+                    "仅接受 sudo systemctl <操作> <服务>（或 sudo systemctl daemon-reload），不能附加选项、多个服务或其他命令"
+                });
+            }
+            if policy::sudo_allowed(c) {
+                value["sudo"] = json!(true);
+                value["sudoUsage"] = json!(if effective["readonly"] == true || effective["sshPolicy"] == "allowlist" {
+                    "可以在允许的命令前加 sudo 以 root 身份执行（如 sudo tail -n 100 /var/log/messages）；只接受「sudo <命令>」，不能带 -u、-i 等选项，管道或 ;、&& 串联的每一段可各自加 sudo。不能用它读取账号密码、sudo 规则或私钥文件。"
+                } else {
+                    "可以使用 sudo 以 root 身份执行命令。"
+                });
+            }
+            if let Some(paths) = c["configPaths"].as_array().filter(|p| !p.is_empty()) {
+                value["allowedPaths"] = json!(paths);
+            }
+        }
+        value
+    }).collect::<Vec<_>>()))
+}
+/// Compare only permission fields so a stale menu cannot overwrite a newer permission change.
+fn permission_snapshot(c: &Value) -> Value {
+    json!({"readonly":c["readonly"].as_bool().unwrap_or(false),"sshPolicy":c["sshPolicy"],"commandAllowlist":c["commandAllowlist"]})
+}
+fn types() -> Value {
+    crate::catalog::types()
+}
+fn normalize_scope(body: &Value, s: &State) -> Result<Value> {
+    if body["connections"].is_null() {
+        return Ok(Value::Null);
+    }
+    let ids = body["connections"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("连接范围格式不对"))?;
+    Ok(json!(
+        ids.iter()
+            .filter(|id| connections(s).iter().any(|c| c["id"] == **id))
+            .collect::<Vec<_>>()
+    ))
+}
+/// Overrides can only narrow an existing grant; unknown modes fail closed.
+fn normalize_modes(body: &Value, s: &State) -> Result<Value> {
+    let mut modes = serde_json::Map::new();
+    if let Some(value) = body.get("connectionModes") {
+        let input = value
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("连接权限格式不对"))?;
+        let scope = normalize_scope(body, s)?;
+        for (id, mode) in input {
+            ensure!(mode == "readonly", "连接权限只能设为只读");
+            if connections(s).iter().any(|c| c["id"] == *id)
+                && (scope.is_null() || scope.as_array().unwrap().iter().any(|v| v == id))
+            {
+                modes.insert(id.clone(), mode.clone());
+            }
+        }
+    }
+    Ok(Value::Object(modes))
+}
+/// Keep the original policy check as well, so SSH custom lists are intersected, never replaced.
+fn effective_connection(t: &Value, c: &Value) -> Value {
+    let mut effective = c.clone();
+    if t["connectionModes"][text(c, "id")] == "readonly" {
+        effective["readonly"] = json!(true);
+        if c["type"] == "ssh" {
+            effective["sshPolicy"] = json!("readonly");
+            effective
+                .as_object_mut()
+                .unwrap()
+                .remove("commandAllowlist");
+        }
+    }
+    effective
+}
+fn private_key(body: &mut Value) -> Result<()> {
+    if !text(body, "privateKeyPath").is_empty() {
+        // A pasted `ssh -i ~/.ssh/id_ed25519` arrives with the `~` unexpanded; the page cannot
+        // expand it because it does not know the home directory. Expanding only changes how the
+        // same user's own path is written, not which files the administrator may pick.
+        let path =
+            crate::ssh_config::expand_home(text(body, "privateKeyPath"), &crate::service::home());
+        let contents = std::fs::read_to_string(&path)?;
+        ensure!(
+            contents.starts_with("-----BEGIN"),
+            "不是私钥文件（应以 -----BEGIN 开头）"
+        );
+        body["privateKey"] = json!(contents);
+        body.as_object_mut().unwrap().remove("privateKeyPath");
+    }
+    Ok(())
+}
+/// Environment labels a connection may carry; anything else is rejected on save.
+/// Long enough for "工具名 + 用途", short enough to stay on one line in the token list.
+const TOKEN_NAME_MAX_CHARS: usize = 60;
+const ENVIRONMENTS: [&str; 4] = ["development", "test", "staging", "production"];
+/// Staging mirrors production closely enough that an accidental write is costly too, so both
+/// start read-only unless the caller explicitly asks for write access.
+const GUARDED_ENVIRONMENTS: [&str; 2] = ["staging", "production"];
+fn guarded_environment(environment: &str) -> bool {
+    GUARDED_ENVIRONMENTS.contains(&environment)
+}
+fn draft(body: &mut Value, s: &State) -> Result<Value> {
+    private_key(body)?;
+    ensure!(
+        body["environment"].is_null() || ENVIRONMENTS.contains(&text(body, "environment")),
+        "环境标记无效"
+    );
+    ensure!(
+        crate::catalog::KINDS.contains(&text(body, "type")),
+        "类型无效"
+    );
+    // API callers receive the same safe production default as the editor, unless explicitly overridden.
+    ensure!(
+        body["maskSecrets"].is_null() || body["maskSecrets"].is_boolean(),
+        "敏感列打码只能是开或关"
+    );
+    ensure!(
+        body[WRITE_APPROVAL_FIELD].is_null() || body[WRITE_APPROVAL_FIELD].is_boolean(),
+        "写操作需人工确认只能是开或关"
+    );
+    if let Some(group) = body.get(GROUP_FIELD).filter(|value| !value.is_null()) {
+        let name = group
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("分组名格式无效"))?
+            .trim()
+            .to_string();
+        ensure!(
+            name.chars().count() <= GROUP_MAX_CHARS && !name.chars().any(char::is_control),
+            "分组名最多 {GROUP_MAX_CHARS} 个字，不能有换行"
+        );
+        body[GROUP_FIELD] = json!(name);
+    }
+    // The form sends "" for "use the default" and digits as text; both normalize before validation.
+    if let Some(raw) = body["timeoutSecs"].as_str() {
+        body["timeoutSecs"] = match raw.trim() {
+            "" => Value::Null,
+            digits => digits.parse::<u64>().map(Value::from).unwrap_or(json!(-1)),
+        };
+    }
+    ensure!(
+        body["timeoutSecs"].is_null()
+            || body["timeoutSecs"].as_u64().is_some_and(|s| {
+                (connectors::MIN_TIMEOUT_SECS..=connectors::MAX_TIMEOUT_SECS).contains(&s)
+            }),
+        "查询超时须为 {} 到 {} 秒的整数",
+        connectors::MIN_TIMEOUT_SECS,
+        connectors::MAX_TIMEOUT_SECS
+    );
+    if guarded_environment(text(body, "environment")) && body["readonly"].is_null() {
+        body["readonly"] = json!(true);
+    }
+    let kind = text(body, "type");
+    if kind == "sqlite" {
+        let path = std::path::Path::new(text(body, "filePath"));
+        ensure!(
+            path.is_absolute() && path.is_file(),
+            "请选择已存在的 SQLite 数据库文件（绝对路径）"
+        );
+    } else {
+        let host = text(body, "host");
+        ensure!(
+            !host.trim().is_empty() && !host.contains(['/', '?', '#', '@', '\\', '\r', '\n']),
+            "请填写主机名或 IP，不要填写 URL"
+        );
+        crate::connectors::port(body)?;
+    }
+    ensure!(
+        !["sqlite", "mongodb"].contains(&kind) || text(body, "via").is_empty(),
+        "此连接类型不支持 SSH 跳板"
+    );
+    ensure!(
+        !(["mysql", "mariadb"].contains(&kind)
+            && body["tls"] == true
+            && !text(body, "via").is_empty()),
+        crate::connectors::MYSQL_TLS_VIA_JUMP
+    );
+    let existing = connections(s)
+        .iter()
+        .find(|c| c["id"] == body["id"] && !body["id"].is_null());
+    if !body["id"].is_null() {
+        ensure!(existing.is_some(), "连接不存在");
+    }
+    let mut next = existing
+        .cloned()
+        .unwrap_or_else(|| json!({"id":uuid::Uuid::new_v4().to_string(),"createdAt":now()}));
+    for field in EDITABLE_FIELDS {
+        if let Some(value) = body.get(*field) {
+            if SECRET_FIELDS.contains(field) && value == "" {
+                continue;
+            }
+            next[*field] = value.clone();
+        }
+    }
+    // A caller that leaves the port out is using the type's default. Save that default: the
+    // connection works either way, but the list would otherwise show it without any port.
+    if kind != "sqlite"
+        && next["port"].as_u64().is_none()
+        && text(&next, "port").parse::<u64>().is_err()
+    {
+        next["port"] = json!(crate::catalog::connection_port(&next));
+    }
+    // An empty secret means "keep the saved one", so removal needs its own explicit request:
+    // otherwise a saved private key can never be dropped and keeps winning over a new password.
+    if let Some(list) = body.get("clearSecrets").filter(|v| !v.is_null()) {
+        let names = list
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("清除凭据的字段格式无效"))?;
+        for name in names {
+            let name = name.as_str().unwrap_or_default();
+            ensure!(SECRET_FIELDS.contains(&name), "不能清除字段 {name}");
+            // A replacement supplied in the same request wins over removal.
+            if text(body, name).is_empty() {
+                next.as_object_mut().unwrap().remove(name);
+            }
+        }
+    }
+    if let Some(value) = next.get("commandAllowlist").filter(|v| !v.is_null()) {
+        let items = value
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("命令白名单格式不对"))?;
+        let mut seen = HashSet::new();
+        let commands: Vec<String> = items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && seen.insert(v.to_string()))
+            .map(str::to_string)
+            .collect();
+        next["commandAllowlist"] = if commands.is_empty() && next["sshPolicy"] != "allowlist" {
+            Value::Null
+        } else {
+            json!(commands)
+        };
+    }
+    if text(&next, "type") == "ssh" && !next["sshPolicy"].is_null() {
+        ensure!(
+            ["readonly", "allowlist", "unrestricted"].contains(&text(&next, "sshPolicy")),
+            "SSH 命令策略无效"
+        );
+        next["readonly"] = json!(next["sshPolicy"] == "readonly");
+        if next["sshPolicy"] == "readonly" {
+            next["commandAllowlist"] = Value::Null;
+        }
+    }
+    next["readonly"] = json!(next["readonly"].as_bool().unwrap_or(false));
+    if text(&next, "via").is_empty() {
+        next["via"] = Value::Null;
+    }
+    normalize_http_api(&mut next)?;
+    let mut all = connections(s).clone();
+    all.retain(|c| c["id"] != next["id"]);
+    all.push(next.clone());
+    if next["type"] == "ssh"
+        && let Some(paths) = next.get("deniedPaths").filter(|v| !v.is_null())
+    {
+        let list = paths
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("禁止路径格式无效"))?;
+        ensure!(list.len() <= 50, "禁止路径最多 50 条");
+        let mut normalized = Vec::new();
+        for value in list {
+            let path = value
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("禁止路径格式无效"))?;
+            ensure!(
+                path.starts_with('/') && !path.contains(['\n', '\r', '\0']),
+                "禁止路径须为绝对路径"
+            );
+            let path = policy::normalize_remote_path(path);
+            ensure!(path != "/", "不能禁止整个根目录");
+            if !normalized.contains(&path) {
+                normalized.push(path);
+            }
+        }
+        next["deniedPaths"] = json!(normalized);
+    }
+    normalize_ssh_capabilities(&mut next)?;
+    crate::sql_rules::normalize(&mut next)?;
+    policy::jumps(&next, &all)?;
+    Ok(next)
+}
+/// Capability grants are enforced by exact comparison at execution time, so malformed or
+/// unknown entries are rejected on save instead of silently never matching. Empty means off.
+fn normalize_ssh_capabilities(next: &mut Value) -> Result<()> {
+    let is_ssh = next["type"] == "ssh";
+    let list = |value: &Value, label: &str| -> Result<Vec<Value>> {
+        match value {
+            Value::Null => Ok(vec![]),
+            Value::Array(items) if is_ssh => Ok(items.clone()),
+            Value::Array(items) if items.is_empty() => Ok(vec![]),
+            _ => bail!("{label}格式无效"),
+        }
+    };
+    // The switch only means something for SSH; other types never store it.
+    ensure!(
+        next[policy::ALLOW_SUDO].is_null() || next[policy::ALLOW_SUDO].is_boolean(),
+        "「允许使用 sudo」只能是开或关"
+    );
+    if !is_ssh || next[policy::ALLOW_SUDO] != true {
+        next[policy::ALLOW_SUDO] = Value::Null;
+    }
+    let services = list(&next["sudoServices"], "sudo 服务白名单")?;
+    ensure!(
+        services.len() <= policy::MAX_SUDO_SERVICES,
+        "sudo 服务最多 {} 条",
+        policy::MAX_SUDO_SERVICES
+    );
+    let mut grants: Vec<Value> = Vec::new();
+    for service in &services {
+        let name = text(service, "name").trim();
+        ensure!(
+            policy::valid_unit_name(name),
+            "服务名称无效：{name}（只能包含字母、数字和 _ . @ : -）"
+        );
+        let mut operations: Vec<&str> = Vec::new();
+        for op in service["operations"].as_array().into_iter().flatten() {
+            let op = op.as_str().unwrap_or_default();
+            ensure!(
+                policy::SUDO_SYSTEMCTL_VERBS.contains(&op),
+                "服务 {name} 的操作 {op} 不支持，可用：{}",
+                policy::SUDO_SYSTEMCTL_VERBS.join("、")
+            );
+            if !operations.contains(&op) {
+                operations.push(op);
+            }
+        }
+        ensure!(!operations.is_empty(), "服务 {name} 没有填写允许的操作");
+        ensure!(
+            grants.iter().all(|g| g["name"] != name),
+            "服务 {name} 重复填写"
+        );
+        grants.push(json!({"name":name,"operations":operations}));
+    }
+    next["sudoServices"] = if grants.is_empty() {
+        Value::Null
+    } else {
+        json!(grants)
+    };
+    let paths = list(&next["configPaths"], "允许访问的目录")?;
+    ensure!(
+        paths.len() <= policy::MAX_CONFIG_PATHS,
+        "允许访问的目录最多 {} 条",
+        policy::MAX_CONFIG_PATHS
+    );
+    let mut dirs: Vec<Value> = Vec::new();
+    for entry in &paths {
+        let raw = text(entry, "path").trim();
+        ensure!(
+            raw.starts_with('/') && !raw.contains(['\n', '\r', '\0']),
+            "允许访问的目录须为绝对路径"
+        );
+        let path = policy::normalize_remote_path(raw);
+        ensure!(
+            path != "/",
+            "允许访问的目录不能是根目录；不需要限制时请留空"
+        );
+        let access = text(entry, "access");
+        ensure!(
+            [policy::CONFIG_ACCESS_READ, policy::CONFIG_ACCESS_READ_WRITE].contains(&access),
+            "目录 {path} 的权限须为 read 或 read_write"
+        );
+        ensure!(
+            dirs.iter().all(|d| d["path"] != path),
+            "目录 {path} 重复填写"
+        );
+        dirs.push(json!({"path":path,"access":access}));
+    }
+    next["configPaths"] = if dirs.is_empty() {
+        Value::Null
+    } else {
+        json!(dirs)
+    };
+    Ok(())
+}
+fn ssh_keys() -> Value {
+    let dir = crate::service::home().join(".ssh");
+    let mut result = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.')
+                || name.ends_with(".pub")
+                || [
+                    "known_hosts",
+                    "known_hosts.old",
+                    "config",
+                    "authorized_keys",
+                    "environment",
+                    "rc",
+                ]
+                .contains(&name.as_str())
+            {
+                continue;
+            }
+            if entry.path().is_file()
+                && let Ok(mut file) = std::fs::File::open(entry.path())
+            {
+                let mut probe = [0; 64];
+                if file.read(&mut probe).is_ok() && probe.starts_with(b"-----BEGIN") {
+                    result.push(json!({"name":name,"path":entry.path()}));
+                }
+            }
+        }
+    }
+    json!(result)
+}
+/// TOFU pins live inside the encrypted vault and are checked before any SSH credentials are sent.
+/// The host identity is the configured endpoint, never the ephemeral tunnel transport address.
+fn verify_ssh_host(shared: &Shared, conn: &Value, key: &[u8]) -> Result<()> {
+    use base64::Engine;
+    let fingerprint = format!(
+        "SHA256:{}",
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(openssl::sha::sha256(key))
+    );
+    let identity = format!(
+        "{}:{}",
+        text(conn, "host").trim().to_lowercase(),
+        conn["port"]
+            .as_u64()
+            .or_else(|| text(conn, "port").parse().ok())
+            .unwrap_or(22)
+    );
+    let mut s = shared.lock().unwrap();
+    ensure!(s.vault.unlocked(), "Warden 已锁定，已取消 SSH 身份验证");
+    if let Some(pin) = s.vault.data["sshHostKeys"].get(&identity) {
+        if pin["fingerprint"] != fingerprint {
+            crate::log("ssh_host_key_mismatch", &identity);
+            bail!(
+                "SSH 服务器指纹不匹配（{identity}）。已阻止发送凭据。已保存：{}；当前：{fingerprint}。请核实服务器身份后再重置信任。",
+                text(pin, "fingerprint")
+            );
+        }
+        return Ok(());
+    }
+    let mut data = s.vault.data.clone();
+    if data["sshHostKeys"].is_null() {
+        data["sshHostKeys"] = json!({});
+    }
+    data["sshHostKeys"][&identity] = json!({"fingerprint":fingerprint,"firstSeenAt":now()});
+    s.vault.commit(data)?;
+    crate::log("ssh_host_key_enrolled", &identity);
+    let audit = s.audit.clone();
+    drop(s);
+    audit.record(&json!({"client":"网关","via":"ssh","connection":conn["name"],"action":"trust_ssh_host","content":format!("首次记录 SSH 指纹：{identity} {fingerprint}"),"status":"ok"}))?;
+    Ok(())
+}
+/// Hash a zeroized temporary serialization instead of retaining unrelated connection secrets.
+fn connection_revision(all: &[Value]) -> Result<[u8; 32]> {
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(all)?);
+    Ok(openssl::sha::sha256(&bytes))
+}
+/// Only the target's jump chain is needed by drivers; an unrelated password must not be cloned.
+fn execution_chain(all: &[Value], conn: &Value) -> Vec<Value> {
+    let mut chain = Vec::new();
+    let mut next = text(conn, "via");
+    for _ in 0..policy::MAX_JUMP_DEPTH {
+        let Some(c) = all.iter().find(|c| text(c, "id") == next) else {
+            break;
+        };
+        chain.push(c.clone());
+        next = text(c, "via");
+    }
+    chain
+}
+/// Validate before executing, since even malformed limits must never cause a write.
+fn query_limit(value: &Value) -> Result<usize> {
+    if value.is_null() {
+        return Ok(connectors::DEFAULT_ROWS);
+    }
+    match value.as_u64() {
+        Some(limit) if (1..=connectors::MAX_ROWS as u64).contains(&limit) => Ok(limit as usize),
+        _ => error(400, "limit 必须为 1 到 2000 的整数"),
+    }
+}
+/// AI-declared task labels only group audit rows, so malformed input is dropped instead of
+/// failing the request: an id outside `[A-Za-z0-9_.:-]` or too long counts as absent.
+fn task_value(id: &str, title: &str) -> Value {
+    let id = id.trim();
+    let valid_id = !id.is_empty()
+        && id.chars().count() <= crate::audit::MAX_TASK_ID_CHARS
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c));
+    let title: String = title
+        .trim()
+        .chars()
+        .take(crate::audit::MAX_TASK_TITLE_CHARS)
+        .collect();
+    if !valid_id && title.is_empty() {
+        return Value::Null;
+    }
+    json!({"id": if valid_id { id } else { "" }, "title": title})
+}
+/// tiny_http rejects non-ASCII header values outright, so clients percent-encode UTF-8 titles.
+/// Pure percent-decoding (no `+` as space); invalid UTF-8 yields an empty string.
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = (bytes[i] == b'%' && i + 2 < bytes.len())
+            .then(|| std::str::from_utf8(&bytes[i + 1..i + 3]).ok())
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match decoded {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+/// Caller-supplied extras that travel with one execution: the result cap and the AI's task label.
+/// Grouping them keeps `execute` readable as more per-call options appear.
+struct CallOptions<'a> {
+    limit: &'a Value,
+    task: &'a Value,
+}
+#[cfg(test)]
+const NO_OPTIONS: CallOptions<'static> = CallOptions {
+    limit: &Value::Null,
+    task: &Value::Null,
+};
+// All pre-execution audit failures must report the same actionable protocol error.
+fn audit_unavailable(error: anyhow::Error) -> anyhow::Error {
+    crate::log(
+        "audit_unavailable",
+        &format!("phase=before_execution error={error}"),
+    );
+    coded::<()>(
+        503,
+        "audit_unavailable",
+        format!("审计写入失败，未执行：{error}"),
+    )
+    .unwrap_err()
+}
+fn execute(
+    shared: &Shared,
+    t: &Value,
+    via: &str,
+    name: &str,
+    kind: &str,
+    content: &str,
+    options: CallOptions,
+) -> Result<Value> {
+    let CallOptions { limit, task } = options;
+    let row_limit = query_limit(limit)?;
+    let mut event = json!({"client":t["name"],"tokenId":t["id"],"via":via,"connection":name,"connType":kind,"action":match kind{"redis"=>"command","ssh"=>"exec",_=>"query"},"content":content,"taskId":task["id"],"taskTitle":task["title"]});
+    let (conn, all, revision, mut permit, approval, epoch, audit) = {
+        let mut s = shared.lock().unwrap();
+        // A lock/revocation that arrived after authentication must still win before remote access.
+        let live = s.vault.unlocked()
+            && s.vault.data["tokens"].as_array().is_some_and(|a| {
+                a.iter().any(|x| {
+                    x["id"] == t["id"]
+                        && usable(x)
+                        && x["connections"] == t["connections"]
+                        && x["connectionModes"] == t["connectionModes"]
+                })
+            });
+        if !live {
+            return error(401, "令牌已失效，请重新访问");
+        }
+        // Count policy denials too: a broken agent must not bypass limits by retrying rejected SQL.
+        let permit = match s.limits.acquire(text(t, "id")) {
+            Ok(permit) => permit,
+            Err(rejected) => {
+                event["status"] = json!("denied");
+                event["message"] = json!(rejected.message);
+                let audit = s.audit.clone();
+                drop(s);
+                audit.record(&event).map_err(audit_unavailable)?;
+                crate::log("token_rate_limited", text(t, "id"));
+                return Err(ApiError {
+                    status: 429,
+                    code: "rate_limited",
+                    message: rejected.message.into(),
+                    retry_after: Some(rejected.retry_after_secs),
+                    hint: None,
+                }
+                .into());
+            }
+        };
+        // Recorded with the access, including refusals: "what happened on production" has to
+        // cover the attempts that were turned away. Only the label is copied, never the connection.
+        if let Some(environment) = connections(&s)
+            .iter()
+            .find(|c| text(c, "name") == name)
+            .and_then(|c| c["environment"].as_str())
+        {
+            event["environment"] = json!(environment);
+        }
+        let effective = match authorize(&s, t, name, Some(kind), content, row_limit) {
+            Ok(c) => crate::vault::SensitiveJson(c),
+            Err(e) => {
+                event["status"] = json!("denied");
+                event["message"] = json!(e.to_string());
+                let audit = s.audit.clone();
+                drop(s);
+                audit.record(&event).map_err(audit_unavailable)?;
+                return Err(e);
+            }
+        };
+        let needs_approval = write_approval_required(&s, &effective)
+            && !policy::provably_readonly(&effective, content);
+        let approval = if needs_approval {
+            match s.approvals.enqueue(json!({"token":t["name"],"tokenId":t["id"],"connection":name,"kind":kind,"environment":effective["environment"],"content":content,"intent":task["title"],"taskId":task["id"],"via":via})) {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    let message = s.settings.load_warning.as_ref().map(|w| format!("{w}；{e}")).unwrap_or_else(|| e.to_string());
+                    event["status"]=json!("denied"); event["message"]=json!(message);
+                    let audit = s.audit.clone(); drop(s);
+                    audit.record(&event).map_err(audit_unavailable)?;
+                    return coded(403,"approval_unavailable",message);
+                }
+            }
+        } else {
+            None
+        };
+        let chain = execution_chain(connections(&s), &effective);
+        (
+            effective,
+            crate::vault::SensitiveJson(Value::Array(chain)),
+            connection_revision(connections(&s))?,
+            permit,
+            approval,
+            s.auth_epoch,
+            s.audit.clone(),
+        )
+    };
+    // Audit I/O can wait on SQLite; keep management and locking independent of that wait.
+    let pending = match if approval.is_some() {
+        audit.await_approval(&event)
+    } else {
+        audit.begin(&event)
+    } {
+        Ok(id) => id,
+        Err(e) => {
+            if let Some(id) = &approval {
+                shared.lock().unwrap().approvals.remove(id);
+            }
+            return Err(audit_unavailable(e));
+        }
+    };
+    if let Some(id) = approval {
+        crate::log("approval_requested", &format!("id={id} audit={pending}"));
+        permit.suspend();
+        loop {
+            let mut s = shared.lock().unwrap();
+            // Approval never widens policy and cannot survive a lock, expiry, grant or connection change.
+            let live = s.auth_epoch == epoch
+                && s.vault.unlocked()
+                && write_approval_required(&s, &conn)
+                && s.vault.data["tokens"]
+                    .as_array()
+                    .is_some_and(|xs| xs.iter().any(|x| x == t && usable(x)))
+                && connection_revision(connections(&s))? == revision;
+            let decision = if live {
+                s.approvals.decision(&id)
+            } else {
+                Some(crate::approvals::Decision::AuthorizationChanged)
+            };
+            if let Some(decision) = decision {
+                s.approvals.remove(&id);
+                if decision != crate::approvals::Decision::Allowed {
+                    event["status"] = json!("denied");
+                    event["message"] = json!(decision.message());
+                    drop(s);
+                    audit.finish(pending, &event).map_err(audit_unavailable)?;
+                    crate::log("approval_cancelled", &format!("id={id}"));
+                    return coded(403, "approval_denied", text(&event, "message"));
+                }
+                // Preserve the human decision independently of the eventual execution outcome.
+                event["approvedAt"] = json!(chrono::Utc::now().to_rfc3339());
+                // Recheck policy at dispatch, never rely on what was true when the dialog opened.
+                if let Err(e) = authorize(&s, t, name, Some(kind), content, row_limit) {
+                    event["status"] = json!("denied");
+                    event["message"] = json!(e.to_string());
+                    drop(s);
+                    audit.finish(pending, &event).map_err(audit_unavailable)?;
+                    return Err(e);
+                }
+                if let Err(rejected) = permit.resume() {
+                    event["status"] = json!("denied");
+                    event["message"] = json!(rejected.message);
+                    drop(s);
+                    audit.finish(pending, &event).map_err(audit_unavailable)?;
+                    crate::log(
+                        "approval_execution_busy",
+                        &format!("id={id} token={}", text(t, "id")),
+                    );
+                    return Err(ApiError {
+                        status: 429,
+                        code: "rate_limited",
+                        message: rejected.message.into(),
+                        retry_after: Some(rejected.retry_after_secs),
+                        hint: None,
+                    }
+                    .into());
+                }
+                event["status"] = json!("pending");
+                drop(s);
+                audit.finish(pending, &event).map_err(audit_unavailable)?;
+                crate::log("approval_consumed", &format!("id={id} audit={pending}"));
+                break;
+            }
+            drop(s);
+            std::thread::sleep(crate::approvals::POLL_INTERVAL);
+        }
+    }
+    // Revalidate after unlocked audit I/O: a concurrent lock or edit must still prevent dispatch.
+    let live = {
+        let s = shared.lock().unwrap();
+        s.auth_epoch == epoch
+            && s.vault.unlocked()
+            && connection_revision(connections(&s))? == revision
+            && s.vault.data["tokens"]
+                .as_array()
+                .is_some_and(|tokens| tokens.iter().any(|current| current == t && usable(current)))
+            && !(write_approval_required(&s, &conn)
+                && !policy::provably_readonly(&conn, content)
+                && event["approvedAt"].is_null())
+    };
+    if !live {
+        event["status"] = json!("denied");
+        event["message"] = json!("授权或审批设置已变化，未执行，请重新预检查");
+        audit.finish(pending, &event).map_err(audit_unavailable)?;
+        return coded(403, "policy_denied", text(&event, "message"));
+    }
+    // Every check has passed and the request is about to reach the connection: that is "used".
+    // A refusal is not. Bookkeeping only, so a failure here must not stop the request.
+    if let Err(e) = audit.touch_connection(text(&conn, "id"), text(t, "name")) {
+        crate::log("connection_activity_failed", &e.to_string());
+    }
+    // Cap plain SELECTs in the database itself; the audit keeps the AI's original text.
+    let run_content = if crate::catalog::sql(kind) {
+        policy::cap_rows(kind, content, row_limit + 1).unwrap_or_else(|| content.to_string())
+    } else {
+        content.to_string()
+    };
+    let started = Instant::now();
+    let result = connectors::run(&conn, all.as_array().unwrap(), &run_content, &|c, key| {
+        verify_ssh_host(shared, c, key)
+    });
+    event["durationMs"] = json!(started.elapsed().as_millis() as u64);
+    let result = match result {
+        Ok(mut value) => {
+            event["status"] = json!("ok");
+            // An accepted SSH request can still fail remotely; success now describes execution, not admission.
+            if kind == "ssh" && value["code"].as_i64().is_some_and(|code| code != 0) {
+                if connectors::grep_no_match(content, &value) {
+                    event["outcome"] = json!("no_match");
+                    event["message"] = json!("未找到匹配内容（grep 退出码 1）");
+                    value["outcome"] = json!("no_match");
+                } else {
+                    // Still a failed result for filters and counts, but marked apart from "could not
+                    // run at all": the command did run and its output was returned.
+                    event["status"] = json!("error");
+                    event["outcome"] = json!(connectors::EXIT_NONZERO_OUTCOME);
+                    event["message"] = json!(format!(
+                        "命令已执行，退出码 {}；输出已返回，可能只是部分成功",
+                        value["code"]
+                    ));
+                }
+            }
+            event["rows"] = value
+                .get("rowCount")
+                .or_else(|| value.get("affectedRows"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if crate::catalog::sql(kind)
+                && value["columns"].as_array().is_some_and(|a| !a.is_empty())
+            {
+                event["rowsKind"] = json!("returned");
+            }
+            if value["truncated"] == true {
+                event["message"] = json!("结果已截断");
+            }
+            let mut masked = std::collections::BTreeSet::new();
+            // SSH output is free text; everything else is structured and can be masked by key.
+            if kind != "ssh" && conn["maskSecrets"] != false {
+                policy::mask_secrets(&mut value, &mut masked);
+            }
+            // Denied columns are the owner's explicit choice and do not depend on the generic switch.
+            if crate::catalog::sql(kind) {
+                crate::sql_rules::mask_denied(&conn, content, &mut value, &mut masked);
+            }
+            if !masked.is_empty() {
+                value["maskedColumns"] = json!(masked.iter().collect::<Vec<_>>());
+            }
+            Ok(value)
+        }
+        Err(e) => {
+            let denied = e
+                .downcast_ref::<mysql::Error>()
+                .is_some_and(|e| matches!(e,mysql::Error::MySqlError(e) if e.code==1792))
+                || e.downcast_ref::<tokio_postgres::Error>()
+                    .and_then(|e| e.as_db_error())
+                    .is_some_and(|e| e.code().code() == "25006");
+            let detail = format!("{e:#}");
+            let hint = connectors::network_hint(&conn, all.as_array().unwrap(), &detail);
+            event["status"] = json!(if denied { "denied" } else { "error" });
+            event["message"] = json!(if denied {
+                e.to_string()
+            } else {
+                connectors::with_hint(&e.to_string(), hint.as_deref())
+            });
+            Err(ApiError {
+                status: if denied { 403 } else { 502 },
+                code: if denied {
+                    "readonly_violation"
+                } else if hint.is_some() {
+                    "network_unreachable"
+                } else {
+                    "execution_failed"
+                },
+                message: if denied {
+                    "只读连接：写操作被数据库只读事务拒绝".into()
+                } else {
+                    connectors::with_hint(&detail, hint.as_deref())
+                },
+                retry_after: None,
+                hint: None,
+            }
+            .into())
+        }
+    };
+    // The operation already happened; an audit storage problem is reported, never turned into a failure.
+    let audit = shared.lock().unwrap().audit.clone();
+    match (audit.finish(pending, &event), result) {
+        (Ok(()), result) => result,
+        (Err(e), Ok(mut value)) => {
+            crate::log("audit_finish_failed", &e.to_string());
+            value["auditWarning"] = json!("执行成功，但审计结果写入失败，这条记录会显示为未完成");
+            Ok(value)
+        }
+        (Err(e), Err(failure)) => {
+            crate::log("audit_finish_failed", &e.to_string());
+            Err(failure)
+        }
+    }
+}
+/// Scope, type and policy checks shared by real executions and `check_policy` dry runs. Errors carry
+/// the code the AI should branch on; `kind` is None when the caller only knows the connection name.
+fn authorize(
+    s: &State,
+    t: &Value,
+    name: &str,
+    kind: Option<&str>,
+    content: &str,
+    row_limit: usize,
+) -> Result<Value> {
+    let c = connections(s)
+        .iter()
+        .find(|c| text(c, "name") == name)
+        .ok_or_else(|| ApiError {
+            status: 404,
+            code: "connection_not_found",
+            message: format!("没有名为「{name}」的连接"),
+            retry_after: None,
+            hint: None,
+        })?;
+    if !policy::allowed(t, c) {
+        return hinted(
+            403,
+            "out_of_scope",
+            format!("令牌无权访问连接「{name}」"),
+            "这是令牌的范围限制，不是连接不存在：用 list_connections 查看你能访问的连接。需要这条连接时，请告诉用户在 Warden 的「AI 令牌」里把它加入该令牌的范围。",
+        );
+    }
+    // Checked after scope, so a token that may not see this connection learns nothing about it.
+    if let Some(hop) = disabled_hop(c, connections(s)) {
+        let message = if std::ptr::eq(hop, c) {
+            format!("连接「{name}」已被管理员停用")
+        } else {
+            format!(
+                "连接「{name}」经过的跳板机「{}」已被管理员停用",
+                text(hop, "name")
+            )
+        };
+        return hinted(
+            403,
+            "connection_disabled",
+            message,
+            "这是管理员的临时停用，不是命令或权限写错了：不要重试，也不要换别的方式绕过。请告诉用户，需要时在 Warden 的连接页重新启用。",
+        );
+    }
+    if kind.is_some_and(|k| k != text(c, "type")) {
+        return coded(403, "type_mismatch", "连接类型不匹配");
+    }
+    let mut effective = effective_connection(t, c);
+    // A refusal alone looks like a broken command and gets retried verbatim; tell the AI it is a
+    // permission boundary and what it can do instead.
+    // The advice is only worth composing for a refusal; most requests pass.
+    let denied = |effective: &Value, e: anyhow::Error| ApiError {
+        status: 403,
+        code: "policy_denied",
+        message: e.to_string(),
+        retry_after: None,
+        hint: Some(policy::denial_hint(effective, content)),
+    };
+    policy::check(c, content).map_err(|e| denied(&effective, e))?;
+    effective["_rowLimit"] = json!(row_limit);
+    policy::check(&effective, content).map_err(|e| denied(&effective, e))?;
+    Ok(effective)
+}
+/// Dry run for the AI: same checks as an execution, nothing touches the database, no quota, no audit.
+fn check_policy(shared: &Shared, t: &Value, name: &str, content: &str) -> Result<Value> {
+    let s = shared.lock().unwrap();
+    if !s.vault.unlocked() {
+        return coded(423, "locked", "Warden 已锁定");
+    }
+    let limit = query_limit(&Value::Null)?;
+    Ok(match authorize(&s, t, name, None, content, limit) {
+        Ok(effective) => {
+            let kind = text(&effective, "type");
+            let mut verdict = json!({"allowed":true,"connection":name,"readonly":effective["readonly"] == true,"requiresApproval":write_approval_required(&s, &effective) && !policy::provably_readonly(&effective, content)});
+            if crate::catalog::sql(kind) {
+                verdict["rowCap"] = json!(policy::cap_rows(kind, content, limit + 1).is_some());
+            }
+            verdict
+        }
+        Err(e) => {
+            let mut verdict =
+                json!({"allowed":false,"connection":name,"code":code(&e),"reason":e.to_string()});
+            if let Some(hint) = hint(&e) {
+                verdict["hint"] = json!(hint);
+            }
+            verdict
+        }
+    })
+}
+/// The form's「测试连接」gets the same VPN / DNS hint as AI requests, so the person fixes the network before issuing tokens.
+fn test_connection(shared: &Shared, conn: &Value, all: &[Value]) -> Result<Value> {
+    let pinned = || -> HashSet<String> {
+        shared.lock().unwrap().vault.data["sshHostKeys"]
+            .as_object()
+            .map(|pins| pins.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let before = pinned();
+    let mut result = connectors::test(conn, all, &|c, key| verify_ssh_host(shared, c, key))
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "{}",
+                connectors::failure_message(conn, all, &format!("{e:#}"))
+            )
+        })?;
+    // Trust on first use happens silently inside the handshake; surface it where the user is
+    // looking, otherwise nobody knows there is a fingerprint to check.
+    let mut enrolled: Vec<String> = pinned().difference(&before).cloned().collect();
+    if !enrolled.is_empty() {
+        enrolled.sort();
+        // Show the fingerprint itself, right here: a pointer to another page is a check that
+        // rarely happens, and this is the one moment the user is looking at this server.
+        let fingerprints: Vec<Value> = {
+            let s = shared.lock().unwrap();
+            enrolled
+                .iter()
+                .map(|host| {
+                    json!({"host":host,"fingerprint":s.vault.data["sshHostKeys"][host]["fingerprint"]})
+                })
+                .collect()
+        };
+        result["message"] = json!(format!(
+            "{}。首次连接，已记录服务器指纹：{}；请与服务器管理员提供的指纹核对，之后可在「设置 › SSH 服务器指纹」管理",
+            text(&result, "message"),
+            fingerprints
+                .iter()
+                .map(|f| format!("{} {}", text(f, "host"), text(f, "fingerprint")))
+                .collect::<Vec<_>>()
+                .join("、")
+        ));
+        result["enrolledHosts"] = json!(enrolled);
+        result["enrolledFingerprints"] = json!(fingerprints);
+    }
+    Ok(result)
+}
+fn admin(
+    shared: &Shared,
+    method: &str,
+    path: &str,
+    caller: &Caller,
+    mut body: Value,
+    query: &HashMap<String, String>,
+    port: u16,
+) -> Result<Value> {
+    let session_header = caller.session;
+    let mut s = shared.lock().unwrap();
+    if method == "GET" && path == "status" {
+        return Ok(
+            // While a keychain unlock is waiting on the system's confirmation, do not query the
+            // keychain again: that query can block behind the prompt, and this handler holds the
+            // state lock, so every request (the health probe, AI calls) would stall with it.
+            // The unlock in flight already tells us an entry exists.
+            json!({"initialized":s.vault.initialized(),"unlocked":s.vault.unlocked(),"loggedIn":s.sessions.contains(session_header),"requireWriteApproval":s.settings.require_write_approval,"approvalsInUse":approvals_in_use(&s),"aiActivity":if s.sessions.contains(session_header) { ai_activity(&s) } else { Value::Null },"dataDir":s.vault.dir,"service":s.mode,"serviceSupported":crate::service::supported() && s.mode != EMBEDDED_MODE,"autoLockSupported":crate::maintenance::auto_lock_supported(),"executable":s.cli.clone().or_else(|| std::env::current_exe().ok()),"keychainSupported":crate::keychain::supported(),"keychainSaved":crate::keychain::supported() && (s.keychain_busy || crate::keychain::account(&s.vault.dir).is_ok_and(|a| crate::keychain::saved(&a))),"uptimeSeconds":s.started_at.elapsed().as_secs(),"backend":"rust","version":env!("CARGO_PKG_VERSION")}),
+        );
+    }
+    // A sleep notification can arrive while Keychain authentication is still in flight.
+    // Keep new unlocks out until the native monitor reports that wake-up has completed.
+    if s.sleeping
+        && s.settings.auto_lock != "never"
+        && ["setup", "unlock", "unlock-keychain", "handover/resume"].contains(&path)
+    {
+        return error(423, "Mac 正在睡眠，请唤醒后解锁");
+    }
+    if method == "POST" && path == "setup" {
+        s.vault.setup(text(&body, "password"))?;
+        crate::log("vault_initialized", "setup");
+        s.auth_epoch += 1;
+        s.vault.cancel_handover();
+        let mut result = session(&mut s);
+        remember_master(&s, &body, &mut result);
+        return Ok(result);
+    }
+    if method == "POST" && path == "unlock" {
+        master(&mut s, text(&body, "password"), true)?;
+        crate::log("vault_unlocked", "master password accepted");
+        s.auth_epoch += 1;
+        s.vault.cancel_handover();
+        let mut result = session(&mut s);
+        remember_master(&s, &body, &mut result);
+        return Ok(result);
+    }
+    if method == "POST" && path == "unlock-keychain" {
+        // This route hands a session to whoever asked, and the only human check is a system
+        // prompt that names Warden, not the requester. Any local process could otherwise ask,
+        // wait for the user to approve what looks like Warden's own prompt, and walk away
+        // with an admin session. Only the shell that hosts this gateway may start it.
+        if !from_shell(&s, caller) {
+            crate::log("keychain_unlock_rejected", "reason=not_shell");
+            return error(403, "钥匙串解锁只能在 Warden 界面里使用");
+        }
+        ensure!(crate::keychain::supported(), "此环境不支持钥匙串");
+        let attempt = Instant::now();
+        keychain_request_allowed(
+            s.vault.unlocked(),
+            s.keychain_busy,
+            s.blocked,
+            s.keychain_last_attempt,
+            attempt,
+        )?;
+        s.keychain_last_attempt = Some(attempt);
+        let account = crate::keychain::account(&s.vault.dir)?;
+        let epoch = s.auth_epoch;
+        s.keychain_busy = true;
+        drop(s);
+        // The system dialog must never block lock requests or connector authorization.
+        let password = crate::keychain::read(&account);
+        let mut s = shared.lock().unwrap();
+        s.keychain_busy = false;
+        ensure!(
+            s.auth_epoch == epoch && crate::keychain::account(&s.vault.dir)? == account,
+            "解锁请求已失效，请重试"
+        );
+        let password = password?;
+        master(&mut s, std::str::from_utf8(&password)?, true)?;
+        s.auth_epoch += 1;
+        s.vault.cancel_handover();
+        crate::log("vault_unlocked", "macOS user authentication accepted");
+        return Ok(session(&mut s));
+    }
+    if method == "POST" && path == "handover/resume" {
+        let mode = s.mode.clone();
+        s.vault.resume_handover(text(&body, "ticket"), &mode)?;
+        s.auth_epoch += 1;
+        crate::log("handover_resumed", &mode);
+        return Ok(session(&mut s));
+    }
+    // The tray's "lock" has no session to send: the session lives in the page, and the tray is
+    // the shell. Locking only ever takes access away, so the shell's own key is enough for it;
+    // any other caller without a session is refused as before.
+    if method == "POST"
+        && path == "lock"
+        && !s.sessions.contains(session_header)
+        && from_shell(&s, caller)
+    {
+        lock_by_administrator(&mut s, "shell");
+        return Ok(json!({"ok":true}));
+    }
+    if !s.sessions.contains(session_header) {
+        return error(401, "请先输入主密码");
+    }
+    if !s.vault.unlocked() {
+        return error(423, "Warden 已锁定");
+    }
+    let parts: Vec<_> = path.split('/').collect();
+    match (method, parts.as_slice()) {
+        ("POST", ["lock"]) => {
+            lock_by_administrator(&mut s, "administrator");
+            Ok(json!({"ok":true}))
+        }
+        ("POST", ["handover", "prepare"]) => {
+            let ticket = s.vault.prepare_handover(text(&body, "mode"))?;
+            crate::log("handover_prepared", text(&body, "mode"));
+            Ok(json!({"ticket":ticket}))
+        }
+        ("POST", ["handover", "cancel"]) => {
+            s.vault.cancel_handover();
+            Ok(json!({"ok":true}))
+        }
+        ("POST", ["keychain", "forget"]) => {
+            crate::keychain::forget(&crate::keychain::account(&s.vault.dir)?)?;
+            crate::log("keychain_forgotten", "administrator");
+            Ok(json!({"ok":true}))
+        }
+        ("GET", ["ai-clients"]) => Ok(crate::integrations::detect(
+            &crate::integrations::Context::system(),
+        )),
+        ("POST", ["ai-clients", id, "install"]) => {
+            let token_id = text(&body, "tokenId");
+            let item = s.vault.data["tokens"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == token_id && usable(t))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("令牌不存在、已吊销或已过期"))?;
+            let token = if !text(&item, "secret").is_empty() {
+                text(&item, "secret")
+            } else {
+                text(&body, "token")
+            };
+            ensure!(
+                !token.is_empty() && crate::hash_token(token) == text(&item, "hash"),
+                "令牌原文无效，请重新获取接入信息"
+            );
+            let result = crate::integrations::install(
+                &crate::integrations::Context::system(),
+                id,
+                token,
+                port,
+                text(&body, "revision"),
+                body["replace"] == true,
+            )?;
+            // Do not report a completed file write as failed if the audit store becomes unavailable afterwards.
+            let audit = s.audit.clone();
+            drop(s);
+            if let Err(e) = audit.record(&json!({"client":"管理员","via":"app","connection":"","action":"install_mcp","content":format!("配置全局 MCP：{id}"),"status":"ok"})) {
+                crate::log("mcp_config_audit_failed", &e.to_string());
+            }
+            Ok(result)
+        }
+        ("GET", ["ssh-hostkeys"]) => Ok(s.vault.data["sshHostKeys"]
+            .as_object()
+            .map(|pins| json!(pins))
+            .unwrap_or(json!({}))),
+        ("POST", ["ssh-hostkeys", "forget"]) => {
+            master(&mut s, text(&body, "password"), false)?;
+            let identity = text(&body, "identity");
+            let expected = text(&body, "fingerprint");
+            ensure!(
+                !expected.is_empty()
+                    && text(&s.vault.data["sshHostKeys"][identity], "fingerprint") == expected,
+                "指纹记录已变化，请重新查看"
+            );
+            let mut data = s.vault.data.clone();
+            data["sshHostKeys"]
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("指纹记录不存在"))?
+                .remove(identity);
+            s.vault.commit(data)?;
+            let audit = s.audit.clone();
+            drop(s);
+            audit.record(&json!({"client":"管理员","via":"app","connection":identity,"action":"forget_ssh_host","content":"验证主密码后移除 SSH 指纹信任","status":"ok"}))?;
+            crate::log("ssh_host_key_forgotten", identity);
+            Ok(json!({"ok":true}))
+        }
+        ("GET", ["types"]) => Ok(types()),
+        ("GET", ["connections"]) => Ok(json!(
+            connections(&s)
+                .iter()
+                .cloned()
+                .map(public)
+                .collect::<Vec<_>>()
+        )),
+        ("GET", ["ssh-keys"]) => Ok(ssh_keys()),
+        // Lets the form prefill from a host the user already configured for ssh.
+        ("GET", ["ssh-config"]) => Ok(crate::ssh_config::load(&crate::service::home())),
+        ("POST", ["connections", id, "permissions"]) => {
+            let current = connections(&s)
+                .iter()
+                .find(|c| c["id"] == *id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("连接不存在"))?;
+            if body["expected"] != permission_snapshot(&current) {
+                return coded(409, "permission_changed", "权限已变化，请刷新后重试");
+            }
+            let mut patch = public(current.clone());
+            ensure!(body["readonly"].is_boolean(), "只读权限格式无效");
+            patch["readonly"] = body["readonly"].clone();
+            if current["type"] == "ssh" {
+                ensure!(
+                    ["readonly", "allowlist", "unrestricted"].contains(&text(&body, "sshPolicy")),
+                    "SSH 命令策略无效"
+                );
+                ensure!(
+                    body["readonly"] == (body["sshPolicy"] == "readonly"),
+                    "SSH 权限状态不一致"
+                );
+                ensure!(
+                    body["sshPolicy"] != "allowlist"
+                        || body["commandAllowlist"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().all(Value::is_string)),
+                    "命令名单格式无效"
+                );
+                patch["sshPolicy"] = body["sshPolicy"].clone();
+                patch["commandAllowlist"] = if body["sshPolicy"] == "allowlist" {
+                    body["commandAllowlist"].clone()
+                } else {
+                    Value::Null
+                };
+            }
+            let mut next = draft(&mut patch, &s)?;
+            next["updatedAt"] = json!(now());
+            let before = permission_snapshot(&current);
+            let after = permission_snapshot(&next);
+            // Record the administrator's intent before committing; audit failure must not silently widen access.
+            let mut event = json!({"client":"管理员","via":"app","connection":current["name"],"connType":current["type"],"environment":current["environment"],"action":"connection_permissions","content":format!("修改连接权限：{before} → {after}")});
+            let audit = s.audit.clone();
+            let epoch = s.auth_epoch;
+            drop(s);
+            let audit_id = audit.begin(&event).map_err(audit_unavailable)?;
+            let mut s = shared.lock().unwrap();
+            if !s.vault.unlocked()
+                || s.auth_epoch != epoch
+                || !s.sessions.contains(session_header)
+                || !connections(&s).iter().any(|c| c == &current)
+            {
+                drop(s);
+                event["status"] = json!("denied");
+                event["message"] = json!("连接或管理会话已变化，未修改权限");
+                audit.finish(audit_id, &event).map_err(audit_unavailable)?;
+                return coded(409, "permission_changed", text(&event, "message"));
+            }
+            let mut data = s.vault.data.clone();
+            let entry = data["connections"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|c| c["id"] == *id)
+                .unwrap();
+            *entry = next.clone();
+            let committed = s.vault.commit(data);
+            drop(s);
+            if let Err(e) = committed {
+                event["status"] = json!("error");
+                event["message"] = json!(e.to_string());
+                if let Err(audit_error) = audit.finish(audit_id, &event) {
+                    crate::log("permission_audit_finish_failed", &audit_error.to_string());
+                }
+                crate::log(
+                    "connection_permissions_failed",
+                    &format!("id={id} error={e}"),
+                );
+                return Err(e);
+            }
+            event["status"] = json!("ok");
+            if let Err(e) = audit.finish(audit_id, &event) {
+                crate::log("permission_audit_finish_failed", &e.to_string());
+            }
+            crate::log(
+                "connection_permissions_changed",
+                &format!("id={id} before={before} after={after}"),
+            );
+            Ok(public(next))
+        }
+        ("POST", ["connections"]) => {
+            ensure!(!text(&body, "name").trim().is_empty(), "名称和类型必填");
+            ensure!(
+                !connections(&s)
+                    .iter()
+                    .any(|c| c["name"] == body["name"] && c["id"] != body["id"]),
+                "连接名已存在"
+            );
+            let moved = confirm_move(&mut s, &body)?;
+            let mut conn = draft(&mut body, &s)?;
+            conn["updatedAt"] = json!(now());
+            let previous = connections(&s).iter().find(|c| c["id"] == conn["id"]);
+            let changed: Vec<&str> = POLICY_FIELDS
+                .iter()
+                .filter(|(field, _)| {
+                    previous.is_some_and(|old| rule_value(old, field) != rule_value(&conn, field))
+                })
+                .map(|(_, label)| *label)
+                .collect();
+            let created = previous.is_none();
+            let mut data = s.vault.data.clone();
+            let all = data["connections"].as_array_mut().unwrap();
+            // The list order is the administrator's own arrangement, so an edit must stay where it
+            // is; only a new connection goes to the end.
+            match all.iter_mut().find(|c| c["id"] == conn["id"]) {
+                Some(entry) => *entry = conn.clone(),
+                None => all.push(conn.clone()),
+            }
+            s.vault.commit(data)?;
+            crate::log("connection_saved", text(&conn, "id"));
+            let audit = s.audit.clone();
+            drop(s);
+            if moved {
+                admin_record(
+                    &audit,
+                    "connection_moved",
+                    &conn,
+                    "修改地址或跳板并沿用已保存的凭据".into(),
+                );
+            }
+            if created {
+                let access = if conn["readonly"] == true {
+                    "只读"
+                } else {
+                    "可写"
+                };
+                admin_record(
+                    &audit,
+                    "connection_created",
+                    &conn,
+                    format!("新增连接（{access}）"),
+                );
+            } else if !changed.is_empty() {
+                admin_record(
+                    &audit,
+                    "connection_rules_changed",
+                    &conn,
+                    format!("修改访问规则：{}", changed.join("、")),
+                );
+            }
+            Ok(public(conn))
+        }
+        // Switching a connection off keeps its settings and grants; only the AI's access stops.
+        ("POST", ["connections", id, "enabled"]) => {
+            ensure!(body["enabled"].is_boolean(), "启用状态格式无效");
+            let enabled = body["enabled"] == true;
+            let mut data = s.vault.data.clone();
+            let entry = data["connections"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|c| c["id"] == *id)
+                .ok_or_else(|| anyhow::anyhow!("连接不存在"))?;
+            if enabled {
+                entry.as_object_mut().unwrap().remove("disabled");
+            } else {
+                entry["disabled"] = json!(true);
+            }
+            entry["updatedAt"] = json!(now());
+            let saved = entry.clone();
+            s.vault.commit(data)?;
+            let audit = s.audit.clone();
+            drop(s);
+            let content = if enabled {
+                "重新启用连接"
+            } else {
+                "停用连接：AI 暂时不能访问"
+            };
+            if let Err(e) = audit.record(&json!({"client":"管理员","via":"app","connection":saved["name"],"connType":saved["type"],"environment":saved["environment"],"action":if enabled {"connection_enabled"} else {"connection_disabled"},"content":content,"status":"ok"})) {
+                crate::log("audit_record_failed", &e.to_string());
+            }
+            crate::log(
+                if enabled {
+                    "connection_enabled"
+                } else {
+                    "connection_disabled"
+                },
+                id,
+            );
+            Ok(public(saved))
+        }
+        ("POST", ["connections", "order"]) => {
+            // The page sends the complete arrangement. Anything other than a permutation of the
+            // saved connections means its list is stale, and applying it could drop or duplicate one.
+            let wanted: Vec<&str> = body["ids"]
+                .as_array()
+                .map(|ids| ids.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let current = connections(&s);
+            let unique: HashSet<&str> = wanted.iter().copied().collect();
+            if wanted.len() != current.len()
+                || unique.len() != current.len()
+                || !current.iter().all(|c| unique.contains(text(c, "id")))
+            {
+                return coded(409, "connections_changed", "连接列表已变化，请刷新后重试");
+            }
+            let ordered: Vec<Value> = wanted
+                .iter()
+                .filter_map(|id| current.iter().find(|c| text(c, "id") == *id).cloned())
+                .collect();
+            let mut data = s.vault.data.clone();
+            data["connections"] = json!(ordered);
+            s.vault.commit(data)?;
+            crate::log("connections_reordered", &format!("count={}", wanted.len()));
+            Ok(json!({"ok":true}))
+        }
+        ("DELETE", ["connections", id]) => {
+            let users: Vec<_> = connections(&s)
+                .iter()
+                .filter(|c| c["via"] == *id)
+                .map(|c| text(c, "name"))
+                .collect();
+            ensure!(
+                users.is_empty(),
+                "还有连接把它当跳板机：{}",
+                users.join("、")
+            );
+            let mut data = s.vault.data.clone();
+            data["connections"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|c| c["id"] != *id);
+            // Remove stale grants atomically with the resource, including per-connection overrides.
+            for token in data["tokens"].as_array_mut().unwrap() {
+                if let Some(scope) = token["connections"].as_array_mut() {
+                    scope.retain(|value| value != id);
+                }
+                if let Some(modes) = token["connectionModes"].as_object_mut() {
+                    modes.remove(*id);
+                }
+            }
+            // Only the labels: the audit line has no use for the connection's secrets.
+            let removed = connections(&s)
+                .iter()
+                .find(|c| c["id"] == *id)
+                .map(|c| json!({"name":c["name"],"type":c["type"],"environment":c["environment"]}));
+            s.vault.commit(data)?;
+            crate::log("connection_deleted", id);
+            if let Some(removed) = removed {
+                let audit = s.audit.clone();
+                drop(s);
+                admin_record(&audit, "connection_deleted", &removed, "删除连接".into());
+                if let Err(e) = audit.forget_connection(id) {
+                    crate::log("connection_activity_failed", &e.to_string());
+                }
+            }
+            Ok(json!({"ok":true}))
+        }
+        ("POST", ["connections", "test"]) => {
+            // Testing a draft dials out with the saved secrets just as saving would.
+            confirm_move(&mut s, &body)?;
+            let conn = crate::vault::SensitiveJson(draft(&mut body, &s)?);
+            let all =
+                crate::vault::SensitiveJson(Value::Array(execution_chain(connections(&s), &conn)));
+            drop(s);
+            test_connection(shared, &conn, all.as_array().unwrap())
+        }
+        ("POST", ["connections", id, "test"]) => {
+            let conn = connections(&s)
+                .iter()
+                .find(|c| c["id"] == *id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("连接不存在"))?;
+            let conn = crate::vault::SensitiveJson(conn);
+            let all =
+                crate::vault::SensitiveJson(Value::Array(execution_chain(connections(&s), &conn)));
+            drop(s);
+            test_connection(shared, &conn, all.as_array().unwrap())
+        }
+        ("POST", ["connections", id, "reveal"]) => {
+            let conn = connections(&s)
+                .iter()
+                .find(|c| c["id"] == *id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("连接不存在"))?;
+            let conn = crate::vault::SensitiveJson(conn);
+            master(&mut s, text(&body, "password"), false)?;
+            let audit = s.audit.clone();
+            let epoch = s.auth_epoch;
+            drop(s);
+            audit.record(&json!({"client":"管理员","via":"app","connection":conn["name"],"connType":conn["type"],"action":"reveal","content":"查看已保存的密码","status":"ok"}))?;
+            let s = shared.lock().unwrap();
+            ensure!(
+                s.vault.unlocked() && s.auth_epoch == epoch && s.sessions.contains(session_header),
+                "管理会话已失效，未返回凭据"
+            );
+            ensure!(
+                connections(&s).iter().any(|current| current == &*conn),
+                "连接已变化，未返回凭据"
+            );
+
+            Ok(
+                json!({"password":text(&conn,"password"),"privateKey":text(&conn,"privateKey"),"passphrase":text(&conn,"passphrase")}),
+            )
+        }
+        ("GET", ["token-activity"]) => {
+            let audit = s.audit.clone();
+            drop(s);
+            audit.token_activity()
+        }
+        ("GET", ["connection-activity"]) => {
+            let audit = s.audit.clone();
+            drop(s);
+            audit.connection_activity()
+        }
+        ("GET", ["tokens"]) => Ok(json!(
+            s.vault.data["tokens"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .cloned()
+                .map(public_token)
+                .collect::<Vec<_>>()
+        )),
+        ("POST", ["tokens"]) => {
+            ensure!(
+                !text(&body, "name").trim().is_empty(),
+                "请填写这个令牌给谁用，如 Claude Code"
+            );
+            // 有效期：不传为永久；界面提供 30 / 90 天。
+            let expires_at = expires_at(&body)?;
+            let token = format!("wd_{}", crate::random_token());
+            let item = json!({"id":uuid::Uuid::new_v4().to_string(),"name":body["name"],"prefix":&token[..7],"hash":crate::hash_token(&token),"secret":token,"createdAt":now(),"expiresAt":expires_at,"revoked":false,"connections":normalize_scope(&body,&s)?,"connectionModes":normalize_modes(&body,&s)?});
+            let mut data = s.vault.data.clone();
+            data["tokens"].as_array_mut().unwrap().push(item.clone());
+            s.vault.commit(data)?;
+            let mut output = public_token(item);
+            let audit = s.audit.clone();
+            drop(s);
+            admin_record(
+                &audit,
+                "token_issued",
+                &Value::Null,
+                format!(
+                    "签发令牌「{}」：{}",
+                    text(&output, "name"),
+                    scope_summary(&output)
+                ),
+            );
+            output["token"] = json!(token);
+            crate::log("token_issued", text(&output, "id"));
+            Ok(output)
+        }
+        // Reusable secrets stay inside the encrypted vault; ordinary listing never returns them.
+        ("POST", ["tokens", id, "reveal"]) => {
+            master(&mut s, text(&body, "password"), false)?;
+            let item = s.vault.data["tokens"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == *id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("令牌不存在"))?;
+            ensure!(item["revoked"] != true, "令牌已吊销");
+            ensure!(!expired(&item), "令牌已过期，请签发新令牌");
+            ensure!(
+                !text(&item, "secret").is_empty(),
+                "旧令牌未保存原文，无法还原；请使用已保存的令牌或签发新令牌"
+            );
+            let audit = s.audit.clone();
+            let epoch = s.auth_epoch;
+            drop(s);
+            audit.record(&json!({"client":"管理员","via":"app","connection":"","action":"reveal_token","content":"查看令牌接入信息","status":"ok"}))?;
+            let s = shared.lock().unwrap();
+            ensure!(
+                s.vault.unlocked() && s.auth_epoch == epoch && s.sessions.contains(session_header),
+                "管理会话已失效，未返回凭据"
+            );
+            ensure!(
+                s.vault.data["tokens"]
+                    .as_array()
+                    .is_some_and(|tokens| tokens
+                        .iter()
+                        .any(|current| current == &item && usable(current))),
+                "令牌已变化，未返回凭据"
+            );
+
+            crate::log("token_revealed", id);
+            Ok(json!({"token":item["secret"]}))
+        }
+        // 续期：令牌原文不变，AI 工具里的配置无需改动；已过期的也能恢复，已吊销的不行。
+        ("POST", ["tokens", id, "expiry"]) => {
+            let expires = expires_at(&body)?;
+            let mut data = s.vault.data.clone();
+            let item = data["tokens"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|t| t["id"] == *id)
+                .ok_or_else(|| anyhow::anyhow!("令牌不存在"))?;
+            ensure!(item["revoked"] != true, "令牌已吊销，无法续期");
+            item["expiresAt"] = expires.clone();
+            let name = text(item, "name").to_string();
+            s.vault.commit(data)?;
+            let until = expires
+                .as_str()
+                .map(|d| format!("至 {}", &d[..10]))
+                .unwrap_or("为永久".into());
+            let audit = s.audit.clone();
+            drop(s);
+            if let Err(e) = audit.record(&json!({"client":"管理员","via":"app","connection":"","action":"renew_token","content":format!("令牌「{name}」续期{until}"),"status":"ok"})) {
+                crate::log("audit_record_failed", &e.to_string());
+            }
+            crate::log("token_renewed", id);
+            Ok(json!({"ok":true,"expiresAt":expires}))
+        }
+        // Unlike revoking, switching a token off can be undone and keeps its scope and secret.
+        ("POST", ["tokens", id, "enabled"]) => {
+            ensure!(body["enabled"].is_boolean(), "启用状态格式无效");
+            let enabled = body["enabled"] == true;
+            let mut data = s.vault.data.clone();
+            let item = data["tokens"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|t| t["id"] == *id)
+                .ok_or_else(|| anyhow::anyhow!("令牌不存在"))?;
+            ensure!(item["revoked"] != true, "令牌已吊销，不能再启用或停用");
+            if enabled {
+                item.as_object_mut().unwrap().remove("disabled");
+            } else {
+                item["disabled"] = json!(true);
+            }
+            let saved = item.clone();
+            s.vault.commit(data)?;
+            let audit = s.audit.clone();
+            drop(s);
+            let name = text(&saved, "name");
+            let content = if enabled {
+                format!("重新启用令牌「{name}」")
+            } else {
+                format!("停用令牌「{name}」：该 AI 暂时不能访问")
+            };
+            if let Err(e) = audit.record(&json!({"client":"管理员","via":"app","connection":"","action":if enabled {"token_enabled"} else {"token_disabled"},"content":content,"status":"ok"})) {
+                crate::log("audit_record_failed", &e.to_string());
+            }
+            crate::log(
+                if enabled {
+                    "token_enabled"
+                } else {
+                    "token_disabled"
+                },
+                id,
+            );
+            Ok(public_token(saved))
+        }
+        // The name is only a label: grants and audit attribution go by the token id.
+        ("POST", ["tokens", id, "name"]) => {
+            let name = text(&body, "name").trim().to_string();
+            ensure!(!name.is_empty(), "请填写这个令牌给谁用，如 Claude Code");
+            ensure!(
+                name.chars().count() <= TOKEN_NAME_MAX_CHARS,
+                "令牌名称最多 {TOKEN_NAME_MAX_CHARS} 个字"
+            );
+            let mut data = s.vault.data.clone();
+            let item = data["tokens"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|t| t["id"] == *id)
+                .ok_or_else(|| anyhow::anyhow!("令牌不存在"))?;
+            let previous = text(item, "name").to_string();
+            item["name"] = json!(name);
+            let saved = item.clone();
+            s.vault.commit(data)?;
+            let audit = s.audit.clone();
+            drop(s);
+            if previous != name
+                && let Err(e) = audit.record(&json!({"client":"管理员","via":"app","connection":"","action":"token_renamed","content":format!("令牌「{previous}」改名为「{name}」"),"status":"ok"}))
+            {
+                crate::log("audit_record_failed", &e.to_string());
+            }
+            crate::log("token_renamed", id);
+            Ok(public_token(saved))
+        }
+        ("POST", ["tokens", id, action]) if *action == "scope" || *action == "revoke" => {
+            let modes = if *action == "scope" {
+                normalize_modes(&body, &s)?
+            } else {
+                Value::Null
+            };
+            let scope = if *action == "scope" {
+                normalize_scope(&body, &s)?
+            } else {
+                Value::Null
+            };
+            let mut data = s.vault.data.clone();
+            let item = data["tokens"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|t| t["id"] == *id)
+                .ok_or_else(|| anyhow::anyhow!("令牌不存在"))?;
+            if *action == "scope" {
+                item["connections"] = scope;
+                item["connectionModes"] = modes;
+            } else {
+                item["revoked"] = json!(true);
+            }
+            let content = if *action == "scope" {
+                format!(
+                    "令牌「{}」的授权范围改为{}",
+                    text(item, "name"),
+                    scope_summary(item)
+                )
+            } else {
+                format!("吊销令牌「{}」", text(item, "name"))
+            };
+            s.vault.commit(data)?;
+            let audit = s.audit.clone();
+            drop(s);
+            admin_record(
+                &audit,
+                if *action == "scope" {
+                    "token_scope_changed"
+                } else {
+                    "token_revoked"
+                },
+                &Value::Null,
+                content,
+            );
+            crate::log(
+                if *action == "scope" {
+                    "token_scope_changed"
+                } else {
+                    "token_revoked"
+                },
+                id,
+            );
+            Ok(json!({"ok":true}))
+        }
+        // The App has no file API; the gateway writes to a path the user picked in a system save panel.
+        ("POST", ["audit", "export"]) => {
+            let path = PathBuf::from(text(&body, "path"));
+            ensure!(path.is_absolute(), "导出路径必须是绝对路径");
+            ensure!(
+                path.extension().is_some_and(
+                    |e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("json")
+                ),
+                "只支持导出为 .csv 或 .json"
+            );
+            let filters: HashMap<String, String> = body
+                .as_object()
+                .map(|o| {
+                    o.iter()
+                        .filter(|(k, _)| k.as_str() != "path")
+                        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let audit = s.audit.clone();
+            drop(s);
+            let count = audit.export(&filters, &path)?;
+            audit.record(&json!({"client":"管理员","via":"app","connection":"","action":"export_audit","content":format!("导出 {count} 条审计记录到 {}", path.display()),"status":"ok"}))?;
+            Ok(json!({"count":count,"path":path.display().to_string()}))
+        }
+        ("GET", ["audit-review"]) => {
+            let audit = s.audit.clone();
+            drop(s);
+            audit.work_review(query)
+        }
+        ("GET", ["audit-task"]) => {
+            let token_id = query.get("tokenId").map(String::as_str).unwrap_or("");
+            let task_id = query.get("taskId").map(String::as_str).unwrap_or("");
+            ensure!(
+                !token_id.is_empty() && !task_id.is_empty(),
+                "需要 tokenId 和 taskId"
+            );
+            let audit = s.audit.clone();
+            drop(s);
+            audit.task_summary(token_id, task_id)
+        }
+        ("GET", ["audit-changes"]) => {
+            let number = |key: &str, fallback: i64| -> Result<i64> {
+                Ok(query
+                    .get(key)
+                    .map(|value| value.parse::<i64>())
+                    .transpose()?
+                    .unwrap_or(fallback))
+            };
+            let after = number("after", 0)?;
+            let limit = number("limit", 100)?;
+            ensure!(after >= 0 && limit >= 1, "变更游标或数量无效");
+            let actor = query
+                .get("actor")
+                .map(String::as_str)
+                .unwrap_or("all")
+                .to_string();
+            let audit = s.audit.clone();
+            drop(s);
+            audit.changes(after, limit as usize, &actor)
+        }
+        ("GET", ["audit-denials"]) => {
+            let after = query
+                .get("after")
+                .map(|value| value.parse::<i64>())
+                .transpose()?
+                .unwrap_or(0);
+            ensure!(after >= 0, "已读位置无效");
+            let audit = s.audit.clone();
+            drop(s);
+            audit.denied_summary(after)
+        }
+        ("GET", ["audit"]) => {
+            // Searches may scan the whole table; never hold the state lock while they run.
+            let audit = s.audit.clone();
+            drop(s);
+            audit.query(query)
+        }
+        ("GET", ["approvals"]) => Ok(s.approvals.list()),
+        ("GET", ["approvals", id]) => s.approvals.detail(id),
+        ("POST", ["approvals", id]) => {
+            let allow = body["allow"]
+                .as_bool()
+                .ok_or_else(|| anyhow::anyhow!("审批决定无效"))?;
+            s.approvals.decide(id, allow)?;
+            crate::log("approval_decided", &format!("id={id} allow={allow}"));
+            Ok(json!({"ok":true}))
+        }
+        ("GET", ["settings"]) => {
+            let mut value = serde_json::to_value(&s.settings)?;
+            if let Some(warning) = &s.settings.load_warning {
+                value["warning"] = json!(warning);
+            }
+            Ok(value)
+        }
+        ("POST", ["settings"]) => {
+            // Partial updates: fields not sent keep their current values.
+            let mut merged = serde_json::to_value(&s.settings)?;
+            for (key, value) in body.as_object().into_iter().flatten() {
+                merged[key] = value.clone();
+            }
+            let next: Settings = serde_json::from_value(merged)?;
+            crate::settings::save(&s.vault.dir, &next)?;
+            // The vault's copy is the one that counts (see `adopt_sealed_settings`). If sealing
+            // fails the request fails and the old value stays in force; the next unlock puts
+            // the file back in step.
+            if next.require_write_approval != s.settings.require_write_approval {
+                seal_write_approval(&mut s, next.require_write_approval)?;
+            }
+            let retention_changed = next.audit_retention_days != s.settings.audit_retention_days;
+            // The two switches that decide how much stands between the AI and a write, or
+            // between a walked-away laptop and the vault.
+            let mut loosened = Vec::new();
+            if next.require_write_approval != s.settings.require_write_approval {
+                loosened.push(format!(
+                    "写操作需人工确认：{}",
+                    if next.require_write_approval {
+                        "开启"
+                    } else {
+                        "关闭"
+                    }
+                ));
+            }
+            if next.auto_lock != s.settings.auto_lock {
+                loosened.push(format!(
+                    "自动锁定：{} → {}",
+                    s.settings.auto_lock, next.auto_lock
+                ));
+            }
+            s.settings = next.clone();
+            crate::log(
+                "settings_saved",
+                &format!(
+                    "auditRetentionDays={} autoLock={} requireWriteApproval={}",
+                    next.audit_retention_days, next.auto_lock, next.require_write_approval
+                ),
+            );
+            let audit = s.audit.clone();
+            drop(s);
+            if !loosened.is_empty() {
+                admin_record(
+                    &audit,
+                    "settings_changed",
+                    &Value::Null,
+                    loosened.join("；"),
+                );
+            }
+            if retention_changed {
+                match audit.purge(next.audit_retention_days) {
+                    Ok(n) => crate::log("audit_purged", &n.to_string()),
+                    Err(e) => crate::log("audit_purge_failed", &e.to_string()),
+                }
+            }
+            Ok(serde_json::to_value(&next)?)
+        }
+        ("POST", ["master-password"]) => {
+            master(&mut s, text(&body, "password"), false)?;
+            let next = text(&body, "newPassword");
+            ensure!(
+                next != text(&body, "password"),
+                "新主密码不能和当前主密码相同"
+            );
+            // The Keychain record is bound to the vault salt, so it has to move with the new salt.
+            let keychain_account = crate::keychain::supported()
+                .then(|| crate::keychain::account(&s.vault.dir).ok())
+                .flatten()
+                .filter(|account| crate::keychain::saved(account));
+            s.vault.rekey(next)?;
+            s.auth_epoch += 1;
+            s.vault.cancel_handover();
+            crate::log("master_password_changed", "administrator");
+            let mut result = json!({"ok":true});
+            if let Some(old) = keychain_account {
+                let moved = crate::keychain::forget(&old)
+                    .and_then(|_| crate::keychain::account(&s.vault.dir))
+                    .and_then(|account| crate::keychain::save(&account, next));
+                if let Err(e) = moved {
+                    crate::log("keychain_update_failed", &e.to_string());
+                    result["warning"] = json!(format!(
+                        "主密码已修改，但钥匙串没能同步更新（{e}）。请用新主密码解锁，需要时再存入钥匙串。"
+                    ));
+                }
+            }
+            let audit = s.audit.clone();
+            drop(s);
+            if let Err(e) = audit.record(&json!({"client":"管理员","via":"app","connection":"","action":"change_master_password","content":"修改主密码","status":"ok"})) {
+                crate::log("audit_record_failed", &e.to_string());
+            }
+            Ok(result)
+        }
+        ("POST", ["service", action]) if ["install", "uninstall", "stop"].contains(action) => {
+            let dir = s.vault.dir.clone();
+            let mode = s.mode.clone();
+            let action = action.to_string();
+            drop(s);
+            // Installing would register the desktop shell itself as the background service and
+            // exit this process, taking the window with it.
+            ensure!(
+                mode != EMBEDDED_MODE,
+                "网关随 Warden 界面运行，不支持安装为后台服务"
+            );
+            if action == "install" {
+                if mode == "launchd" {
+                    return Ok(json!({"ok":true,"already":true}));
+                }
+                crate::service::install(&dir, port, true)?;
+                std::thread::spawn(|| {
+                    std::thread::sleep(HANDOVER_DELAY);
+                    std::process::exit(0);
+                });
+            } else {
+                if mode != "launchd" {
+                    if action == "uninstall" {
+                        return Ok(json!({"ok":true,"already":true}));
+                    }
+                    bail!("网关不是后台服务，关掉 App 就会停");
+                }
+                std::thread::spawn(move || {
+                    std::thread::sleep(HANDOVER_DELAY);
+                    if let Err(e) = crate::service::control(&action, port) {
+                        crate::log("service_control_failed", &e.to_string());
+                    }
+                });
+            }
+            Ok(json!({"ok":true}))
+        }
+        _ => error(404, "接口不存在"),
+    }
+}
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+/// Protocol-level failures retain the same domain codes as tool failures for all clients.
+fn rpc_failure(id: Value, number: i64, e: &anyhow::Error) -> Value {
+    let mut value = rpc_error(id, number, &e.to_string());
+    value["error"]["data"] = error_body(e);
+    value
+}
+/// Fixed metadata queries share execution authorization, rate limits and audit with user queries.
+fn describe_connection(
+    shared: &Shared,
+    token: &Value,
+    name: &str,
+    task: &Value,
+    via: &str,
+) -> Result<Value> {
+    let visible = list(&shared.lock().unwrap(), token)?;
+    let connection = visible
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| text(c, "name") == name)
+        .ok_or_else(|| anyhow::anyhow!("连接不存在或令牌无权访问"))?;
+    let kind = text(connection, "type");
+    let query = match kind {
+        "mysql" | "mariadb" => {
+            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION"
+        }
+        "postgres" => {
+            "SELECT table_schema, table_name, column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY table_schema, table_name, ordinal_position"
+        }
+        "sqlserver" => {
+            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
+        }
+        "sqlite" => {
+            "SELECT s.name AS table_name, p.name AS column_name, p.type AS data_type FROM sqlite_schema AS s JOIN pragma_table_info(s.name) AS p WHERE s.type IN ('table', 'view') AND s.name NOT LIKE 'sqlite_%' ORDER BY s.name, p.cid"
+        }
+        "clickhouse" => {
+            "SELECT database, table, name, type FROM system.columns WHERE database = currentDatabase() ORDER BY table, position"
+        }
+        "mongodb" => r#"{"operation":"listCollections"}"#,
+        _ => return error(400, "此类型暂不支持结构发现，请使用对应查询工具读取元数据"),
+    };
+    let mut structure = execute(
+        shared,
+        token,
+        via,
+        name,
+        kind,
+        query,
+        CallOptions {
+            limit: &Value::Null,
+            task,
+        },
+    )?;
+    // The structure still lists restricted tables and columns; say which ones cannot be read, so
+    // the AI does not plan a query around them.
+    for field in [
+        crate::sql_rules::DENIED_TABLES,
+        crate::sql_rules::DENIED_COLUMNS,
+        "accessRuleUsage",
+    ] {
+        if !connection[field].is_null() {
+            structure[field] = connection[field].clone();
+        }
+    }
+    Ok(structure)
+}
+/// Every tool accepts the same optional task fields so grouping covers listing and discovery too.
+fn with_task_properties(mut properties: Value) -> Value {
+    properties["task_id"] = json!({"type":"string","description":TASK_ID_DESCRIPTION});
+    properties["task"] = json!({"type":"string","description":TASK_TITLE_DESCRIPTION});
+    properties
+}
+fn tools() -> Value {
+    let mut tools = vec![
+        json!({"name":"check_policy","description":"预检查：判断某条 SQL 或命令在指定连接上会被放行还是拒绝，并给出原因码；allowed 仅表示策略允许，requiresApproval 表示执行时是否需要人工确认。不执行、不计入限速、不记审计。拿不准是否允许时先用它，避免反复被拒。","inputSchema":{"type":"object","properties":with_task_properties(json!({"connection":{"type":"string","description":"连接名"},"sql":{"type":"string","description":"要检查的 SQL（SQL 类连接）"},"command":{"type":"string","description":"要检查的命令或 JSON（Redis、SSH、MongoDB、搜索引擎）"}})),"required":["connection"]},"annotations":{"readOnlyHint":true}}),
+        json!({"name":"describe_connection","description":"只读结构发现：MySQL/MariaDB、PostgreSQL、SQLite、ClickHouse 返回表与列定义，MongoDB 返回集合名；默认最多 200 项，truncated 时请用对应查询工具按表筛选。不读取业务行，不支持 SSH、Redis 或搜索引擎。MySQL 需配置默认数据库。受当前令牌权限、限速和审计约束。","inputSchema":{"type":"object","properties":with_task_properties(json!({"connection":{"type":"string"}})),"required":["connection"]},"annotations":{"readOnlyHint":true}}),
+        json!({"name":"list_connections","description":"列出当前令牌有权访问的连接及只读权限，不含凭据。先列出连接，再使用对应类型工具。","inputSchema":{"type":"object","properties":with_task_properties(json!({}))},"annotations":{"readOnlyHint":true}}),
+    ];
+    for kind in crate::catalog::KINDS {
+        let field = crate::catalog::command_field(kind);
+        let description = match *kind {
+            "mongodb" => {
+                "MongoDB 结构化 JSON 字符串。operation: ping/listCollections/find/aggregate/count/insertOne/updateMany/deleteMany；collection 为集合名，filter/projection/sort/document/update 为对象，pipeline 为数组，limit 默认 100、最大 2000。禁止 $out/$merge 和服务端 JavaScript，写操作需要读写连接。"
+            }
+            "http" => {
+                "向一个 HTTP 接口发请求。写成 JSON 字符串：{\"method\":\"GET\",\"path\":\"/api/v1/status\",\"query\":{\"limit\":10}}，可选 body（JSON 或字符串）和 headers（只能设 Accept、Content-Type、Accept-Language）。只写路径，不写主机名：地址和鉴权头由 Warden 按连接的设置添加，你拿不到也不需要鉴权信息。查询参数放进 query，不要拼在 path 里。只读连接只允许 GET 和 HEAD；连接限定了路径时见 list_connections 的 allowedPaths，路径接在 basePath 之后。不跟随重定向（3xx 会原样返回 Location）。返回 status、headers 和 body。"
+            }
+            "elasticsearch" | "opensearch" => {
+                "搜索引擎 JSON 请求字符串，如 {\"method\":\"POST\",\"path\":\"/my-index/_search\",\"body\":{\"query\":{\"match_all\":{}},\"size\":20}}。只读仅允许查询和指定元数据接口，不允许外部 URL 或路径查询参数。"
+            }
+            "ssh" => {
+                "执行 SSH 命令，受连接的命令权限限制：受限连接能用哪些命令、命令怎么写，见 list_connections 的 allowedCommands 和 commandSyntax。超时按连接设置（默认 60 秒，见 list_connections 的 timeoutSecs）。"
+            }
+            "redis" => "执行 redis-cli 格式命令，只读连接仅允许查询；使用 SCAN 替代 KEYS。",
+            "sqlserver" => {
+                "在 SQL Server 执行单条 T-SQL。只读连接只允许 SELECT / WITH 查询，并放在一个总会回滚的事务里执行；不允许 EXEC、SELECT INTO、OPENROWSET 等。没有 LIMIT：限制行数用 SELECT TOP (200) …；默认返回最多 200 行，可用 limit 参数提高到 2000 行。权限拒绝后不要重复原请求，应改为查询或请用户调整授权。全部操作经过令牌授权并审计。"
+            }
+            "sqlite" => {
+                "在管理员选择的本机 SQLite 文件执行单条 SQL。只读连接禁止写入，所有连接均禁止 ATTACH、扩展与文件函数。"
+            }
+            _ => {
+                "执行单条 SQL，只读连接使用数据库只读保护。默认返回最多 200 行，可用 limit 参数提高到 2000 行；建议主动使用 LIMIT 200 并只选择需要的列；响应截断不会减少数据库执行工作。禁止只读 CTE 写入和 EXPLAIN ANALYZE。权限拒绝后不要重复原请求，应改为查询或请用户调整授权。全部操作经过令牌授权并审计。"
+            }
+        };
+        let mut properties = json!({"connection":{"type":"string","description":"连接名，先用 list_connections 确认"}});
+        if *kind != "ssh" {
+            properties["limit"] = json!({"type":"integer","minimum":1,"maximum":2000,"default":200,"description":"返回结果项数上限；配合 SQL LIMIT 或搜索 size 减少数据库工作量。"});
+        }
+        let field_description = match *kind {
+            "mongodb" => "MongoDB 操作 JSON 字符串",
+            "elasticsearch" | "opensearch" => "包含 method、path 和可选 body 的 JSON 字符串",
+            "http" => "包含 method、path 和可选 query、body、headers 的 JSON 字符串",
+            "ssh" => "要执行的命令",
+            "redis" => "redis-cli 格式命令",
+            _ => "一条 SQL 语句",
+        };
+        properties[field] = json!({"type":"string","description":field_description});
+        tools.push(json!({"name":crate::catalog::tool_name(kind),"description":format!("{description} {}", crate::approvals::AI_GUIDANCE),"inputSchema":{"type":"object","properties":with_task_properties(properties),"required":["connection",field]}}));
+    }
+    json!(tools)
+}
+/// Receiving an authenticated request proves reachability, not that a database query succeeded.
+fn observe_token(shared: &Shared, token: &Value, via: &str) {
+    let audit = {
+        let mut s = shared.lock().unwrap();
+        s.last_ai_request = Some(Instant::now());
+        s.audit.clone()
+    };
+    if let Err(e) = audit.touch_token(text(token, "id"), via) {
+        crate::log("token_activity_failed", &e.to_string());
+    }
+}
+/// Handshake and listing events make a new integration visible before its first database query.
+fn record_client_event(
+    shared: &Shared,
+    token: &Value,
+    via: &str,
+    action: &str,
+    result: &Result<Value>,
+    task: &Value,
+) {
+    let audit = shared.lock().unwrap().audit.clone();
+    let (status, message) = match result {
+        Ok(_) => ("ok", None),
+        Err(e) => ("error", Some(e.to_string())),
+    };
+    let content = match action {
+        "initialize" => "MCP 握手",
+        "tools/list" => "读取可用工具",
+        "list_connections" => "列出授权连接",
+        _ => action,
+    };
+    if let Err(e) = audit.record(&json!({"tokenId":token["id"],"client":token["name"],"via":via,"action":action,"content":content,"status":status,"message":message,"taskId":task["id"],"taskTitle":task["title"]})) {
+        crate::log("audit_record_failed", &e.to_string());
+    }
+}
+const CONNECTIONS_RESOURCE: &str = "warden://connections";
+/// Resources let clients like Claude Code attach a connection or its schema with `@` instead of a
+/// tool round-trip. They reuse the same listing and discovery paths, so scope and audit still apply.
+fn resources(shared: &Shared, token: &Value) -> Result<Vec<Value>> {
+    let visible = list(&shared.lock().unwrap(), token)?;
+    let mut items = vec![
+        json!({"uri":CONNECTIONS_RESOURCE,"name":"连接清单","description":"当前令牌可访问的连接及其权限","mimeType":"application/json"}),
+    ];
+    for c in visible.as_array().unwrap() {
+        let mut uri = url::Url::parse(CONNECTIONS_RESOURCE).unwrap();
+        uri.path_segments_mut().unwrap().push(text(c, "name"));
+        let description = if text(c, "description").is_empty() {
+            format!("{} 连接", text(c, "type"))
+        } else {
+            text(c, "description").to_string()
+        };
+        items.push(json!({"uri":uri.to_string(),"name":c["name"],"description":description,"mimeType":"application/json"}));
+    }
+    Ok(items)
+}
+/// Per-connection resources carry the listing entry plus discovered structure where supported;
+/// a discovery failure is reported inside the resource rather than failing the read.
+fn read_resource(shared: &Shared, token: &Value, uri: &str, via: &str) -> Result<Option<Value>> {
+    let visible = list(&shared.lock().unwrap(), token)?;
+    if uri == CONNECTIONS_RESOURCE {
+        return Ok(Some(visible));
+    }
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return Ok(None);
+    };
+    let name = parsed
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .map(percent_decode)
+        .unwrap_or_default();
+    if parsed.scheme() != "warden" || parsed.host_str() != Some("connections") || name.is_empty() {
+        return Ok(None);
+    }
+    let Some(entry) = visible
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| text(c, "name") == name)
+    else {
+        return Ok(None);
+    };
+    let mut value = json!({"connection":entry});
+    let kind = text(entry, "type");
+    if crate::catalog::sql(kind) || kind == "mongodb" {
+        match describe_connection(shared, token, &name, &Value::Null, via) {
+            Ok(schema) => value["schema"] = schema,
+            Err(e) => value["schemaError"] = json!(e.to_string()),
+        }
+    }
+    Ok(Some(value))
+}
+/// The part of MCP that says nothing about the vault: protocol negotiation, liveness, and the
+/// fixed catalog of tools. `None` for every other method.
+fn mcp_handshake(body: &Value) -> Option<Value> {
+    Some(match text(body, "method") {
+        "initialize" => {
+            let version = text(&body["params"], "protocolVersion");
+            let negotiated = if [
+                "2024-11-05",
+                "2025-03-26",
+                "2025-06-18",
+                crate::MCP_PROTOCOL_VERSION,
+            ]
+            .contains(&version)
+            {
+                version
+            } else {
+                crate::MCP_PROTOCOL_VERSION
+            };
+            json!({"protocolVersion":negotiated,"capabilities":{"tools":{"listChanged":false},"resources":{"listChanged":false,"subscribe":false}},"serverInfo":{"name":"warden","version":env!("CARGO_PKG_VERSION")},"instructions":format!("{} {}", MCP_INSTRUCTIONS, crate::approvals::AI_GUIDANCE)})
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools":tools()}),
+        _ => return None,
+    })
+}
+/// What an MCP client gets while the vault is locked: the handshake, and nothing else.
+///
+/// Tokens are checked against hashes kept inside the encrypted vault, so while it is locked no
+/// caller can be told apart from any other. Refusing the handshake for that reason made every
+/// AI tool that starts before the vault is unlocked record the server as failed, and it then
+/// stays failed until someone reconnects it by hand. The handshake carries nothing that needs
+/// protecting: the protocol version and a tool catalog that is the same for every token and
+/// names no connection. So it is answered without a token check, and only it:
+/// - every tool call, the connection list and the resources still need an unlocked vault and a
+///   valid token, exactly as before;
+/// - nothing is written to the audit or the token activity, since there is no identity to
+///   attribute it to and an unauthenticated caller must not be able to fill them;
+/// - a wrong token is not noticed here, only at the first call after unlocking.
+///
+/// Everything else is still refused, but as a well-formed MCP answer over HTTP 200 instead of
+/// an HTTP 423: clients treat a non-2xx status as the transport breaking (the official SDK
+/// throws), which would fail the connection after all. A tool call gets an ordinary failed
+/// tool result saying the vault is locked, so the AI can tell the user and simply try again
+/// after unlocking.
+///
+/// `None` (a request that is not valid JSON-RPC) keeps the plain HTTP refusal.
+fn mcp_while_locked(body: &Value, locked: &anyhow::Error) -> Option<(u16, Value)> {
+    if body["jsonrpc"] != "2.0" || !body["method"].is_string() || body.is_array() {
+        return None;
+    }
+    // Notifications (`notifications/initialized` completes the handshake) expect no reply.
+    if body.get("id").is_none() {
+        return Some((202, Value::Null));
+    }
+    let id = body["id"].clone();
+    let method = text(body, "method");
+    if let Some(value) = mcp_handshake(body) {
+        if method == "initialize" {
+            crate::log(
+                "mcp_handshake_while_locked",
+                "tools stay locked until the vault is unlocked",
+            );
+        }
+        return Some((200, json!({"jsonrpc":"2.0","id":id,"result":value})));
+    }
+    Some((
+        200,
+        if method == "tools/call" {
+            let failed = json!({"isError":true,"content":[{"type":"text","text":locked.to_string()}],"structuredContent":error_body(locked)});
+            json!({"jsonrpc":"2.0","id":id,"result":failed})
+        } else {
+            rpc_failure(id, -32001, locked)
+        },
+    ))
+}
+fn mcp(shared: &Shared, token: &Value, body: &Value, via: &str) -> (u16, Value) {
+    let id = body["id"].clone();
+    if body["jsonrpc"] != "2.0" || !body["method"].is_string() || body.is_array() {
+        return (400, rpc_error(id, -32600, "Invalid Request"));
+    }
+    if body.get("id").is_none() {
+        return (202, Value::Null);
+    }
+    let result = if let Some(value) = mcp_handshake(body) {
+        Ok(value)
+    } else {
+        match text(body, "method") {
+            "resources/list" => resources(shared, token).map(|list| json!({"resources":list})),
+            "resources/templates/list" => Ok(json!({"resourceTemplates":[]})),
+            "resources/read" => {
+                match read_resource(shared, token, text(&body["params"], "uri"), via) {
+                    Ok(Some(value)) => Ok(
+                        json!({"contents":[{"uri":text(&body["params"],"uri"),"mimeType":"application/json","text":serde_json::to_string_pretty(&value).unwrap()}]}),
+                    ),
+                    Ok(None) => return (200, rpc_error(id, -32002, "Resource not found")),
+                    Err(e) => Err(e),
+                }
+            }
+            "tools/call" => {
+                let args = &body["params"]["arguments"];
+                let name = text(&body["params"], "name");
+                let kind = if name == "describe_connection" {
+                    "describe"
+                } else if name == "list_connections" {
+                    "list"
+                } else if name == "check_policy" {
+                    "check"
+                } else {
+                    match crate::catalog::KINDS
+                        .iter()
+                        .find(|kind| crate::catalog::tool_name(kind) == name)
+                    {
+                        Some(kind) => *kind,
+                        None => return (200, rpc_error(id, -32602, "Unknown tool")),
+                    }
+                };
+                if kind != "list"
+                    && kind != "describe"
+                    && kind != "check"
+                    && (!args["connection"].is_string()
+                        || !args[crate::catalog::command_field(kind)].is_string())
+                {
+                    return (
+                        200,
+                        rpc_error(id, -32602, "connection and command/sql must be strings"),
+                    );
+                }
+                let task = task_value(text(args, "task_id"), text(args, "task"));
+                let value = if kind == "describe" {
+                    describe_connection(shared, token, text(args, "connection"), &task, via)
+                } else if kind == "check" {
+                    let content = if args["sql"].is_string() {
+                        text(args, "sql")
+                    } else {
+                        text(args, "command")
+                    };
+                    check_policy(shared, token, text(args, "connection"), content)
+                } else if kind == "list" {
+                    let result = list(&shared.lock().unwrap(), token);
+                    record_client_event(shared, token, via, "list_connections", &result, &task);
+                    result
+                } else {
+                    execute(
+                        shared,
+                        token,
+                        via,
+                        text(args, "connection"),
+                        kind,
+                        text(args, crate::catalog::command_field(kind)),
+                        CallOptions {
+                            limit: &args["limit"],
+                            task: &task,
+                        },
+                    )
+                };
+                Ok(match value {
+                    Ok(v) => {
+                        // structuredContent must be an object; listings are arrays, so wrap those.
+                        let structured = if v.is_object() {
+                            v.clone()
+                        } else {
+                            json!({"result": v})
+                        };
+                        json!({"content":[{"type":"text","text":serde_json::to_string_pretty(&v).unwrap()}],"structuredContent":structured})
+                    }
+                    Err(e) => {
+                        {
+                            // Many clients show the model only the text block, so the next step goes there too.
+                            let text = match hint(&e) {
+                                Some(hint) => format!("{e}\n{hint}"),
+                                None => e.to_string(),
+                            };
+                            json!({"isError":true,"content":[{"type":"text","text":text}],"structuredContent":error_body(&e)})
+                        }
+                    }
+                })
+            }
+            _ => return (200, rpc_error(id, -32601, "Method not found")),
+        }
+    };
+    // CLI handshakes carry no additional execution history; preserve failures and normal MCP discovery.
+    if crate::catalog::is_connection_activity(text(body, "method"))
+        && !(via == "cli" && text(body, "method") == "initialize" && result.is_ok())
+    {
+        record_client_event(
+            shared,
+            token,
+            via,
+            text(body, "method"),
+            &result,
+            &Value::Null,
+        );
+    }
+    match result {
+        Ok::<Value, anyhow::Error>(value) => (200, json!({"jsonrpc":"2.0","id":id,"result":value})),
+        Err(e) => (200, rpc_failure(id, -32603, &e)),
+    }
+}
+fn header(req: &Request, name: &'static str) -> String {
+    req.headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| h.value.to_string())
+        .unwrap_or_default()
+}
+fn respond(req: Request, status: u16, value: Value) {
+    respond_with(req, status, value, Vec::new());
+}
+/// Rejections carry their code in the body and, for throttling, a standard Retry-After header.
+fn respond_error(req: Request, e: &anyhow::Error) {
+    let headers = retry_after(e)
+        .map(|seconds| vec![Header::from_bytes("Retry-After", seconds.to_string()).unwrap()])
+        .unwrap_or_default();
+    respond_with(req, status(e), error_body(e), headers);
+}
+fn respond_with(req: Request, status: u16, value: Value, headers: Vec<Header>) {
+    let data = if status == 202 {
+        String::new()
+    } else {
+        value.to_string()
+    };
+    let mut response = Response::from_string(data)
+        .with_status_code(StatusCode(status))
+        .with_header(Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap())
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    for header in headers {
+        response = response.with_header(header);
+    }
+    if let Err(e) = req.respond(response) {
+        crate::log("http_response_failed", &e.to_string());
+    }
+}
+/// One bad connector must not permanently shrink the worker pool or leave poisoned state unlocked.
+fn isolate_request(shared: &Shared, run: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+        let mut s = shared.lock().unwrap_or_else(|poison| poison.into_inner());
+        s.vault.lock();
+        s.sessions.clear();
+        s.auth_epoch = s.auth_epoch.wrapping_add(1);
+        s.approvals = crate::approvals::Queue::default();
+        s.keychain_busy = false;
+        shared.clear_poison();
+        crate::log(
+            "request_panicked",
+            "action=vault_locked sessions_cleared=true worker=continuing",
+        );
+    }
+}
+fn request(mut req: Request, shared: &Shared, port: u16) {
+    let host = header(&req, "host");
+    if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
+        respond(
+            req,
+            403,
+            json!({"error":"只允许通过 127.0.0.1 或 localhost 访问"}),
+        );
+        return;
+    }
+    // CORS response headers alone do not stop simple cross-site requests from mutating local state.
+    let origins: Vec<_> = req
+        .headers()
+        .iter()
+        .filter(|h| h.field.equiv("origin"))
+        .collect();
+    let allowed_origins = [
+        format!("http://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+    ];
+    if origins.len() > 1
+        || origins
+            .first()
+            .is_some_and(|h| !allowed_origins.iter().any(|o| o == h.value.as_str()))
+        || header(&req, "sec-fetch-site") == "cross-site"
+    {
+        crate::log("http_origin_rejected", "untrusted browser origin");
+        respond(req, 403, json!({"error":"不允许跨站访问 Warden"}));
+        return;
+    }
+    if matches!(req.method().as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+        let types: Vec<_> = req
+            .headers()
+            .iter()
+            .filter(|h| h.field.equiv("content-type"))
+            .collect();
+        if types.len() != 1
+            || !types[0]
+                .value
+                .as_str()
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        {
+            crate::log("http_content_type_rejected", "JSON required");
+            respond(req, 415, json!({"error":"请求必须使用 application/json"}));
+            return;
+        }
+    }
+    let method = req.method().as_str().to_string();
+    let raw = req.url().to_string();
+    let (path, search) = raw.split_once('?').unwrap_or((&raw, ""));
+    let path = path.to_string();
+    let query: HashMap<String, String> = url::form_urlencoded::parse(search.as_bytes())
+        .into_owned()
+        .collect();
+    let session_header = header(&req, "x-warden-session");
+    let shell_header = header(&req, SHELL_KEY_HEADER);
+    let auth = header(&req, "authorization");
+    let via = if header(&req, "x-warden-via") == "cli" {
+        "cli"
+    } else {
+        "mcp"
+    };
+    let mut bytes = Vec::new();
+    if req
+        .as_reader()
+        .take((crate::MAX_BODY + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        respond(req, 400, json!({"error":"请求读取失败"}));
+        return;
+    }
+    if bytes.len() > crate::MAX_BODY {
+        respond(req, 413, json!({"error":"请求超过 1MB"}));
+        return;
+    }
+    let body = if bytes.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                respond(
+                    req,
+                    400,
+                    if path == "/mcp" {
+                        rpc_error(Value::Null, -32700, "Parse error")
+                    } else {
+                        json!({"error":"JSON 格式错误"})
+                    },
+                );
+                return;
+            }
+        }
+    };
+    if path == "/mcp" {
+        if method != "POST" {
+            respond(
+                req,
+                405,
+                rpc_error(Value::Null, -32000, "Method not allowed"),
+            );
+            return;
+        }
+        let capacity = shared.lock().unwrap().ai_capacity.clone();
+        let Some(_slot) = capacity.try_acquire() else {
+            let error: anyhow::Error = ApiError {
+                status: 429,
+                code: "rate_limited",
+                message: "AI 请求并发已满，请稍后重试".into(),
+                retry_after: Some(1),
+                hint: None,
+            }
+            .into();
+            crate::log("ai_capacity_rejected", "retry_after_secs=1");
+            respond_with(
+                req,
+                429,
+                rpc_failure(body["id"].clone(), -32001, &error),
+                vec![Header::from_bytes("Retry-After", "1").unwrap()],
+            );
+            return;
+        };
+        let token = identity(&shared.lock().unwrap(), &auth);
+        match token {
+            Ok(t) => {
+                observe_token(shared, &t, via);
+                let (status, value) = mcp(shared, &t, &body, via);
+                respond(req, status, value)
+            }
+            Err(e) => match Some(&e)
+                .filter(|e| code(e) == LOCKED_CODE)
+                .and_then(|e| mcp_while_locked(&body, e))
+            {
+                Some((status, value)) => respond(req, status, value),
+                None => respond(req, status(&e), rpc_failure(body["id"].clone(), -32001, &e)),
+            },
+        }
+        return;
+    }
+    let result = if let Some(route) = path.strip_prefix("/api/admin/") {
+        let caller = Caller {
+            session: &session_header,
+            shell_key: &shell_header,
+        };
+        admin(shared, &method, route, &caller, body, &query, port)
+    } else {
+        error(404, "接口不存在")
+    };
+    match result {
+        Ok(v) => respond(req, 200, v),
+        Err(e) => {
+            crate::log(
+                "request_rejected",
+                &format!("{method} {path} status={} code={}", status(&e), code(&e)),
+            );
+            respond_error(req, &e);
+        }
+    }
+}
+/// Same effect as the administrator「锁定」, triggered by the auto-lock setting.
+fn lock_automatically(s: &mut State, reason: &str) -> Option<Value> {
+    if !s.vault.unlocked() {
+        return None;
+    }
+    s.auth_epoch += 1;
+    s.vault.cancel_handover();
+    s.vault.lock();
+    s.sessions.clear();
+    crate::log("vault_locked", reason);
+    Some(
+        json!({"client":"网关","via":"app","connection":"","action":"auto_lock","content":format!("自动锁定：{reason}"),"status":"ok"}),
+    )
+}
+/// A request worker that panics while holding the state leaves the mutex poisoned until
+/// `isolate_request` has cleaned up. A request that meets the poison may fail; these two callers
+/// may not. The upkeep thread would end, and with it auto-lock, log rotation and audit cleanup,
+/// silently, until the next start; the power callback is called from native code, where a panic
+/// ends the whole process. Both only lock the vault or read settings, which is safe on a state
+/// another thread abandoned halfway.
+fn lock_for_upkeep(shared: &Shared) -> std::sync::MutexGuard<'_, State> {
+    shared.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+/// Sleep transitions and lock decisions share the state mutex, so mode changes cannot race them.
+fn power_event(shared: &Shared, sleeping: bool) {
+    let mut s = lock_for_upkeep(shared);
+    s.sleeping = sleeping;
+    crate::log(
+        "system_power_changed",
+        if sleeping { "sleeping" } else { "awake" },
+    );
+    let event = crate::maintenance::lock_reason(&s.settings.auto_lock, sleeping, false)
+        .and_then(|reason| lock_automatically(&mut s, reason));
+    let audit = s.audit.clone();
+    drop(s);
+    if let Some(event) = event
+        && let Err(e) = audit.record(&event)
+    {
+        crate::log("audit_record_failed", &e.to_string());
+    }
+}
+
+/// Screen checks and log rotation run every tick; only audit cleanup uses the daily interval.
+fn spawn_maintenance(shared: Shared, log: PathBuf) {
+    std::thread::spawn(move || {
+        let mut last_upkeep: Option<Instant> = None;
+        loop {
+            let screen = crate::maintenance::screen_locked();
+            let (retention, audit, lock_event) = {
+                let mut s = lock_for_upkeep(&shared);
+                let event = crate::maintenance::lock_reason(&s.settings.auto_lock, false, screen)
+                    .and_then(|reason| lock_automatically(&mut s, reason));
+                (s.settings.audit_retention_days, s.audit.clone(), event)
+            };
+            if let Some(event) = lock_event
+                && let Err(e) = audit.record(&event)
+            {
+                crate::log("audit_record_failed", &e.to_string());
+            }
+            if let Err(e) = crate::maintenance::rotate_log(&log, LOG_MAX_BYTES, LOG_KEEP) {
+                crate::log("log_rotate_failed", &e.to_string());
+            }
+            if last_upkeep.is_none_or(|t| t.elapsed() >= UPKEEP_INTERVAL) {
+                last_upkeep = Some(Instant::now());
+                match audit.purge(retention) {
+                    Ok(n) if n > 0 => crate::log("audit_purged", &n.to_string()),
+                    Ok(_) => {}
+                    Err(e) => crate::log("audit_purge_failed", &e.to_string()),
+                }
+            }
+            std::thread::sleep(MAINTENANCE_TICK);
+        }
+    });
+}
+/// `status.service` for a gateway running inside the desktop shell's process.
+const EMBEDDED_MODE: &str = "app";
+
+/// Who runs this gateway decides how it stops and what it reports about itself.
+pub enum Host {
+    /// Started by hand or by launchd; runs until stopped.
+    Standalone,
+    /// Runs on a thread of the desktop shell; `cli` is the bundled command-line gateway that
+    /// AI tools should be pointed at, since this process is the window, not a CLI.
+    ///
+    /// `shell_key` is a secret the shell made up for this run and attaches to the requests it
+    /// forwards; routes that must only be reachable from the shell check for it.
+    Embedded {
+        cli: Option<PathBuf>,
+        shell_key: String,
+    },
+}
+/// Header carrying [`Host::Embedded::shell_key`]. Public so the shell sends the same name.
+pub const SHELL_KEY_HEADER: &str = "x-warden-shell";
+
+pub fn serve(dir: PathBuf, port: u16, host: Host) -> Result<()> {
+    // Only the selected server process owns the vault; binding first prevents two writers sharing a data directory/port.
+    let server =
+        Arc::new(tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| anyhow::anyhow!("{e}"))?);
+    std::fs::create_dir_all(&dir)?;
+    crate::platform::private_dir(&dir)?;
+    // Different ports must not become independent writers for the same encrypted vault.
+    let lock_file = crate::platform::private_file(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true),
+    )
+    .open(dir.join("gateway.lock"))?;
+    ensure!(
+        crate::platform::try_lock(&lock_file),
+        "该数据目录已有 Rust 网关运行"
+    );
+    let (mode, cli, shell_key) = match host {
+        Host::Standalone => (
+            std::env::var("WARDEN_SERVICE").unwrap_or("manual".into()),
+            None,
+            None,
+        ),
+        Host::Embedded { cli, shell_key } => {
+            // Nothing else captures this process's stderr; a failure here must not stop the gateway.
+            if let Err(e) = crate::log_to_file(&crate::log_path(&dir)) {
+                crate::log("log_file_unavailable", &e.to_string());
+            }
+            (EMBEDDED_MODE.to_string(), cli, Some(shell_key))
+        }
+    };
+    let state = Arc::new(Mutex::new(State {
+        started_at: Instant::now(),
+        limits: crate::limits::Limits::default(),
+        ai_capacity: crate::limits::AiCapacity::default(),
+        approvals: crate::approvals::Queue::default(),
+        audit: Arc::new(Audit::open(&dir)?),
+        settings: crate::settings::load(&dir),
+        sleeping: false,
+        vault: Vault::new(dir.clone()),
+        sessions: HashSet::new(),
+        failures: 0,
+        blocked: None,
+        auth_epoch: 0,
+        keychain_busy: false,
+        keychain_last_attempt: None,
+        last_ai_request: None,
+        mode,
+        cli,
+        shell_key,
+    }));
+    let power_state = state.clone();
+    crate::maintenance::watch_power(move |sleeping| power_event(&power_state, sleeping))?;
+    crate::log("power_monitor_started", "system sleep notifications");
+    spawn_maintenance(state.clone(), crate::log_path(&dir));
+    crate::log(
+        "gateway_started",
+        &format!("127.0.0.1:{port} dataDir={} backend=rust", dir.display()),
+    );
+    // Fixed workers cap parallel connector operations and password-derivation memory use.
+    let mut workers = Vec::new();
+    for _ in 0..HTTP_WORKERS {
+        let server = server.clone();
+        let state = state.clone();
+        workers.push(std::thread::spawn(move || {
+            while let Ok(req) = server.recv() {
+                isolate_request(&state, || request(req, &state, port));
+            }
+        }));
+    }
+    let _vault_writer = lock_file;
+    for worker in workers {
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("HTTP worker panicked"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod disabled_connections {
+    use super::*;
+    #[test]
+    fn a_disabled_jump_host_blocks_everything_behind_it() {
+        let all = vec![
+            json!({"id":"jump","name":"jump","type":"ssh","disabled":true}),
+            json!({"id":"middle","name":"middle","type":"ssh","via":"jump"}),
+            json!({"id":"db","name":"db","type":"mysql","via":"middle"}),
+            json!({"id":"direct","name":"direct","type":"mysql"}),
+            json!({"id":"orphan","name":"orphan","type":"mysql","via":"missing"}),
+        ];
+        let blocked = |id: &str| {
+            let c = all.iter().find(|c| c["id"] == id).unwrap();
+            disabled_hop(c, &all).map(|hop| text(hop, "id").to_string())
+        };
+        assert_eq!(blocked("jump").as_deref(), Some("jump"));
+        assert_eq!(blocked("middle").as_deref(), Some("jump"));
+        assert_eq!(blocked("db").as_deref(), Some("jump"));
+        assert_eq!(blocked("direct"), None);
+        // A dangling jump reference is reported by the connector, not treated as disabled.
+        assert_eq!(blocked("orphan"), None);
+    }
+    #[test]
+    fn a_disabled_token_is_not_usable() {
+        assert!(usable(&json!({"id":"t"})));
+        assert!(!usable(&json!({"id":"t","disabled":true})));
+        assert!(!usable(&json!({"id":"t","revoked":true})));
+    }
+}
+#[cfg(test)]
+mod environments {
+    use super::*;
+    #[test]
+    fn staging_and_production_default_to_readonly_and_are_valid_labels() {
+        for guarded in ["staging", "production"] {
+            assert!(guarded_environment(guarded));
+            assert!(ENVIRONMENTS.contains(&guarded));
+        }
+        for open in ["development", "test", ""] {
+            assert!(!guarded_environment(open));
+        }
+        assert!(!ENVIRONMENTS.contains(&"prod"));
+    }
+}
+
+#[cfg(test)]
+mod authorization_races {
+    use super::*;
+    fn test_state(vault: Vault, dir: &std::path::Path) -> State {
+        State {
+            started_at: Instant::now(),
+            limits: crate::limits::Limits::default(),
+            ai_capacity: crate::limits::AiCapacity::default(),
+            approvals: crate::approvals::Queue::default(),
+            vault,
+            audit: Arc::new(Audit::open(dir).unwrap()),
+            settings: Settings::default(),
+            sleeping: false,
+            sessions: HashSet::new(),
+            failures: 0,
+            blocked: None,
+            auth_epoch: 0,
+            keychain_busy: false,
+            keychain_last_attempt: None,
+            last_ai_request: None,
+            mode: "test".into(),
+            cli: None,
+            shell_key: Some("shell-fixture".into()),
+        }
+    }
+    /// While locked, a client may complete the handshake and nothing more. The function is not
+    /// given the state at all, so it cannot read a connection or write an audit record.
+    #[test]
+    fn a_locked_vault_answers_the_handshake_and_nothing_else() {
+        let locked: anyhow::Error = coded::<()>(423, LOCKED_CODE, "Warden 已锁定").unwrap_err();
+        let ask = |method: &str| json!({"jsonrpc":"2.0","id":7,"method":method,"params":{}});
+        let answer = |body: &Value| mcp_while_locked(body, &locked);
+        for method in ["initialize", "ping", "tools/list"] {
+            let (status, reply) = answer(&ask(method)).expect(method);
+            assert_eq!((status, &reply["id"]), (200, &json!(7)), "{method}");
+            assert!(
+                reply["result"].is_object() && reply["error"].is_null(),
+                "{method}"
+            );
+        }
+        let (_, listed) = answer(&ask("tools/list")).unwrap();
+        assert_eq!(listed["result"], json!({"tools":tools()}));
+        // `notifications/initialized` ends the handshake and expects no body.
+        assert_eq!(
+            answer(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})),
+            Some((202, Value::Null))
+        );
+        // A tool call is refused as an ordinary failed tool result, not as a broken transport.
+        let (status, call) = answer(&ask("tools/call")).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(call["result"]["isError"], true);
+        assert_eq!(call["result"]["structuredContent"]["code"], LOCKED_CODE);
+        assert_eq!(call["result"]["content"][0]["text"], "Warden 已锁定");
+        // Every other method is refused too, as a JSON-RPC error and never with a result.
+        for method in [
+            "resources/list",
+            "resources/read",
+            "resources/templates/list",
+            "prompts/list",
+            "no/such/method",
+        ] {
+            let (status, reply) = answer(&ask(method)).expect(method);
+            assert_eq!(status, 200, "{method}");
+            assert!(reply["result"].is_null(), "{method}");
+            assert_eq!(reply["error"]["data"]["code"], LOCKED_CODE, "{method}");
+        }
+        // What is not JSON-RPC at all keeps the plain HTTP refusal.
+        for malformed in [
+            json!({"id":1,"method":"initialize"}),
+            json!({"jsonrpc":"2.0","id":1}),
+            json!([{"jsonrpc":"2.0","id":1,"method":"initialize"}]),
+        ] {
+            assert!(answer(&malformed).is_none(), "{malformed}");
+        }
+    }
+    /// settings.json is a plain file the AI's own shell can rewrite; the approval switch must
+    /// not be something it can turn off there.
+    #[test]
+    fn the_write_approval_switch_is_read_from_the_vault_not_the_settings_file() {
+        const MASTER: &str = "sealed-settings-master";
+        let dir = std::env::temp_dir().join(format!("warden-sealed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vault = Vault::new(dir.clone());
+        vault.setup(MASTER).unwrap();
+        let file = |required: bool| {
+            let settings = Settings {
+                require_write_approval: required,
+                ..Settings::default()
+            };
+            crate::settings::save(&dir, &settings).unwrap();
+        };
+        // What a restart does: read the file, come up locked, and be unlocked by a person.
+        let restart = |dir: &std::path::Path| {
+            let mut s = test_state(Vault::new(dir.to_path_buf()), dir);
+            s.settings = crate::settings::load(dir);
+            s.vault.unlock(MASTER).unwrap();
+            session(&mut s);
+            s
+        };
+        let sealed = |s: &State| s.vault.data[SEALED_SETTINGS][SEALED_WRITE_APPROVAL].clone();
+        // A vault from before the switch moved takes the file's value, once.
+        file(true);
+        let mut s = restart(&dir);
+        assert!(s.settings.require_write_approval);
+        assert_eq!(sealed(&s), json!(true));
+        assert!(s.settings.load_warning.is_none());
+        drop(s);
+        // Rewriting or deleting the file while Warden is closed changes nothing.
+        for tamper in [Some(false), None] {
+            match tamper {
+                Some(value) => file(value),
+                None => std::fs::remove_file(dir.join("settings.json")).unwrap(),
+            }
+            s = restart(&dir);
+            assert!(s.settings.require_write_approval, "{tamper:?}");
+            assert_eq!(
+                s.settings.load_warning.as_deref(),
+                Some(SETTINGS_FILE_OVERRULED)
+            );
+            // The difference is in the audit, and the file is back in step.
+            let logged = s.audit.query(&Default::default()).unwrap();
+            assert!(
+                logged["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["action"] == "settings_file_overruled"),
+                "{logged}"
+            );
+            assert!(crate::settings::load(&dir).require_write_approval);
+            drop(s);
+        }
+        // Turning it off the proper way is sealed too, and survives a restart quietly.
+        let mut s = restart(&dir);
+        seal_write_approval(&mut s, false).unwrap();
+        drop(s);
+        file(false);
+        let s = restart(&dir);
+        assert!(!s.settings.require_write_approval);
+        assert!(s.settings.load_warning.is_none());
+        // A damaged file no longer forces approval on once the vault has spoken.
+        std::fs::write(dir.join("settings.json"), "{").unwrap();
+        drop(s);
+        let s = restart(&dir);
+        assert!(!s.settings.require_write_approval);
+        assert_eq!(sealed(&s), json!(false));
+        // Windows will not remove a directory while the audit database in it is still open.
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// A session alone must not be able to have saved secrets delivered somewhere new.
+    #[test]
+    fn moving_a_connection_does_not_carry_saved_secrets_without_the_master_password() {
+        const MASTER: &str = "move-fixture-master";
+        let dir = std::env::temp_dir().join(format!("warden-move-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vault = Vault::new(dir.clone());
+        vault.setup(MASTER).unwrap();
+        let mut data = vault.data.clone();
+        data["connections"] = json!([
+            {"id":"jump","name":"jump","type":"ssh","host":"10.0.0.2","port":22,"username":"ops","password":"jump-secret"},
+            {"id":"db","name":"db","type":"redis","host":"10.0.1.20","port":6379,"via":"jump","password":"db-secret"},
+            {"id":"open","name":"open","type":"redis","host":"10.0.1.21"},
+        ]);
+        vault.commit(data).unwrap();
+        let mut s = test_state(vault, &dir);
+        let needs = |s: &State, body: Value| move_reuses_secrets(&body, s).is_some();
+        // Not a move: new connections, untouched targets, and the same target written differently.
+        assert!(!needs(&s, json!({"type":"redis","host":"evil.example"})));
+        assert!(!needs(
+            &s,
+            json!({"id":"db","name":"renamed","readonly":true})
+        ));
+        assert!(!needs(
+            &s,
+            json!({"id":"db","host":" 10.0.1.20 ","port":"6379","tls":false})
+        ));
+        assert!(!needs(&s, json!({"id":"open","port":6379})));
+        // Nothing saved to leak, so a move needs no confirmation.
+        assert!(!needs(&s, json!({"id":"open","host":"elsewhere.example"})));
+        // Each destination field counts on its own.
+        for change in [
+            json!({"host":"evil.example"}),
+            json!({"port":6380}),
+            json!({"via":null}),
+            json!({"tls":true}),
+            json!({"type":"mysql"}),
+        ] {
+            let mut body = json!({"id":"db","password":""});
+            body.as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            assert!(needs(&s, body.clone()), "{body}");
+            // Retyping the secret, or dropping it, leaves nothing saved to be redirected.
+            body["password"] = json!("typed-again");
+            assert!(!needs(&s, body.clone()), "{body}");
+            body["password"] = json!("");
+            body["clearSecrets"] = json!(["password"]);
+            assert!(!needs(&s, body.clone()), "{body}");
+        }
+        // A jump host carries other connections' secrets: retyping its own is not enough.
+        assert!(needs(
+            &s,
+            json!({"id":"jump","host":"evil.example","password":"attacker-chosen"})
+        ));
+        let moved = json!({"id":"db","name":"db","type":"redis","host":"evil.example"});
+        let refused = confirm_move(&mut s, &moved).unwrap_err();
+        assert_eq!(
+            (status(&refused), code(&refused)),
+            (403, MASTER_REQUIRED_CODE)
+        );
+        let mut wrong = moved.clone();
+        wrong[MOVE_CONFIRMATION_FIELD] = json!("not-the-master");
+        let rejected = confirm_move(&mut s, &wrong).unwrap_err();
+        assert_eq!(code(&rejected), MASTER_REJECTED_CODE);
+        // A wrong guess counts toward the same lockout as unlocking.
+        assert_eq!(s.failures, 1);
+        let mut confirmed = moved.clone();
+        confirmed[MOVE_CONFIRMATION_FIELD] = json!(MASTER);
+        assert!(confirm_move(&mut s, &confirmed).unwrap());
+        assert!(!confirm_move(&mut s, &json!({"id":"db","name":"renamed"})).unwrap());
+        // Rules are compared as they take effect: saving a form that spells out the defaults
+        // of a connection that never stored them is not a change of rules.
+        let bare = json!({"readonly":true});
+        let spelled = json!({"readonly":true,"allowSudo":false,"sudoServices":[],"deniedPaths":null,"environment":"","maskSecrets":true});
+        for (field, _) in POLICY_FIELDS {
+            assert_eq!(
+                rule_value(&bare, field),
+                rule_value(&spelled, field),
+                "{field}"
+            );
+        }
+        assert_ne!(
+            rule_value(&bare, "maskSecrets"),
+            rule_value(&json!({"maskSecrets":false}), "maskSecrets")
+        );
+        assert_ne!(
+            rule_value(&bare, "readonly"),
+            rule_value(&json!({"readonly":false}), "readonly")
+        );
+        // The draft that gets saved or tested never keeps the confirmation.
+        let draft = draft(&mut confirmed, &s).unwrap();
+        assert!(draft.get(MOVE_CONFIRMATION_FIELD).is_none());
+        assert_eq!(draft["password"], "db-secret");
+    }
+    /// The tray has no session. Its lock goes through on the shell's key alone, because a lock
+    /// only takes access away; nothing else does, and nobody but the shell gets even that.
+    #[test]
+    fn the_shell_can_lock_without_a_session_and_do_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("warden-tray-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vault = Vault::new(dir.clone());
+        vault.setup("tray-fixture-master").unwrap();
+        let shared = Arc::new(Mutex::new(test_state(vault, &dir)));
+        let session = text(&session(&mut shared.lock().unwrap()), "session").to_string();
+        let call = |method: &str, path: &str, session: &str, shell_key: &str| {
+            admin(
+                &shared,
+                method,
+                path,
+                &Caller { session, shell_key },
+                json!({}),
+                &HashMap::new(),
+                7799,
+            )
+        };
+        // Some other local process: no session, no shell key.
+        assert_eq!(status(&call("POST", "lock", "", "").unwrap_err()), 401);
+        assert_eq!(status(&call("POST", "lock", "", "guess").unwrap_err()), 401);
+        assert!(shared.lock().unwrap().vault.unlocked());
+        // The shell's key opens no other door.
+        assert_eq!(
+            status(&call("GET", "connections", "", "shell-fixture").unwrap_err()),
+            401
+        );
+        // Who is asking decides whether activity is reported at all.
+        assert!(call("GET", "status", "", "").unwrap()["aiActivity"].is_null());
+        let seen = call("GET", "status", &session, "").unwrap();
+        assert_eq!(seen["aiActivity"], json!({"active":0,"recent":false}));
+        shared.lock().unwrap().last_ai_request = Some(Instant::now());
+        assert_eq!(
+            call("GET", "status", &session, "").unwrap()["aiActivity"]["recent"],
+            true
+        );
+        // The tray's lock: vault locked, the page's session gone with it.
+        call("POST", "lock", "", "shell-fixture").unwrap();
+        let s = shared.lock().unwrap();
+        assert!(!s.vault.unlocked() && s.sessions.is_empty());
+        drop(s);
+        // Locking what is already locked is not an error for the tray.
+        call("POST", "lock", "", "shell-fixture").unwrap();
+        drop(shared);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn listing_after_lock_or_revocation_fails_without_poisoning_state() {
+        let dir = std::env::temp_dir().join(format!("warden-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vault = Vault::new(dir.clone());
+        vault.setup("race-fixture-master").unwrap();
+        let raw = "wd_race_fixture";
+        let token = json!({"id":"fixture","name":"fixture","hash":crate::hash_token(raw),"connections":null});
+        let mut data = vault.data.clone();
+        data["tokens"] = json!([token]);
+        vault.commit(data).unwrap();
+        let shared = Arc::new(Mutex::new(test_state(vault, &dir)));
+        // Keychain unlock hands out a session, so only the hosting shell may ask for it: a
+        // caller without the shell's key is refused before the keychain is ever touched.
+        for presented in ["", "shell-fixtur", "shell-fixture-", "SHELL-FIXTURE"] {
+            let caller = Caller {
+                session: "",
+                shell_key: presented,
+            };
+            assert!(!from_shell(&shared.lock().unwrap(), &caller));
+            let refused = admin(
+                &shared,
+                "POST",
+                "unlock-keychain",
+                &caller,
+                json!({}),
+                &HashMap::new(),
+                7799,
+            )
+            .unwrap_err();
+            assert_eq!(status(&refused), 403, "{presented:?}");
+        }
+        assert!(!shared.lock().unwrap().keychain_busy);
+        assert!(from_shell(
+            &shared.lock().unwrap(),
+            &Caller {
+                session: "",
+                shell_key: "shell-fixture"
+            }
+        ));
+        let authenticated = identity(&shared.lock().unwrap(), raw).unwrap();
+        shared.lock().unwrap().vault.data["tokens"][0]["connectionModes"] =
+            json!({"db":"readonly"});
+        let rejected = execute(
+            &shared,
+            &authenticated,
+            "mcp",
+            "fixture",
+            "mysql",
+            "SELECT 1",
+            NO_OPTIONS,
+        )
+        .unwrap_err();
+        assert_eq!(status(&rejected), 401);
+        shared.lock().unwrap().vault.data["tokens"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("connectionModes");
+        // Exercise the exact seam between request authentication and dispatch, without relying on timing.
+        shared.lock().unwrap().vault.lock();
+        assert!(list(&shared.lock().unwrap(), &authenticated).is_err());
+        assert!(!shared.is_poisoned());
+        shared
+            .lock()
+            .unwrap()
+            .vault
+            .unlock("race-fixture-master")
+            .unwrap();
+        let mut s = shared.lock().unwrap();
+        s.vault.data["tokens"][0]["connections"] = json!([]);
+        assert_eq!(list(&s, &authenticated).unwrap(), json!([]));
+        s.vault.data["tokens"][0]["revoked"] = json!(true);
+        assert!(list(&s, &authenticated).is_err());
+        s.vault.data["tokens"][0]["revoked"] = json!(false);
+        s.vault.data["tokens"][0]["expiresAt"] = json!("2000-01-01T00:00:00.000Z");
+        assert!(list(&s, &authenticated).is_err());
+        assert!(identity(&s, raw).is_err());
+        s.vault.data["tokens"][0]["expiresAt"] = json!("not a date");
+        assert!(identity(&s, raw).is_err());
+        s.vault.data["tokens"][0]["expiresAt"] = json!("2999-01-01T00:00:00.000Z");
+        assert!(identity(&s, raw).is_ok());
+        // Simulate notifications without putting the developer's Mac to sleep.
+        s.settings.auto_lock = "sleep".into();
+        s.sessions.insert("preview-session".into());
+        drop(s);
+        power_event(&shared, true);
+        {
+            let s = shared.lock().unwrap();
+            assert!(!s.vault.unlocked());
+            assert!(s.sessions.is_empty());
+            assert!(s.sleeping);
+        }
+        assert!(
+            admin(
+                &shared,
+                "POST",
+                "unlock",
+                &Caller::default(),
+                json!({"password":"race-fixture-master"}),
+                &HashMap::new(),
+                7799
+            )
+            .is_err()
+        );
+        power_event(&shared, false);
+        assert!(
+            admin(
+                &shared,
+                "POST",
+                "unlock",
+                &Caller::default(),
+                json!({"password":"race-fixture-master"}),
+                &HashMap::new(),
+                7799
+            )
+            .is_ok()
+        );
+        // Even a short sleep produces a notification; disabling auto-lock still preserves access.
+        shared.lock().unwrap().settings.auto_lock = "never".into();
+        power_event(&shared, true);
+        assert!(shared.lock().unwrap().vault.unlocked());
+        power_event(&shared, false);
+        isolate_request(&shared, || {
+            let _guard = shared.lock().unwrap();
+            panic!("fixture request panic");
+        });
+        assert!(!shared.is_poisoned());
+        assert!(!shared.lock().unwrap().vault.unlocked());
+        isolate_request(&shared, || {
+            assert!(shared.lock().unwrap().sessions.is_empty())
+        });
+        // The state owns the open audit database; Windows cannot delete it until it is closed.
+        drop(shared);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod narrowed_grants {
+    use super::*;
+    #[test]
+    fn token_readonly_preserves_resource_boundaries() {
+        let token = json!({"connectionModes":{"db":"readonly"}});
+        let write = json!({"id":"db","type":"mysql","readonly":false});
+        let effective = effective_connection(&token, &write);
+        assert!(policy::check(&write, "DELETE FROM items").is_ok());
+        assert!(policy::check(&effective, "DELETE FROM items").is_err());
+        assert!(policy::check(&effective, "SELECT 1").is_ok());
+        let read = json!({"id":"db","type":"mysql","readonly":true});
+        assert!(
+            policy::check(
+                &effective_connection(&json!({}), &read),
+                "DELETE FROM items"
+            )
+            .is_err()
+        );
+        assert_eq!(write["readonly"], false);
+    }
+    #[test]
+    fn ssh_narrowing_requires_both_command_policies() {
+        let token = json!({"connectionModes":{"ssh":"readonly"}});
+        let original = json!({"id":"ssh","type":"ssh","readonly":false,"sshPolicy":"allowlist","commandAllowlist":["rm", "ls -l"]});
+        let effective = effective_connection(&token, &original);
+        assert!(policy::check(&original, "rm file").is_ok());
+        assert!(policy::check(&effective, "rm file").is_err());
+        assert!(policy::check(&original, "ls -l /tmp").is_ok());
+        assert!(policy::check(&effective, "ls -l /tmp").is_ok());
+        assert!(policy::check(&original, "cat file").is_err());
+    }
+    #[test]
+    fn tool_arguments_only_describe_their_fields() {
+        let schema = tools();
+        let tools = schema.as_array().unwrap();
+        let ssh = tools.iter().find(|v| v["name"] == "ssh_exec").unwrap();
+        assert!(ssh["inputSchema"]["properties"].get("limit").is_none());
+        let sql = tools.iter().find(|v| v["name"] == "mysql_query").unwrap();
+        assert_eq!(
+            sql["inputSchema"]["properties"]["sql"]["description"],
+            "一条 SQL 语句"
+        );
+        assert_eq!(sql["inputSchema"]["properties"]["limit"]["default"], 200);
+        for tool in tools {
+            let properties = &tool["inputSchema"]["properties"];
+            assert!(
+                properties["task"].is_object() && properties["task_id"].is_object(),
+                "{}",
+                tool["name"]
+            );
+            let required = tool["inputSchema"]["required"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            assert!(!required.iter().any(|r| r == "task" || r == "task_id"));
+        }
+    }
+    #[test]
+    fn task_labels_are_sanitized_not_rejected() {
+        assert!(task_value("", "").is_null());
+        assert!(task_value("   ", "\n").is_null());
+        let ok = task_value(" t_1.a:b-c ", " 核对订单 ");
+        assert_eq!(ok, json!({"id":"t_1.a:b-c","title":"核对订单"}));
+        let bad_id = task_value("has space", "标题");
+        assert_eq!(bad_id, json!({"id":"","title":"标题"}));
+        assert!(task_value("has space", "").is_null());
+        let long: String = "字".repeat(crate::audit::MAX_TASK_TITLE_CHARS + 5);
+        assert_eq!(
+            task_value("t", &long)["title"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            crate::audit::MAX_TASK_TITLE_CHARS
+        );
+        assert_eq!(percent_decode("%E6%A0%B8%E5%AF%B9%20%41"), "核对 A");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%FF"), "");
+    }
+
+    #[test]
+    fn invalid_caps_fail_before_execution() {
+        assert_eq!(query_limit(&Value::Null).unwrap(), 200);
+        assert_eq!(query_limit(&json!(2000)).unwrap(), 2000);
+        for value in [
+            json!(0),
+            json!(2001),
+            json!(-1),
+            json!(1.5),
+            json!("200"),
+            json!(true),
+        ] {
+            assert!(query_limit(&value).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod master_deadline_tests {
+    use super::*;
+    #[test]
+    fn keychain_gate_blocks_redundant_and_repeated_prompts() {
+        let now = Instant::now();
+        assert!(keychain_request_allowed(true, false, None, None, now).is_err());
+        assert!(keychain_request_allowed(false, true, None, None, now).is_err());
+        assert!(keychain_request_allowed(false, false, None, Some(now), now).is_err());
+        assert!(
+            keychain_request_allowed(false, false, None, Some(now), now + KEYCHAIN_RETRY_INTERVAL)
+                .is_ok()
+        );
+        assert!(
+            keychain_request_allowed(false, false, Some(now + BLOCK_DURATION), None, now).is_err()
+        );
+        assert!(keychain_request_allowed(false, false, Some(now), None, now).is_ok());
+    }
+    #[test]
+    fn block_expires_at_the_saved_deadline() {
+        let start = Instant::now();
+        let deadline = start + BLOCK_DURATION;
+        assert!(master_blocked(Some(deadline), start));
+        assert!(!master_blocked(Some(deadline), deadline));
+        assert!(!master_blocked(
+            Some(deadline),
+            deadline + Duration::from_secs(1)
+        ));
+        assert!(!master_blocked(None, start));
+    }
+}

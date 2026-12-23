@@ -1,0 +1,35 @@
+{
+  "name": "warden-app",
+  "version": "1.1.0",
+  "description": "Warden 桌面界面（Tauri + SolidJS），网关在同一进程内运行",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "dev": "node scripts/isolated.mjs tauri dev",
+    "start:isolated": "node scripts/isolated.mjs",
+    "dev:web": "vite",
+    "build:web": "tsc --noEmit && vite build",
+    "check": "tsc --noEmit",
+    "build": "tauri build",
+    "test": "vitest run",
+    "test:smoke": "node scripts/isolated.mjs cargo test --locked -p warden-app smoke -- --ignored --nocapture"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.12.4",
+    "@tauri-apps/plugin-dialog": "^2.8.4",
+    "solid-js": "^1.9.19",
+    "tailwind-merge": "^3.7.0"
+  },
+  "devDependencies": {
+    "@solidjs/testing-library": "^0.8.10",
+    "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/cli": "^2.12.4",
+    "jsdom": "^29.1.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8",
+    "vite-plugin-solid": "^2.11.16",
+    "vitest": "^5.1.0"
+  }
+}
