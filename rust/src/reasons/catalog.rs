@@ -349,4 +349,41 @@ reasons! {
     clickhouse_no_rows() => "ClickHouse did not return JSON data rows";
     response_not_text(status) => "The response is not text (HTTP {status}), and binary content cannot be returned";
     mongo_param_not_object() => "A MongoDB parameter must be a JSON object";
+
+    // What the administrator or the gateway did, as it reads in the audit log.
+    gateway_interrupted() => "The gateway stopped midway, so the result is unknown: check whether it ran on the remote side before retrying";
+    approval_cancelled_by_restart() => "The gateway restarted, so the approval was cancelled and it was not run";
+    event_ssh_fingerprint_recorded(identity, fingerprint) => "Recorded the SSH fingerprint on first connection: {identity} {fingerprint}";
+    event_mcp_installed(client) => "Set up global MCP for {client}";
+    event_ssh_trust_removed() => "Removed trust in an SSH fingerprint after verifying the master password";
+    event_permissions_changed(before, after) => "Changed the connection permission: {before} → {after}";
+    event_connection_enabled() => "Re-enabled the connection";
+    event_connection_disabled() => "Disabled the connection: the AI cannot access it for now";
+    event_secret_viewed() => "Viewed a saved password";
+    event_token_setup_viewed() => "Viewed the setup details of a token";
+    event_token_renewed_until(name, date) => "Renewed the token \"{name}\" until {date}";
+    event_token_renewed_forever(name) => "Renewed the token \"{name}\" with no expiry";
+    event_token_enabled(name) => "Re-enabled the token \"{name}\"";
+    event_token_disabled(name) => "Disabled the token \"{name}\": that AI cannot access anything for now";
+    event_token_renamed(previous, name) => "Renamed the token \"{previous}\" to \"{name}\"";
+    event_audit_exported(count, path) => "Exported {count} audit records to {path}";
+    event_master_changed() => "Changed the master password";
+    event_auto_locked_sleep() => "Locked automatically: the Mac went to sleep";
+    event_auto_locked_screen() => "Locked automatically: the Mac screen was locked";
+    event_connection_moved() => "Changed the address or jump host and kept the saved credentials";
+    event_connection_created_readonly() => "Added a connection (read-only)";
+    event_connection_created_writable() => "Added a connection (writable)";
+    event_rules_changed(fields) => "Changed the access rules: {fields}";
+    event_connection_deleted() => "Deleted the connection";
+    event_token_issued_some(name, count) => "Issued the token \"{name}\" for {count} connections";
+    event_token_issued_all(name) => "Issued the token \"{name}\" for all connections, including future ones";
+    event_token_revoked(name) => "Revoked the token \"{name}\"";
+    event_token_scope_some(name, count) => "Changed the scope of the token \"{name}\" to {count} connections";
+    event_token_scope_all(name) => "Changed the scope of the token \"{name}\" to all connections, including future ones";
+    event_write_approval_on() => "Approval for writes: turned on";
+    event_write_approval_off() => "Approval for writes: turned off";
+    event_auto_lock_changed(from, to) => "Auto-lock: {from} → {to}";
+    event_mcp_handshake() => "MCP handshake";
+    event_tools_listed() => "Listed the available tools";
+    event_connections_listed() => "Listed the authorized connections";
 }

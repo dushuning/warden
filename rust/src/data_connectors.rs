@@ -484,7 +484,7 @@ pub fn http(c: &Value, socket: Option<&str>, command: &str) -> Result<Value> {
     } else {
         DIRECT_HTTP_CLIENT
             .as_ref()
-            .map_err(|e| reasons::http_client_init(e))?
+            .map_err(reasons::http_client_init)?
     };
     let request = if kind == "clickhouse" {
         url.query_pairs_mut()
@@ -667,7 +667,7 @@ pub fn http_api(c: &Value, socket: Option<&str>, command: &str) -> Result<Value>
     } else {
         DIRECT_HTTP_CLIENT
             .as_ref()
-            .map_err(|e| reasons::http_client_init(e))?
+            .map_err(reasons::http_client_init)?
     };
     let base = text(c, "basePath").trim_end_matches('/');
     let path = format!("{base}{}", text(&input, "path"));

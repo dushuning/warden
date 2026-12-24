@@ -51,12 +51,14 @@ pub fn screen_locked() -> bool {
     }
 }
 
-/// 按设置决定是否锁定，返回写进日志和审计的原因。
+/// 按设置决定是否锁定，返回写进日志和审计的原因（代码，不是给人看的句子）。
+pub const LOCKED_BY_SLEEP: &str = "sleep";
+pub const LOCKED_BY_SCREEN: &str = "screen_lock";
 pub fn lock_reason(mode: &str, slept: bool, screen_locked: bool) -> Option<&'static str> {
     match mode {
-        "sleep" if slept => Some("Mac 睡眠"),
-        "screen" if slept => Some("Mac 睡眠"),
-        "screen" if screen_locked => Some("Mac 锁屏"),
+        "sleep" if slept => Some(LOCKED_BY_SLEEP),
+        "screen" if slept => Some(LOCKED_BY_SLEEP),
+        "screen" if screen_locked => Some(LOCKED_BY_SCREEN),
         _ => None,
     }
 }
@@ -87,9 +89,9 @@ mod tests {
     fn lock_reason_follows_setting() {
         assert_eq!(lock_reason("never", true, true), None);
         assert_eq!(lock_reason("sleep", false, true), None);
-        assert_eq!(lock_reason("sleep", true, false), Some("Mac 睡眠"));
-        assert_eq!(lock_reason("screen", false, true), Some("Mac 锁屏"));
-        assert_eq!(lock_reason("screen", true, false), Some("Mac 睡眠"));
+        assert_eq!(lock_reason("sleep", true, false), Some(LOCKED_BY_SLEEP));
+        assert_eq!(lock_reason("screen", false, true), Some(LOCKED_BY_SCREEN));
+        assert_eq!(lock_reason("screen", true, false), Some(LOCKED_BY_SLEEP));
         assert_eq!(lock_reason("screen", false, false), None);
     }
 

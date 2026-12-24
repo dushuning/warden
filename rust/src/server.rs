@@ -379,7 +379,7 @@ fn adopt_sealed_settings(s: &mut State) {
         &s.audit,
         "settings_file_overruled",
         &Value::Null,
-        reasons::settings_file_overruled().message,
+        reasons::settings_file_overruled(),
     );
     // Put the file back in step so the next start does not report the same difference again.
     if let Err(e) = crate::settings::save(&s.vault.dir, &s.settings) {
@@ -673,18 +673,18 @@ fn confirm_move(s: &mut State, body: &Value) -> Result<bool> {
 /// page shows. Values are left out of the record on purpose: a command list can be long, and
 /// the point is that a human later sees *that* the rules changed, when, and on what.
 const POLICY_FIELDS: &[(&str, &str)] = &[
-    ("readonly", "只读"),
-    ("sshPolicy", "命令模式"),
-    ("commandAllowlist", "命令名单"),
+    ("readonly", "read-only"),
+    ("sshPolicy", "command mode"),
+    ("commandAllowlist", "command list"),
     ("allowSudo", "sudo"),
-    ("sudoServices", "sudo 服务"),
-    ("deniedPaths", "禁止路径"),
-    ("configPaths", "允许目录"),
-    (crate::sql_rules::DENIED_TABLES, "表限制"),
-    (crate::sql_rules::DENIED_COLUMNS, "列限制"),
-    ("maskSecrets", "敏感列打码"),
-    (WRITE_APPROVAL_FIELD, "写操作需人工确认"),
-    ("environment", "环境"),
+    ("sudoServices", "sudo services"),
+    ("deniedPaths", "denied paths"),
+    ("configPaths", "allowed directories"),
+    (crate::sql_rules::DENIED_TABLES, "table restrictions"),
+    (crate::sql_rules::DENIED_COLUMNS, "column restrictions"),
+    ("maskSecrets", "masking of sensitive columns"),
+    (WRITE_APPROVAL_FIELD, "approval for writes"),
+    ("environment", "environment"),
 ];
 /// Per-connection switch: writes through this connection wait for a person even when the global
 /// switch is off. The usual wish is "ask me on production, not on the test database"; one global
@@ -730,18 +730,29 @@ fn rule_value(conn: &Value, field: &str) -> Value {
 /// approval off) used to reach only the log file, which the audit page does not show.
 /// Written after the change is committed, like the other admin records: by then the change has
 /// happened, so a failed write is logged instead of being reported as a failed change.
-fn admin_record(audit: &Audit, action: &str, connection: &Value, content: String) {
-    let event = json!({"client":"管理员","via":"app","connection":connection["name"],"connType":connection["type"],"environment":connection["environment"],"action":action,"content":content,"status":"ok"});
+fn admin_record(audit: &Audit, action: &str, connection: &Value, what: reasons::Reason) {
+    let event = described(
+        json!({"client":ADMIN_CLIENT,"via":"app","connection":connection["name"],"connType":connection["type"],"environment":connection["environment"],"action":action,"status":"ok"}),
+        &what,
+    );
     if let Err(e) = audit.record(&event) {
         crate::log("audit_record_failed", &format!("{action} {e:#}"));
     }
 }
-/// How a token's reach reads in an audit line.
-fn scope_summary(token: &Value) -> String {
-    match token["connections"].as_array() {
-        None => "全部连接（含未来新增）".into(),
-        Some(list) => format!("{} 条连接", list.len()),
-    }
+/// Who an audit row is about when it is not a token. The interface shows these two names in the
+/// user's language; rows written before they existed carry the Chinese names of the time.
+const ADMIN_CLIENT: &str = "Administrator";
+const GATEWAY_CLIENT: &str = "Gateway";
+/// Fills in what an administrator or the gateway did: the English sentence as `content`, and the
+/// code with its values as `summary` for the interface to translate.
+fn described(mut event: Value, what: &reasons::Reason) -> Value {
+    event["content"] = json!(what.message);
+    event["summary"] = json!({"code":what.code,"params":what.params});
+    event
+}
+/// How many connections a token is limited to; `None` means all, including future ones.
+fn scope_size(token: &Value) -> Option<usize> {
+    token["connections"].as_array().map(Vec::len)
 }
 fn connections(s: &State) -> &Vec<Value> {
     s.vault.data["connections"].as_array().unwrap()
@@ -1126,6 +1137,8 @@ fn draft(body: &mut Value, s: &State) -> Result<Value> {
 }
 /// Every command is checked against each denied path, so the list stays short.
 const MAX_DENIED_PATHS: usize = 50;
+/// The date part of an RFC 3339 timestamp (`2027-02-01`).
+const DATE_CHARS: usize = 10;
 /// Capability grants are enforced by exact comparison at execution time, so malformed or
 /// unknown entries are rejected on save instead of silently never matching. Empty means off.
 fn normalize_ssh_capabilities(next: &mut Value) -> Result<()> {
@@ -1293,7 +1306,7 @@ fn verify_ssh_host(shared: &Shared, conn: &Value, key: &[u8]) -> Result<()> {
     crate::log("ssh_host_key_enrolled", &identity);
     let audit = s.audit.clone();
     drop(s);
-    audit.record(&json!({"client":"网关","via":"ssh","connection":conn["name"],"action":"trust_ssh_host","content":format!("首次记录 SSH 指纹：{identity} {fingerprint}"),"status":"ok"}))?;
+    audit.record(&described(json!({"client":GATEWAY_CLIENT,"via":"ssh","connection":conn["name"],"action":"trust_ssh_host","status":"ok"}), &reasons::event_ssh_fingerprint_recorded(&identity, &fingerprint)))?;
     Ok(())
 }
 /// Hash a zeroized temporary serialization instead of retaining unrelated connection secrets.
@@ -1981,7 +1994,7 @@ fn admin(
             // Do not report a completed file write as failed if the audit store becomes unavailable afterwards.
             let audit = s.audit.clone();
             drop(s);
-            if let Err(e) = audit.record(&json!({"client":"管理员","via":"app","connection":"","action":"install_mcp","content":format!("配置全局 MCP：{id}"),"status":"ok"})) {
+            if let Err(e) = audit.record(&described(json!({"client":ADMIN_CLIENT,"via":"app","connection":"","action":"install_mcp","status":"ok"}), &reasons::event_mcp_installed(id))) {
                 crate::log("mcp_config_audit_failed", &e.to_string());
             }
             Ok(result)
@@ -2007,7 +2020,7 @@ fn admin(
             s.vault.commit(data)?;
             let audit = s.audit.clone();
             drop(s);
-            audit.record(&json!({"client":"管理员","via":"app","connection":identity,"action":"forget_ssh_host","content":"验证主密码后移除 SSH 指纹信任","status":"ok"}))?;
+            audit.record(&described(json!({"client":ADMIN_CLIENT,"via":"app","connection":identity,"action":"forget_ssh_host","status":"ok"}), &reasons::event_ssh_trust_removed()))?;
             crate::log("ssh_host_key_forgotten", identity);
             Ok(json!({"ok":true}))
         }
@@ -2062,7 +2075,10 @@ fn admin(
             let before = permission_snapshot(&current);
             let after = permission_snapshot(&next);
             // Record the administrator's intent before committing; audit failure must not silently widen access.
-            let mut event = json!({"client":"管理员","via":"app","connection":current["name"],"connType":current["type"],"environment":current["environment"],"action":"connection_permissions","content":format!("修改连接权限：{before} → {after}")});
+            let mut event = described(
+                json!({"client":ADMIN_CLIENT,"via":"app","connection":current["name"],"connType":current["type"],"environment":current["environment"],"action":"connection_permissions"}),
+                &reasons::event_permissions_changed(&before, &after),
+            );
             let audit = s.audit.clone();
             let epoch = s.auth_epoch;
             drop(s);
@@ -2152,27 +2168,27 @@ fn admin(
                     &audit,
                     "connection_moved",
                     &conn,
-                    "修改地址或跳板并沿用已保存的凭据".into(),
+                    reasons::event_connection_moved(),
                 );
             }
             if created {
-                let access = if conn["readonly"] == true {
-                    "只读"
+                let what = if conn["readonly"] == true {
+                    reasons::event_connection_created_readonly()
                 } else {
-                    "可写"
+                    reasons::event_connection_created_writable()
                 };
-                admin_record(
-                    &audit,
-                    "connection_created",
-                    &conn,
-                    format!("新增连接（{access}）"),
-                );
+                admin_record(&audit, "connection_created", &conn, what);
             } else if !changed.is_empty() {
                 admin_record(
                     &audit,
                     "connection_rules_changed",
                     &conn,
-                    format!("修改访问规则：{}", changed.join("、")),
+                    reasons::event_rules_changed(
+                        changed
+                            .iter()
+                            .map(|field| field.to_string())
+                            .collect::<Vec<_>>(),
+                    ),
                 );
             }
             Ok(public(conn))
@@ -2198,12 +2214,12 @@ fn admin(
             s.vault.commit(data)?;
             let audit = s.audit.clone();
             drop(s);
-            let content = if enabled {
-                "重新启用连接"
+            let what = if enabled {
+                reasons::event_connection_enabled()
             } else {
-                "停用连接：AI 暂时不能访问"
+                reasons::event_connection_disabled()
             };
-            if let Err(e) = audit.record(&json!({"client":"管理员","via":"app","connection":saved["name"],"connType":saved["type"],"environment":saved["environment"],"action":if enabled {"connection_enabled"} else {"connection_disabled"},"content":content,"status":"ok"})) {
+            if let Err(e) = audit.record(&described(json!({"client":ADMIN_CLIENT,"via":"app","connection":saved["name"],"connType":saved["type"],"environment":saved["environment"],"action":if enabled {"connection_enabled"} else {"connection_disabled"},"status":"ok"}), &what)) {
                 crate::log("audit_record_failed", &e.to_string());
             }
             crate::log(
@@ -2280,7 +2296,12 @@ fn admin(
             if let Some(removed) = removed {
                 let audit = s.audit.clone();
                 drop(s);
-                admin_record(&audit, "connection_deleted", &removed, "删除连接".into());
+                admin_record(
+                    &audit,
+                    "connection_deleted",
+                    &removed,
+                    reasons::event_connection_deleted(),
+                );
                 if let Err(e) = audit.forget_connection(id) {
                     crate::log("connection_activity_failed", &e.to_string());
                 }
@@ -2319,7 +2340,7 @@ fn admin(
             let audit = s.audit.clone();
             let epoch = s.auth_epoch;
             drop(s);
-            audit.record(&json!({"client":"管理员","via":"app","connection":conn["name"],"connType":conn["type"],"action":"reveal","content":"查看已保存的密码","status":"ok"}))?;
+            audit.record(&described(json!({"client":ADMIN_CLIENT,"via":"app","connection":conn["name"],"connType":conn["type"],"action":"reveal","status":"ok"}), &reasons::event_secret_viewed()))?;
             let s = shared.lock().unwrap();
             ensure!(
                 s.vault.unlocked() && s.auth_epoch == epoch && s.sessions.contains(session_header),
@@ -2372,11 +2393,10 @@ fn admin(
                 &audit,
                 "token_issued",
                 &Value::Null,
-                format!(
-                    "签发令牌「{}」：{}",
-                    text(&output, "name"),
-                    scope_summary(&output)
-                ),
+                match scope_size(&output) {
+                    Some(count) => reasons::event_token_issued_some(text(&output, "name"), count),
+                    None => reasons::event_token_issued_all(text(&output, "name")),
+                },
             );
             output["token"] = json!(token);
             crate::log("token_issued", text(&output, "id"));
@@ -2401,7 +2421,7 @@ fn admin(
             let audit = s.audit.clone();
             let epoch = s.auth_epoch;
             drop(s);
-            audit.record(&json!({"client":"管理员","via":"app","connection":"","action":"reveal_token","content":"查看令牌接入信息","status":"ok"}))?;
+            audit.record(&described(json!({"client":ADMIN_CLIENT,"via":"app","connection":"","action":"reveal_token","status":"ok"}), &reasons::event_token_setup_viewed()))?;
             let s = shared.lock().unwrap();
             ensure!(
                 s.vault.unlocked() && s.auth_epoch == epoch && s.sessions.contains(session_header),
@@ -2433,13 +2453,13 @@ fn admin(
             item["expiresAt"] = expires.clone();
             let name = text(item, "name").to_string();
             s.vault.commit(data)?;
-            let until = expires
-                .as_str()
-                .map(|d| format!("至 {}", &d[..10]))
-                .unwrap_or("为永久".into());
+            let what = match expires.as_str() {
+                Some(date) => reasons::event_token_renewed_until(&name, &date[..DATE_CHARS]),
+                None => reasons::event_token_renewed_forever(&name),
+            };
             let audit = s.audit.clone();
             drop(s);
-            if let Err(e) = audit.record(&json!({"client":"管理员","via":"app","connection":"","action":"renew_token","content":format!("令牌「{name}」续期{until}"),"status":"ok"})) {
+            if let Err(e) = audit.record(&described(json!({"client":ADMIN_CLIENT,"via":"app","connection":"","action":"renew_token","status":"ok"}), &what)) {
                 crate::log("audit_record_failed", &e.to_string());
             }
             crate::log("token_renewed", id);
@@ -2467,12 +2487,12 @@ fn admin(
             let audit = s.audit.clone();
             drop(s);
             let name = text(&saved, "name");
-            let content = if enabled {
-                format!("重新启用令牌「{name}」")
+            let what = if enabled {
+                reasons::event_token_enabled(name)
             } else {
-                format!("停用令牌「{name}」：该 AI 暂时不能访问")
+                reasons::event_token_disabled(name)
             };
-            if let Err(e) = audit.record(&json!({"client":"管理员","via":"app","connection":"","action":if enabled {"token_enabled"} else {"token_disabled"},"content":content,"status":"ok"})) {
+            if let Err(e) = audit.record(&described(json!({"client":ADMIN_CLIENT,"via":"app","connection":"","action":if enabled {"token_enabled"} else {"token_disabled"},"status":"ok"}), &what)) {
                 crate::log("audit_record_failed", &e.to_string());
             }
             crate::log(
@@ -2507,7 +2527,7 @@ fn admin(
             let audit = s.audit.clone();
             drop(s);
             if previous != name
-                && let Err(e) = audit.record(&json!({"client":"管理员","via":"app","connection":"","action":"token_renamed","content":format!("令牌「{previous}」改名为「{name}」"),"status":"ok"}))
+                && let Err(e) = audit.record(&described(json!({"client":ADMIN_CLIENT,"via":"app","connection":"","action":"token_renamed","status":"ok"}), &reasons::event_token_renamed(&previous, &name)))
             {
                 crate::log("audit_record_failed", &e.to_string());
             }
@@ -2538,14 +2558,14 @@ fn admin(
             } else {
                 item["revoked"] = json!(true);
             }
-            let content = if *action == "scope" {
-                format!(
-                    "令牌「{}」的授权范围改为{}",
-                    text(item, "name"),
-                    scope_summary(item)
-                )
+            let name = text(item, "name");
+            let what = if *action != "scope" {
+                reasons::event_token_revoked(name)
             } else {
-                format!("吊销令牌「{}」", text(item, "name"))
+                match scope_size(item) {
+                    Some(count) => reasons::event_token_scope_some(name, count),
+                    None => reasons::event_token_scope_all(name),
+                }
             };
             s.vault.commit(data)?;
             let audit = s.audit.clone();
@@ -2558,7 +2578,7 @@ fn admin(
                     "token_revoked"
                 },
                 &Value::Null,
-                content,
+                what,
             );
             crate::log(
                 if *action == "scope" {
@@ -2592,7 +2612,7 @@ fn admin(
             let audit = s.audit.clone();
             drop(s);
             let count = audit.export(&filters, &path)?;
-            audit.record(&json!({"client":"管理员","via":"app","connection":"","action":"export_audit","content":format!("导出 {count} 条审计记录到 {}", path.display()),"status":"ok"}))?;
+            audit.record(&described(json!({"client":ADMIN_CLIENT,"via":"app","connection":"","action":"export_audit","status":"ok"}), &reasons::event_audit_exported(count, &path.display())))?;
             Ok(json!({"count":count,"path":path.display().to_string()}))
         }
         ("GET", ["audit-review"]) => {
@@ -2684,19 +2704,16 @@ fn admin(
             // between a walked-away laptop and the vault.
             let mut loosened = Vec::new();
             if next.require_write_approval != s.settings.require_write_approval {
-                loosened.push(format!(
-                    "写操作需人工确认：{}",
-                    if next.require_write_approval {
-                        "开启"
-                    } else {
-                        "关闭"
-                    }
-                ));
+                loosened.push(if next.require_write_approval {
+                    reasons::event_write_approval_on()
+                } else {
+                    reasons::event_write_approval_off()
+                });
             }
             if next.auto_lock != s.settings.auto_lock {
-                loosened.push(format!(
-                    "自动锁定：{} → {}",
-                    s.settings.auto_lock, next.auto_lock
+                loosened.push(reasons::event_auto_lock_changed(
+                    &s.settings.auto_lock,
+                    &next.auto_lock,
                 ));
             }
             s.settings = next.clone();
@@ -2709,13 +2726,9 @@ fn admin(
             );
             let audit = s.audit.clone();
             drop(s);
-            if !loosened.is_empty() {
-                admin_record(
-                    &audit,
-                    "settings_changed",
-                    &Value::Null,
-                    loosened.join("；"),
-                );
+            // One row per change: each has its own code, and a row holds one.
+            for change in loosened {
+                admin_record(&audit, "settings_changed", &Value::Null, change);
             }
             if retention_changed {
                 match audit.purge(next.audit_retention_days) {
@@ -2751,7 +2764,7 @@ fn admin(
             }
             let audit = s.audit.clone();
             drop(s);
-            if let Err(e) = audit.record(&json!({"client":"管理员","via":"app","connection":"","action":"change_master_password","content":"修改主密码","status":"ok"})) {
+            if let Err(e) = audit.record(&described(json!({"client":ADMIN_CLIENT,"via":"app","connection":"","action":"change_master_password","status":"ok"}), &reasons::event_master_changed())) {
                 crate::log("audit_record_failed", &e.to_string());
             }
             Ok(result)
@@ -2945,13 +2958,19 @@ fn record_client_event(
         Ok(_) => ("ok", None),
         Err(e) => ("error", Some(e.to_string())),
     };
-    let content = match action {
-        "initialize" => "MCP 握手",
-        "tools/list" => "读取可用工具",
-        "list_connections" => "列出授权连接",
-        _ => action,
+    let what = match action {
+        "initialize" => Some(reasons::event_mcp_handshake()),
+        "tools/list" => Some(reasons::event_tools_listed()),
+        "list_connections" => Some(reasons::event_connections_listed()),
+        _ => None,
     };
-    if let Err(e) = audit.record(&json!({"tokenId":token["id"],"client":token["name"],"via":via,"action":action,"content":content,"status":status,"message":message,"taskId":task["id"],"taskTitle":task["title"]})) {
+    if let Err(e) = audit.record(&{
+        let event = json!({"tokenId":token["id"],"client":token["name"],"via":via,"action":action,"content":action,"status":status,"message":message,"taskId":task["id"],"taskTitle":task["title"]});
+        match &what {
+            Some(what) => described(event, what),
+            None => event,
+        }
+    }) {
         crate::log("audit_record_failed", &e.to_string());
     }
 }
@@ -3428,9 +3447,15 @@ fn lock_automatically(s: &mut State, reason: &str) -> Option<Value> {
     s.vault.lock();
     s.sessions.clear();
     crate::log("vault_locked", reason);
-    Some(
-        json!({"client":"网关","via":"app","connection":"","action":"auto_lock","content":format!("自动锁定：{reason}"),"status":"ok"}),
-    )
+    let what = if reason == crate::maintenance::LOCKED_BY_SCREEN {
+        reasons::event_auto_locked_screen()
+    } else {
+        reasons::event_auto_locked_sleep()
+    };
+    Some(described(
+        json!({"client":GATEWAY_CLIENT,"via":"app","connection":"","action":"auto_lock","status":"ok"}),
+        &what,
+    ))
 }
 /// A request worker that panics while holding the state leaves the mutex poisoned until
 /// `isolate_request` has cleaned up. A request that meets the poison may fail; these two callers

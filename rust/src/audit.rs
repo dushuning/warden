@@ -24,7 +24,6 @@ const TASK_ID_RANDOM_CHARS: usize = 8;
 pub const PENDING_STATUS: &str = "pending";
 /// Status of a row that was pending when the gateway restarted: the outcome can never be learned here.
 pub const UNKNOWN_STATUS: &str = "unknown";
-const INTERRUPTED_MESSAGE: &str = "网关中途退出，结果未知：请先核查远端是否已执行，不要直接重试";
 /// Audit storage and approval polling share a bounded Unicode preview; execution keeps the original.
 pub const MAX_CONTENT_CHARS: usize = 4000;
 /// 导出上限：够排查一两周的量，又不会让一次导出把网关卡住。
@@ -69,6 +68,9 @@ const ADDED_COLUMNS: &[(&str, &str)] = &[
     // these columns exist have only `message`, in the language of the time.
     ("reason", "reason TEXT"),
     ("params", "params TEXT"),
+    // What an administrator or the gateway did, as a code and its values, for rows where
+    // `content` is a description rather than a statement the AI submitted.
+    ("summary", "summary TEXT"),
 ];
 /// Reason parameters are kept as JSON text; a reason without parameters stores nothing.
 fn stored_params(e: &Value) -> Option<String> {
@@ -155,9 +157,16 @@ impl Audit {
                 .collect::<std::result::Result<_, _>>()?;
             for id in interrupted {
                 let rev = next_rev(&tx)?;
+                let interrupted = reasons::gateway_interrupted();
                 tx.execute(
-                    "UPDATE audit SET status = ?, message = ?, rev = ? WHERE id = ?",
-                    params![UNKNOWN_STATUS, INTERRUPTED_MESSAGE, rev, id],
+                    "UPDATE audit SET status = ?, message = ?, reason = ?, rev = ? WHERE id = ?",
+                    params![
+                        UNKNOWN_STATUS,
+                        interrupted.message,
+                        interrupted.code,
+                        rev,
+                        id
+                    ],
                 )?;
             }
             tx.commit()?;
@@ -171,7 +180,11 @@ impl Audit {
                 .collect::<std::result::Result<_, _>>()?;
             for id in ids {
                 let rev = next_rev(&tx)?;
-                tx.execute("UPDATE audit SET status='denied', message='网关重启，审批已取消，未执行', rev=? WHERE id=?", params![rev,id])?;
+                let cancelled = reasons::approval_cancelled_by_restart();
+                tx.execute(
+                    "UPDATE audit SET status='denied', message=?, reason=?, rev=? WHERE id=?",
+                    params![cancelled.message, cancelled.code, rev, id],
+                )?;
             }
             tx.commit()?;
         }
@@ -241,7 +254,7 @@ impl Audit {
         let tx = db.unchecked_transaction()?;
         let (task_id, task_title) = resolve_task(&tx, e["tokenId"].as_str(), task_id, task_title)?;
         let rev = next_rev(&tx)?;
-        tx.execute("INSERT INTO audit(ts,client,via,connection,conn_type,action,content,status,rows,duration_ms,message,token_id,task_id,task_title,rev,operation,rows_kind,outcome,environment,reason,params) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![crate::now(),s("client"),s("via"),s("connection"),s("connType"),s("action"),content,status,e["rows"].as_i64(),e["durationMs"].as_i64(),message,e["tokenId"].as_str(),task_id,task_title,rev,operation,rows_kind,e["outcome"].as_str(),e["environment"].as_str(),e["reason"].as_str(),stored_params(e)])?;
+        tx.execute("INSERT INTO audit(ts,client,via,connection,conn_type,action,content,status,rows,duration_ms,message,token_id,task_id,task_title,rev,operation,rows_kind,outcome,environment,reason,params,summary) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![crate::now(),s("client"),s("via"),s("connection"),s("connType"),s("action"),content,status,e["rows"].as_i64(),e["durationMs"].as_i64(),message,e["tokenId"].as_str(),task_id,task_title,rev,operation,rows_kind,e["outcome"].as_str(),e["environment"].as_str(),e["reason"].as_str(),stored_params(e),e["summary"].as_object().map(|summary| Value::Object(summary.clone()).to_string())])?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(id)
@@ -638,7 +651,7 @@ fn selection(
 }
 fn row_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(
-        json!({"id":r.get::<_,i64>(0)?,"ts":r.get::<_,String>(1)?,"client":r.get::<_,String>(2)?,"via":r.get::<_,String>(3)?,"connection":r.get::<_,String>(4)?,"conn_type":r.get::<_,String>(5)?,"action":r.get::<_,String>(6)?,"connectionActivity":crate::catalog::is_connection_activity(&r.get::<_,String>(6)?),"content":r.get::<_,String>(7)?,"status":r.get::<_,String>(8)?,"rows":r.get::<_,Option<i64>>(9)?,"duration_ms":r.get::<_,Option<i64>>(10)?,"message":r.get::<_,Option<String>>(11)?,"tokenId":r.get::<_,Option<String>>("token_id")?,"taskId":r.get::<_,Option<String>>("task_id")?,"taskTitle":r.get::<_,Option<String>>("task_title")?,"rev":r.get::<_,Option<i64>>("rev")?,"operation":r.get::<_,Option<String>>("operation")?,"rows_kind":r.get::<_,Option<String>>("rows_kind")?,"approvedAt":r.get::<_,Option<String>>("approved_at")?,"outcome":r.get::<_,Option<String>>("outcome")?,"environment":r.get::<_,Option<String>>("environment")?,"reason":r.get::<_,Option<String>>("reason")?,"params":r.get::<_,Option<String>>("params")?.and_then(|text| serde_json::from_str::<Value>(&text).ok())}),
+        json!({"id":r.get::<_,i64>(0)?,"ts":r.get::<_,String>(1)?,"client":r.get::<_,String>(2)?,"via":r.get::<_,String>(3)?,"connection":r.get::<_,String>(4)?,"conn_type":r.get::<_,String>(5)?,"action":r.get::<_,String>(6)?,"connectionActivity":crate::catalog::is_connection_activity(&r.get::<_,String>(6)?),"content":r.get::<_,String>(7)?,"status":r.get::<_,String>(8)?,"rows":r.get::<_,Option<i64>>(9)?,"duration_ms":r.get::<_,Option<i64>>(10)?,"message":r.get::<_,Option<String>>(11)?,"tokenId":r.get::<_,Option<String>>("token_id")?,"taskId":r.get::<_,Option<String>>("task_id")?,"taskTitle":r.get::<_,Option<String>>("task_title")?,"rev":r.get::<_,Option<i64>>("rev")?,"operation":r.get::<_,Option<String>>("operation")?,"rows_kind":r.get::<_,Option<String>>("rows_kind")?,"approvedAt":r.get::<_,Option<String>>("approved_at")?,"outcome":r.get::<_,Option<String>>("outcome")?,"environment":r.get::<_,Option<String>>("environment")?,"reason":r.get::<_,Option<String>>("reason")?,"params":r.get::<_,Option<String>>("params")?.and_then(|text| serde_json::from_str::<Value>(&text).ok()),"summary":r.get::<_,Option<String>>("summary")?.and_then(|text| serde_json::from_str::<Value>(&text).ok())}),
     )
 }
 fn query_on(db: &Connection, args: &std::collections::HashMap<String, String>) -> Result<Value> {
@@ -743,7 +756,7 @@ mod tests {
     // 内存数据库验证完整查询和分页，避免 UI 只搜索当前页而漏掉旧记录。
     fn fixture() -> Connection {
         let audit = Connection::open_in_memory().unwrap();
-        audit.execute_batch("CREATE TABLE audit(id INTEGER PRIMARY KEY,ts TEXT,client TEXT,via TEXT,connection TEXT,conn_type TEXT,action TEXT,content TEXT,status TEXT,rows INTEGER,duration_ms INTEGER,message TEXT,token_id TEXT,task_id TEXT,task_title TEXT,rev INTEGER,operation TEXT,rows_kind TEXT,approved_at TEXT,outcome TEXT,environment TEXT,reason TEXT,params TEXT);").unwrap();
+        audit.execute_batch("CREATE TABLE audit(id INTEGER PRIMARY KEY,ts TEXT,client TEXT,via TEXT,connection TEXT,conn_type TEXT,action TEXT,content TEXT,status TEXT,rows INTEGER,duration_ms INTEGER,message TEXT,token_id TEXT,task_id TEXT,task_title TEXT,rev INTEGER,operation TEXT,rows_kind TEXT,approved_at TEXT,outcome TEXT,environment TEXT,reason TEXT,params TEXT,summary TEXT);").unwrap();
         for (id, ts, content, message) in [
             (1, "2026-11-05T08:00:00.000Z", "SELECT 100%_done", ""),
             (
@@ -1207,12 +1220,7 @@ mod lifecycle_tests {
         assert_eq!(rows["items"][0]["id"], waiting);
         assert_eq!(rows["items"][0]["status"], "denied");
         assert_eq!(rows["items"][1]["status"], UNKNOWN_STATUS);
-        assert!(
-            rows["items"][1]["message"]
-                .as_str()
-                .unwrap()
-                .contains("不要直接重试")
-        );
+        assert_eq!(rows["items"][1]["reason"], "gateway_interrupted");
         assert!(
             rows["items"][0]["rev"].as_i64().unwrap() > before,
             "the change must be visible to followers"
