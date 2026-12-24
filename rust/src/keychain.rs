@@ -1,4 +1,5 @@
 //! The master password never crosses the HTTP boundary on a Keychain unlock.
+use crate::reasons;
 use anyhow::{Result, ensure};
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -43,10 +44,7 @@ fn call(account: &str, action: i32, input: &[u8]) -> Result<Zeroizing<Vec<u8>>> 
                 &mut length,
             )
         };
-        ensure!(
-            status == 0,
-            "钥匙串操作未完成（macOS {status}），可以使用主密码解锁"
-        );
+        ensure!(status == 0, reasons::keychain_failed(status));
         let mut bytes = Zeroizing::new(Vec::new());
         if !output.is_null() {
             // Copy into zeroizing ownership before clearing the native allocation.

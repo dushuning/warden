@@ -1,6 +1,7 @@
 //! SQLite uses the existing schema so upgrade never splits the audit history.
 //! Writes share one connection; searches open their own read-only connection (WAL), so a slow
 //! search never holds the gateway lock or blocks AI requests from being recorded.
+use crate::reasons;
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
@@ -272,7 +273,7 @@ impl Audit {
             "ai" => format!(" AND {AI_EVENTS}"),
             "admin" => " AND via = 'app'".to_string(),
             "all" => String::new(),
-            _ => anyhow::bail!("事件来源无效"),
+            _ => anyhow::bail!(reasons::audit_actor_invalid()),
         };
         let mut stmt = db.prepare(&format!(
             "SELECT * FROM audit WHERE rev > ?{scope} ORDER BY rev ASC LIMIT ?"
@@ -303,7 +304,7 @@ impl Audit {
             args.get("until").map(String::as_str).unwrap_or(""),
         )?
         .with_timezone(&chrono::Utc);
-        ensure!(since < until, "开始时间必须早于结束时间");
+        ensure!(since < until, reasons::audit_range_invalid());
         let since = timestamp(since);
         let until = timestamp(until);
         let token = args.get("tokenId").map(String::as_str).unwrap_or("");
@@ -575,12 +576,12 @@ fn selection(
         "ai" => filters.push(AI_EVENTS.to_owned()),
         "admin" => filters.push("via = 'app'".to_owned()),
         "all" => {}
-        _ => anyhow::bail!("事件来源无效"),
+        _ => anyhow::bail!(reasons::audit_actor_invalid()),
     }
     if let Some(operation) = args.get("operation").filter(|v| !v.is_empty()) {
         ensure!(
             ["read", "write"].contains(&operation.as_str()),
-            "操作类型无效"
+            reasons::audit_operation_invalid()
         );
         filters.push("operation = ?".to_owned());
         values.push(operation.clone().into());
@@ -605,7 +606,7 @@ fn selection(
     if let Some(q) = args.get("q").map(|q| q.trim()).filter(|q| !q.is_empty()) {
         ensure!(
             q.chars().count() <= MAX_QUERY_CHARS,
-            "搜索内容最多 {MAX_QUERY_CHARS} 个字"
+            reasons::audit_query_too_long(MAX_QUERY_CHARS)
         );
         filters.push("(instr(lower(content), lower(?)) > 0 OR instr(lower(coalesce(message, '')), lower(?)) > 0)".to_owned());
         values.push(q.to_owned().into());
@@ -621,8 +622,10 @@ fn selection(
     }
     // 慢查询筛选：耗时阈值由界面决定，这里只做比较。
     if let Some(value) = args.get("minDurationMs").filter(|value| !value.is_empty()) {
-        let min: i64 = value.parse().map_err(|_| anyhow::anyhow!("耗时阈值无效"))?;
-        ensure!(min >= 0, "耗时阈值无效");
+        let min: i64 = value
+            .parse()
+            .map_err(|_| anyhow::anyhow!(reasons::audit_duration_invalid()))?;
+        ensure!(min >= 0, reasons::audit_duration_invalid());
         filters.push("duration_ms >= ?".to_owned());
         values.push(min.into());
     }

@@ -235,11 +235,6 @@ fn retry_after(e: &anyhow::Error) -> Option<u64> {
     e.downcast_ref::<ApiError>().and_then(|e| e.retry_after)
 }
 /// Error body shared by HTTP and MCP so both audiences see the same code and text.
-/// A reason attached to a successful result (a warning, a note): the interface translates it,
-/// and the English text sits next to it for everything else.
-fn reason_ref(reason: &reasons::Reason) -> Value {
-    json!({"code":reason.code,"params":reason.params})
-}
 /// The body for a refusal decided before a request reaches any handler.
 fn reason_body(reason: &reasons::Reason) -> Value {
     json!({"error":reason.message,"reason":reason.code,"params":reason.params})
@@ -351,8 +346,6 @@ fn public_token(mut token: Value) -> Value {
 /// encrypted and authenticated, so only an unlocked admin session can change it.
 const SEALED_SETTINGS: &str = "settings";
 const SEALED_WRITE_APPROVAL: &str = "requireWriteApproval";
-const SETTINGS_FILE_OVERRULED: &str =
-    "settings.json 里的“写操作需人工确认”与保险箱里保存的不一致，已按保险箱里的为准";
 
 /// After an unlock, "writes need a person's approval" is whatever the vault says. Before this the
 /// switch was read from settings.json at start-up: editing that file turned approval off at the
@@ -379,14 +372,14 @@ fn adopt_sealed_settings(s: &mut State) {
     );
     s.settings.require_write_approval = sealed;
     // A damaged file used to mean "approval forced on"; that sentence would now be untrue.
-    s.settings.load_warning = Some(SETTINGS_FILE_OVERRULED.into());
+    s.settings.load_warning = Some(reasons::settings_file_overruled());
     // Somebody other than Warden changed the file (or it was damaged): leave a trace where the
     // user looks. Written after the fact, like every admin record; a failure only reaches the log.
     admin_record(
         &s.audit,
         "settings_file_overruled",
         &Value::Null,
-        SETTINGS_FILE_OVERRULED.into(),
+        reasons::settings_file_overruled().message,
     );
     // Put the file back in step so the next start does not report the same difference again.
     if let Err(e) = crate::settings::save(&s.vault.dir, &s.settings) {
@@ -1466,11 +1459,22 @@ fn execute(
             match s.approvals.enqueue(json!({"token":t["name"],"tokenId":t["id"],"connection":name,"kind":kind,"environment":effective["environment"],"content":content,"intent":task["title"],"taskId":task["id"],"via":via})) {
                 Ok(id) => Some(id),
                 Err(e) => {
-                    let message = s.settings.load_warning.as_ref().map(|w| format!("{w}；{e}")).unwrap_or_else(|| e.to_string());
-                    event["status"]=json!("denied"); event["message"]=json!(message);
-                    let audit = s.audit.clone(); drop(s);
+                    // Approval forced on by a damaged settings file is worth saying: the user did
+                    // not ask for it, and the fix is in Settings rather than in this request.
+                    let forced = s.settings.load_warning.clone();
+                    event["status"] = json!("denied");
+                    describe_outcome(&mut event, &e);
+                    let audit = s.audit.clone();
+                    drop(s);
                     audit.record(&event).map_err(audit_unavailable)?;
-                    return coded(403,"approval_unavailable",message);
+                    let mut refusal = match reasons::of(&e) {
+                        Some(reason) => ApiError::new(403, "approval_unavailable", reason.clone()),
+                        None => ApiError::new(403, "approval_unavailable", e.to_string()),
+                    };
+                    if let Some(forced) = forced {
+                        refusal = refusal.hint(forced.message);
+                    }
+                    return Err(refusal.into());
                 }
             }
         } else {
@@ -2754,8 +2758,7 @@ fn admin(
                 if let Err(e) = moved {
                     crate::log("keychain_update_failed", &e.to_string());
                     let warning = reasons::master_changed_keychain_stale(&e);
-                    result["warning"] = json!(warning.message);
-                    result["warningReason"] = reason_ref(&warning);
+                    result["warning"] = json!(warning);
                 }
             }
             let audit = s.audit.clone();
@@ -3768,8 +3771,8 @@ mod authorization_races {
             s = restart(&dir);
             assert!(s.settings.require_write_approval, "{tamper:?}");
             assert_eq!(
-                s.settings.load_warning.as_deref(),
-                Some(SETTINGS_FILE_OVERRULED)
+                s.settings.load_warning.as_ref().map(|warning| warning.code),
+                Some("settings_file_overruled")
             );
             // The difference is in the audit, and the file is back in step.
             let logged = s.audit.query(&Default::default()).unwrap();

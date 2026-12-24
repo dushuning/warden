@@ -165,32 +165,29 @@ const UNREVIEWED_DIALECTS: &[&str] = &["sqlserver"];
 pub fn normalize(next: &mut Value) -> Result<()> {
     let kind = text(next, "type");
     let sql = catalog::sql(kind) && !UNREVIEWED_DIALECTS.contains(&kind);
-    let entries = |value: &Value, label: &str| -> Result<Vec<Value>> {
+    let entries = |value: &Value| -> Result<Vec<Value>> {
         match value {
             Value::Null => Ok(vec![]),
             Value::Array(items) if sql || items.is_empty() => Ok(items.clone()),
-            Value::Array(_) => bail!("此连接类型不支持{label}"),
-            _ => bail!("{label}格式无效"),
+            Value::Array(_) => bail!(reasons::rules_unsupported()),
+            _ => bail!(reasons::rules_shape()),
         }
     };
-    let name = |value: &Value, label: &str| -> Result<String> {
+    let name = |value: &Value| -> Result<String> {
         let name = value.as_str().unwrap_or_default().trim();
-        ensure!(
-            valid_name(name),
-            "{label}无效：{name}（只写名称本身，不带库名、引号或空格）"
-        );
+        ensure!(valid_name(name), reasons::rules_name_invalid(name));
         Ok(name.to_string())
     };
     let mut tables: Vec<String> = Vec::new();
-    for value in entries(&next[DENIED_TABLES], "禁止访问的表")? {
-        let table = name(&value, "表名")?;
+    for value in entries(&next[DENIED_TABLES])? {
+        let table = name(&value)?;
         if !tables.iter().any(|t| t.eq_ignore_ascii_case(&table)) {
             tables.push(table);
         }
     }
     ensure!(
         tables.len() <= MAX_DENIED_TABLES,
-        "禁止访问的表最多 {MAX_DENIED_TABLES} 张"
+        reasons::rules_tables_limit(MAX_DENIED_TABLES)
     );
     next[DENIED_TABLES] = if tables.is_empty() {
         Value::Null
@@ -198,31 +195,31 @@ pub fn normalize(next: &mut Value) -> Result<()> {
         json!(tables)
     };
     let mut rules: Vec<Value> = Vec::new();
-    for entry in entries(&next[DENIED_COLUMNS], "禁止读取的列")? {
-        let table = name(&entry["table"], "表名")?;
+    for entry in entries(&next[DENIED_COLUMNS])? {
+        let table = name(&entry["table"])?;
         ensure!(
             rules
                 .iter()
                 .all(|r| !text(r, "table").eq_ignore_ascii_case(&table)),
-            "表 {table} 的列限制重复填写"
+            reasons::rules_table_duplicate(&table)
         );
         let mut columns: Vec<String> = Vec::new();
         for value in entry["columns"].as_array().into_iter().flatten() {
-            let column = name(value, "列名")?;
+            let column = name(value)?;
             if !columns.iter().any(|c| c.eq_ignore_ascii_case(&column)) {
                 columns.push(column);
             }
         }
-        ensure!(!columns.is_empty(), "表 {table} 没有填写要禁止的列");
+        ensure!(!columns.is_empty(), reasons::rules_table_no_columns(&table));
         ensure!(
             columns.len() <= MAX_COLUMNS_PER_TABLE,
-            "表 {table} 最多禁止 {MAX_COLUMNS_PER_TABLE} 列"
+            reasons::rules_columns_limit(&table, MAX_COLUMNS_PER_TABLE)
         );
         rules.push(json!({"table":table,"columns":columns}));
     }
     ensure!(
         rules.len() <= MAX_COLUMN_RULE_TABLES,
-        "禁止读取的列最多涉及 {MAX_COLUMN_RULE_TABLES} 张表"
+        reasons::rules_column_tables_limit(MAX_COLUMN_RULE_TABLES)
     );
     next[DENIED_COLUMNS] = if rules.is_empty() {
         Value::Null

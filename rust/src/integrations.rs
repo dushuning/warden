@@ -1,4 +1,5 @@
 //! Global MCP setup is a narrow config merge, never a shell command or a recursive home scan.
+use crate::reasons;
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -166,23 +167,26 @@ fn client(id: &str) -> Result<Client> {
         .iter()
         .find(|c| c.id == id)
         .copied()
-        .ok_or_else(|| anyhow::anyhow!("暂不支持这个 AI 工具"))
+        .ok_or_else(|| anyhow::anyhow!(reasons::client_unsupported()))
 }
 fn read_config(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             ensure!(
                 meta.is_file() && !meta.file_type().is_symlink(),
-                "配置不是普通文件，请在 AI 工具中手动设置"
+                reasons::client_config_not_file()
             );
-            ensure!(meta.len() <= MAX_CONFIG_BYTES, "配置文件过大，请手动设置");
+            ensure!(
+                meta.len() <= MAX_CONFIG_BYTES,
+                reasons::client_config_too_large()
+            );
             let mut bytes = Vec::new();
             fs::File::open(path)?
                 .take(MAX_CONFIG_BYTES + 1)
                 .read_to_end(&mut bytes)?;
             ensure!(
                 bytes.len() as u64 <= MAX_CONFIG_BYTES,
-                "配置文件过大，请手动设置"
+                reasons::client_config_too_large()
             );
             Ok(Some(bytes))
         }
@@ -203,14 +207,14 @@ fn revision(bytes: Option<&[u8]>) -> String {
 fn parse_json(bytes: &[u8]) -> Result<Value> {
     // VS Code accepts JSONC. Parsing it before merging preserves unrelated settings; backup retains comments.
     let result: Value = json5::from_str(std::str::from_utf8(bytes)?.trim_start_matches('\u{feff}'))
-        .map_err(|_| anyhow::anyhow!("配置 JSON 格式无效，未修改原文件"))?;
-    ensure!(result.is_object(), "配置必须是 JSON 对象，未修改原文件");
+        .map_err(|_| anyhow::anyhow!(reasons::client_config_json()))?;
+    ensure!(result.is_object(), reasons::client_config_not_object());
     Ok(result)
 }
 fn parse_toml(bytes: &[u8]) -> Result<DocumentMut> {
     std::str::from_utf8(bytes)?
         .parse::<DocumentMut>()
-        .map_err(|_| anyhow::anyhow!("配置 TOML 格式无效，未修改原文件"))
+        .map_err(|_| anyhow::anyhow!(reasons::client_config_toml()))
 }
 fn configured(client: Client, bytes: Option<&[u8]>) -> Result<bool> {
     let Some(bytes) = bytes else { return Ok(false) };
@@ -223,7 +227,7 @@ fn configured(client: Client, bytes: Option<&[u8]>) -> Result<bool> {
     }
     let config = parse_json(bytes)?;
     if let Some(section) = config.get(client.section) {
-        ensure!(section.is_object(), "MCP 配置结构无效，未修改原文件");
+        ensure!(section.is_object(), reasons::client_config_structure_kept());
         return Ok(section.get(SERVER_NAME).is_some());
     }
     Ok(false)
@@ -240,7 +244,7 @@ fn merge(client: Client, old: Option<&[u8]>, url: &str, token: &str) -> Result<V
         let section = doc
             .get_mut(client.section)
             .and_then(Item::as_table_like_mut)
-            .ok_or_else(|| anyhow::anyhow!("MCP 配置结构无效，未修改原文件"))?;
+            .ok_or_else(|| anyhow::anyhow!(reasons::client_config_structure_kept()))?;
         let mut server = Table::new();
         server["url"] = value(url);
         server["enabled"] = value(true);
@@ -259,7 +263,7 @@ fn merge(client: Client, old: Option<&[u8]>, url: &str, token: &str) -> Result<V
     }
     let servers = config[client.section]
         .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("MCP 配置结构无效，未修改原文件"))?;
+        .ok_or_else(|| anyhow::anyhow!(reasons::client_config_structure_kept()))?;
     let mut server = json!({"url":url,"headers":{"Authorization":format!("Bearer {token}")}});
     if client.id == "claude-code" || client.id == "vscode" {
         server["type"] = json!("http");
@@ -292,7 +296,7 @@ pub fn detect(ctx: &Context) -> Value {
         let mut item = json!({"id":c.id,"name":c.name,"detected":app||cli||path.exists(),"configPath":path,"configured":false,"revision":ABSENT_REVISION,"evidence":if app {"app"} else if cli {"cli"} else if path.exists() {"config"} else {"none"}});
         match read_config(&path).and_then(|bytes| { item["revision"]=json!(revision(bytes.as_deref()));configured(*c,bytes.as_deref()) }) {
             Ok(found)=>item["configured"]=json!(found),
-            Err(_)=>item["error"]=json!("配置无法安全读取或格式有误，请检查文件后重试"),
+            Err(_)=>item["error"]=json!(reasons::client_config_unreadable()),
         }
         item
     }).collect::<Vec<_>>())
@@ -315,14 +319,14 @@ fn backup_bytes(client: Client, bytes: &[u8]) -> Result<Vec<u8>> {
         let mut doc = parse_toml(bytes)?;
         doc.get_mut(client.section)
             .and_then(Item::as_table_like_mut)
-            .ok_or_else(|| anyhow::anyhow!("MCP 配置结构无效"))?
+            .ok_or_else(|| anyhow::anyhow!(reasons::client_config_structure()))?
             .remove(SERVER_NAME);
         Ok(doc.to_string().into_bytes())
     } else {
         let mut config = parse_json(bytes)?;
         config[client.section]
             .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("MCP 配置结构无效"))?
+            .ok_or_else(|| anyhow::anyhow!(reasons::client_config_structure()))?
             .remove(SERVER_NAME);
         Ok(serde_json::to_vec_pretty(&config)?)
     }
@@ -331,7 +335,7 @@ fn backup_bytes(client: Client, bytes: &[u8]) -> Result<Vec<u8>> {
 fn prune_backups(path: &Path, current: &Path) -> Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("配置路径无效"))?;
+        .ok_or_else(|| anyhow::anyhow!(reasons::client_config_path()))?;
     let prefix = format!(
         "{}.warden-backup-",
         path.file_name().unwrap().to_string_lossy()
@@ -369,10 +373,10 @@ pub fn install(
     let old = read_config(&path)?;
     ensure!(
         revision(old.as_deref()) == expected,
-        "配置已被其他程序修改，请重新检测后再接入"
+        reasons::client_config_changed()
     );
     if configured(client, old.as_deref())? && !replace {
-        bail!("已有名为 warden 的配置，请确认替换后重试");
+        bail!(reasons::client_config_exists());
     }
     let next = merge(
         client,
@@ -382,7 +386,7 @@ pub fn install(
     )?;
     let parent = path
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("配置路径无效"))?;
+        .ok_or_else(|| anyhow::anyhow!(reasons::client_config_path()))?;
     fs::create_dir_all(parent)?;
     let nonce = uuid::Uuid::new_v4();
     let temporary = parent.join(format!(".warden-{nonce}.tmp"));
@@ -395,10 +399,7 @@ pub fn install(
         if let Some(bytes) = &old {
             private_file(&backup, &backup_bytes(client, bytes)?)?;
         }
-        ensure!(
-            read_config(&path)? == old,
-            "配置在写入前发生变化，未覆盖，请重新检测"
-        );
+        ensure!(read_config(&path)? == old, reasons::client_config_raced());
         fs::rename(&temporary, &path)?;
         // A completed rename means success even if directory fsync is unsupported on this filesystem.
         if let Ok(dir) = fs::File::open(parent) {
@@ -406,7 +407,7 @@ pub fn install(
         }
         let cleanup_warning = if old.is_some() && prune_backups(&path, &backup).is_err() {
             crate::log("mcp_backup_cleanup_failed", id);
-            Some("配置已写入，但旧备份清理失败，请手动检查配置目录中的 .warden-backup-* 文件")
+            Some(reasons::client_backup_cleanup_failed())
         } else {
             None
         };

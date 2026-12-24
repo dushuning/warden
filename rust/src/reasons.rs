@@ -20,6 +20,18 @@ impl std::fmt::Display for Reason {
     }
 }
 impl std::error::Error for Reason {}
+/// How a reason travels inside a successful result (a warning, a per-item error): the code and
+/// values for the interface to translate, and the English sentence for everything else.
+impl serde::Serialize for Reason {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = serializer.serialize_struct("Reason", 3)?;
+        out.serialize_field("code", self.code)?;
+        out.serialize_field("params", &self.params)?;
+        out.serialize_field("message", &self.message)?;
+        out.end()
+    }
+}
 
 /// The reason carried by an error, if the failing site reported one. Errors from drivers and the
 /// operating system have none and are passed on as text.

@@ -64,8 +64,8 @@ impl Vault {
         Ok(key)
     }
     pub fn setup(&mut self, password: &str) -> Result<()> {
-        ensure!(!self.initialized(), "保险箱已存在");
-        ensure!(password.chars().count() >= 8, "主密码至少 8 位");
+        ensure!(!self.initialized(), reasons::vault_exists());
+        ensure!(password.chars().count() >= 8, reasons::master_too_short());
         let mut salt = [0; 16];
         openssl::rand::rand_bytes(&mut salt)?;
         self.salt = B64.encode(salt);
@@ -85,11 +85,11 @@ impl Vault {
                 && file["kdf"]["N"] == SCRYPT_N
                 && file["kdf"]["r"] == SCRYPT_R
                 && file["kdf"]["p"] == SCRYPT_P,
-            "不支持的保险箱格式"
+            reasons::vault_format_unsupported()
         );
         let salt = file["kdf"]["salt"]
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("保险箱缺少 salt"))?;
+            .ok_or_else(|| anyhow::anyhow!(reasons::vault_salt_missing()))?;
         let key = Zeroizing::new(Self::derive(password, salt)?);
         self.unlock_key(&key)
     }
@@ -97,14 +97,17 @@ impl Vault {
         let file: Value = serde_json::from_slice(&fs::read(self.dir.join("vault.json"))?)?;
         let salt = file["kdf"]["salt"]
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("保险箱缺少 salt"))?;
+            .ok_or_else(|| anyhow::anyhow!(reasons::vault_salt_missing()))?;
         let mut key = Zeroizing::new(*supplied);
         let decode = |field: &str| -> Result<Vec<u8>> {
             Ok(B64.decode(file[field].as_str().unwrap_or(""))?)
         };
         let iv = decode("iv")?;
         let tag = decode("tag")?;
-        ensure!(iv.len() == 12 && tag.len() == 16, "保险箱格式损坏");
+        ensure!(
+            iv.len() == 12 && tag.len() == 16,
+            reasons::vault_format_damaged()
+        );
         let mut plain = match decrypt_aead(
             Cipher::aes_256_gcm(),
             key.as_ref(),
@@ -124,7 +127,7 @@ impl Vault {
         let data = parsed?;
         ensure!(
             data["connections"].is_array() && data["tokens"].is_array(),
-            "保险箱内容损坏"
+            reasons::vault_content_damaged()
         );
         self.lock();
         self.data = data;
@@ -136,7 +139,10 @@ impl Vault {
     /// Only the desktop holds the random wrapping key; the disk contains an expiring encrypted capability.
     pub fn prepare_handover(&self, mode: &str) -> Result<String> {
         // 只剩“交给 launchd 后台服务”这一种：NSH 界面拉起的子进程网关（child）已随 NSH 界面删除。
-        ensure!(mode == HANDOVER_MODE_LAUNCHD, "无效的运行方式");
+        ensure!(
+            mode == HANDOVER_MODE_LAUNCHD,
+            reasons::handover_mode_invalid()
+        );
         let key = self
             .key
             .as_ref()
@@ -167,24 +173,30 @@ impl Vault {
     }
     /// Validate everything before consuming, so a guessed ticket cannot invalidate a real transfer.
     pub fn resume_handover(&mut self, ticket: &str, mode: &str) -> Result<()> {
-        ensure!(!self.unlocked(), "保险箱已解锁");
+        ensure!(!self.unlocked(), reasons::vault_already_unlocked());
         let file: Value = serde_json::from_slice(&fs::read(self.dir.join("handover.json"))?)?;
         let expires = file["expires"].as_i64().unwrap_or(0);
         ensure!(
             expires >= chrono::Utc::now().timestamp()
                 && expires <= chrono::Utc::now().timestamp() + HANDOVER_TTL_SECONDS,
-            "会话交接已过期，请使用主密码解锁"
+            reasons::handover_expired()
         );
-        ensure!(file["mode"] == mode, "会话交接运行方式不匹配");
+        ensure!(file["mode"] == mode, reasons::handover_mode_mismatch());
         let revision = crate::hash_token(&B64.encode(fs::read(self.dir.join("vault.json"))?));
-        ensure!(file["revision"] == revision, "保险箱已变化，请重新解锁");
+        ensure!(
+            file["revision"] == revision,
+            reasons::handover_vault_changed()
+        );
         let wrapping = Zeroizing::new(B64.decode(ticket)?);
-        ensure!(wrapping.len() == KEY_SIZE, "无效的会话交接");
+        ensure!(wrapping.len() == KEY_SIZE, reasons::handover_invalid());
         let decode =
             |name: &str| -> Result<Vec<u8>> { Ok(B64.decode(file[name].as_str().unwrap_or(""))?) };
         let iv = decode("iv")?;
         let tag = decode("tag")?;
-        ensure!(iv.len() == 12 && tag.len() == 16, "无效的会话交接");
+        ensure!(
+            iv.len() == 12 && tag.len() == 16,
+            reasons::handover_invalid()
+        );
         let aad = format!("{mode}:{expires}:{revision}");
         let key = Zeroizing::new(decrypt_aead(
             Cipher::aes_256_gcm(),
@@ -250,7 +262,7 @@ impl Vault {
     /// On any failure the previous key stays live and the file on disk is untouched (commit is atomic).
     pub fn rekey(&mut self, password: &str) -> Result<()> {
         ensure!(self.unlocked(), reasons::vault_locked());
-        ensure!(password.chars().count() >= 8, "主密码至少 8 位");
+        ensure!(password.chars().count() >= 8, reasons::master_too_short());
         let mut salt = [0; 16];
         openssl::rand::rand_bytes(&mut salt)?;
         let new_salt = B64.encode(salt);

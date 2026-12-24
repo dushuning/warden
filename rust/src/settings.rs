@@ -17,7 +17,7 @@ pub struct Settings {
     pub require_write_approval: bool,
     /// Runtime diagnostic cannot be forged or persisted through the settings payload.
     #[serde(skip)]
-    pub load_warning: Option<String>,
+    pub load_warning: Option<crate::reasons::Reason>,
 }
 
 impl Default for Settings {
@@ -35,11 +35,11 @@ impl Settings {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             RETENTION_CHOICES.contains(&self.audit_retention_days),
-            "审计保留天数无效"
+            crate::reasons::retention_invalid()
         );
         ensure!(
             AUTO_LOCK_CHOICES.contains(&self.auto_lock.as_str()),
-            "自动锁定选项无效"
+            crate::reasons::auto_lock_invalid()
         );
         Ok(())
     }
@@ -51,10 +51,10 @@ pub fn load(dir: &Path) -> Settings {
     let failure = match fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
             Ok(s) if s.validate().is_ok() => return s,
-            _ => "settings.json 损坏或配置无效".to_owned(),
+            _ => crate::reasons::settings_file_damaged(),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Settings::default(),
-        Err(e) => format!("settings.json 无法读取：{e}"),
+        Err(e) => crate::reasons::settings_file_unreadable(&e),
     };
     crate::log(
         "settings_invalid",
@@ -65,9 +65,7 @@ pub fn load(dir: &Path) -> Settings {
     );
     Settings {
         require_write_approval: true,
-        load_warning: Some(format!(
-            "{failure}，已启用写操作审批；请在设置中保存有效配置以修复"
-        )),
+        load_warning: Some(failure),
         ..Settings::default()
     }
 }
@@ -123,10 +121,16 @@ mod tests {
         );
         fs::write(dir.join(FILE), b"{broken").unwrap();
         assert!(load(&dir).require_write_approval);
-        assert!(load(&dir).load_warning.unwrap().contains("损坏"));
+        assert_eq!(
+            load(&dir).load_warning.unwrap().code,
+            "settings_file_damaged"
+        );
         fs::remove_file(dir.join(FILE)).unwrap();
         fs::create_dir(dir.join(FILE)).unwrap();
-        assert!(load(&dir).load_warning.unwrap().contains("无法读取"));
+        assert_eq!(
+            load(&dir).load_warning.unwrap().code,
+            "settings_file_unreadable"
+        );
         fs::remove_dir(dir.join(FILE)).unwrap();
         save(&dir, &s).unwrap();
         assert!(load(&dir).load_warning.is_none());
