@@ -235,6 +235,15 @@ fn retry_after(e: &anyhow::Error) -> Option<u64> {
     e.downcast_ref::<ApiError>().and_then(|e| e.retry_after)
 }
 /// Error body shared by HTTP and MCP so both audiences see the same code and text.
+/// A reason attached to a successful result (a warning, a note): the interface translates it,
+/// and the English text sits next to it for everything else.
+fn reason_ref(reason: &reasons::Reason) -> Value {
+    json!({"code":reason.code,"params":reason.params})
+}
+/// The body for a refusal decided before a request reaches any handler.
+fn reason_body(reason: &reasons::Reason) -> Value {
+    json!({"error":reason.message,"reason":reason.code,"params":reason.params})
+}
 fn error_body(e: &anyhow::Error) -> Value {
     let mut value = json!({"error":format!("{e:#}"),"code":code(e)});
     if let Some(reason) = reason(e) {
@@ -1843,7 +1852,7 @@ fn admin(
         && s.settings.auto_lock != "never"
         && ["setup", "unlock", "unlock-keychain", "handover/resume"].contains(&path)
     {
-        return error(423, "Mac 正在睡眠，请唤醒后解锁");
+        return error(423, reasons::mac_asleep());
     }
     if method == "POST" && path == "setup" {
         s.vault.setup(text(&body, "password"))?;
@@ -1870,9 +1879,12 @@ fn admin(
         // with an admin session. Only the shell that hosts this gateway may start it.
         if !from_shell(&s, caller) {
             crate::log("keychain_unlock_rejected", "reason=not_shell");
-            return error(403, "钥匙串解锁只能在 Warden 界面里使用");
+            return error(403, reasons::keychain_shell_only());
         }
-        ensure!(crate::keychain::supported(), "此环境不支持钥匙串");
+        ensure!(
+            crate::keychain::supported(),
+            reasons::keychain_unsupported()
+        );
         let attempt = Instant::now();
         keychain_request_allowed(
             s.vault.unlocked(),
@@ -1892,7 +1904,7 @@ fn admin(
         s.keychain_busy = false;
         ensure!(
             s.auth_epoch == epoch && crate::keychain::account(&s.vault.dir)? == account,
-            "解锁请求已失效，请重试"
+            reasons::unlock_request_stale()
         );
         let password = password?;
         master(&mut s, std::str::from_utf8(&password)?, true)?;
@@ -1920,7 +1932,7 @@ fn admin(
         return Ok(json!({"ok":true}));
     }
     if !s.sessions.contains(session_header) {
-        return error(401, "请先输入主密码");
+        return error(401, reasons::session_required());
     }
     if !s.vault.unlocked() {
         return error(423, reasons::vault_locked());
@@ -1956,7 +1968,7 @@ fn admin(
                 .iter()
                 .find(|t| t["id"] == token_id && usable(t))
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("令牌不存在、已吊销或已过期"))?;
+                .ok_or_else(|| anyhow::anyhow!(reasons::token_unusable()))?;
             let token = if !text(&item, "secret").is_empty() {
                 text(&item, "secret")
             } else {
@@ -1964,7 +1976,7 @@ fn admin(
             };
             ensure!(
                 !token.is_empty() && crate::hash_token(token) == text(&item, "hash"),
-                "令牌原文无效，请重新获取接入信息"
+                reasons::token_secret_invalid()
             );
             let result = crate::integrations::install(
                 &crate::integrations::Context::system(),
@@ -1993,12 +2005,12 @@ fn admin(
             ensure!(
                 !expected.is_empty()
                     && text(&s.vault.data["sshHostKeys"][identity], "fingerprint") == expected,
-                "指纹记录已变化，请重新查看"
+                reasons::fingerprint_changed()
             );
             let mut data = s.vault.data.clone();
             data["sshHostKeys"]
                 .as_object_mut()
-                .ok_or_else(|| anyhow::anyhow!("指纹记录不存在"))?
+                .ok_or_else(|| anyhow::anyhow!(reasons::fingerprint_missing()))?
                 .remove(identity);
             s.vault.commit(data)?;
             let audit = s.audit.clone();
@@ -2025,10 +2037,10 @@ fn admin(
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!(reasons::connection_missing()))?;
             if body["expected"] != permission_snapshot(&current) {
-                return coded(409, "permission_changed", "权限已变化，请刷新后重试");
+                return coded(409, "permission_changed", reasons::permission_changed());
             }
             let mut patch = public(current.clone());
-            ensure!(body["readonly"].is_boolean(), "只读权限格式无效");
+            ensure!(body["readonly"].is_boolean(), reasons::readonly_shape());
             patch["readonly"] = body["readonly"].clone();
             if current["type"] == "ssh" {
                 ensure!(
@@ -2037,14 +2049,14 @@ fn admin(
                 );
                 ensure!(
                     body["readonly"] == (body["sshPolicy"] == "readonly"),
-                    "SSH 权限状态不一致"
+                    reasons::ssh_permission_inconsistent()
                 );
                 ensure!(
                     body["sshPolicy"] != "allowlist"
                         || body["commandAllowlist"]
                             .as_array()
                             .is_some_and(|a| a.iter().all(Value::is_string)),
-                    "命令名单格式无效"
+                    reasons::command_list_shape()
                 );
                 patch["sshPolicy"] = body["sshPolicy"].clone();
                 patch["commandAllowlist"] = if body["sshPolicy"] == "allowlist" {
@@ -2071,9 +2083,10 @@ fn admin(
             {
                 drop(s);
                 event["status"] = json!("denied");
-                event["message"] = json!("连接或管理会话已变化，未修改权限");
+                let reason = reasons::permission_not_changed();
+                note_reason(&mut event, &reason);
                 audit.finish(audit_id, &event).map_err(audit_unavailable)?;
-                return coded(409, "permission_changed", text(&event, "message"));
+                return coded(409, "permission_changed", reason);
             }
             let mut data = s.vault.data.clone();
             let entry = data["connections"]
@@ -2108,12 +2121,15 @@ fn admin(
             Ok(public(next))
         }
         ("POST", ["connections"]) => {
-            ensure!(!text(&body, "name").trim().is_empty(), "名称和类型必填");
+            ensure!(
+                !text(&body, "name").trim().is_empty(),
+                reasons::name_and_type_required()
+            );
             ensure!(
                 !connections(&s)
                     .iter()
                     .any(|c| c["name"] == body["name"] && c["id"] != body["id"]),
-                "连接名已存在"
+                reasons::connection_name_taken()
             );
             let moved = confirm_move(&mut s, &body)?;
             let mut conn = draft(&mut body, &s)?;
@@ -2171,7 +2187,7 @@ fn admin(
         }
         // Switching a connection off keeps its settings and grants; only the AI's access stops.
         ("POST", ["connections", id, "enabled"]) => {
-            ensure!(body["enabled"].is_boolean(), "启用状态格式无效");
+            ensure!(body["enabled"].is_boolean(), reasons::enabled_shape());
             let enabled = body["enabled"] == true;
             let mut data = s.vault.data.clone();
             let entry = data["connections"]
@@ -2221,7 +2237,7 @@ fn admin(
                 || unique.len() != current.len()
                 || !current.iter().all(|c| unique.contains(text(c, "id")))
             {
-                return coded(409, "connections_changed", "连接列表已变化，请刷新后重试");
+                return coded(409, "connections_changed", reasons::connections_changed());
             }
             let ordered: Vec<Value> = wanted
                 .iter()
@@ -2241,8 +2257,12 @@ fn admin(
                 .collect();
             ensure!(
                 users.is_empty(),
-                "还有连接把它当跳板机：{}",
-                users.join("、")
+                reasons::connection_used_as_jump(
+                    users
+                        .iter()
+                        .map(|user| user.to_string())
+                        .collect::<Vec<_>>()
+                )
             );
             let mut data = s.vault.data.clone();
             data["connections"]
@@ -2311,11 +2331,11 @@ fn admin(
             let s = shared.lock().unwrap();
             ensure!(
                 s.vault.unlocked() && s.auth_epoch == epoch && s.sessions.contains(session_header),
-                "管理会话已失效，未返回凭据"
+                reasons::session_gone_no_secret()
             );
             ensure!(
                 connections(&s).iter().any(|current| current == &*conn),
-                "连接已变化，未返回凭据"
+                reasons::connection_changed_no_secret()
             );
 
             Ok(
@@ -2344,7 +2364,7 @@ fn admin(
         ("POST", ["tokens"]) => {
             ensure!(
                 !text(&body, "name").trim().is_empty(),
-                "请填写这个令牌给谁用，如 Claude Code"
+                reasons::token_name_required()
             );
             // 有效期：不传为永久；界面提供 30 / 90 天。
             let expires_at = expires_at(&body)?;
@@ -2379,12 +2399,12 @@ fn admin(
                 .iter()
                 .find(|t| t["id"] == *id)
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("令牌不存在"))?;
-            ensure!(item["revoked"] != true, "令牌已吊销");
-            ensure!(!expired(&item), "令牌已过期，请签发新令牌");
+                .ok_or_else(|| anyhow::anyhow!(reasons::token_missing_record()))?;
+            ensure!(item["revoked"] != true, reasons::token_revoked());
+            ensure!(!expired(&item), reasons::token_expired_issue_new());
             ensure!(
                 !text(&item, "secret").is_empty(),
-                "旧令牌未保存原文，无法还原；请使用已保存的令牌或签发新令牌"
+                reasons::token_secret_not_stored()
             );
             let audit = s.audit.clone();
             let epoch = s.auth_epoch;
@@ -2393,7 +2413,7 @@ fn admin(
             let s = shared.lock().unwrap();
             ensure!(
                 s.vault.unlocked() && s.auth_epoch == epoch && s.sessions.contains(session_header),
-                "管理会话已失效，未返回凭据"
+                reasons::session_gone_no_secret()
             );
             ensure!(
                 s.vault.data["tokens"]
@@ -2401,7 +2421,7 @@ fn admin(
                     .is_some_and(|tokens| tokens
                         .iter()
                         .any(|current| current == &item && usable(current))),
-                "令牌已变化，未返回凭据"
+                reasons::token_changed_no_secret()
             );
 
             crate::log("token_revealed", id);
@@ -2416,8 +2436,8 @@ fn admin(
                 .unwrap()
                 .iter_mut()
                 .find(|t| t["id"] == *id)
-                .ok_or_else(|| anyhow::anyhow!("令牌不存在"))?;
-            ensure!(item["revoked"] != true, "令牌已吊销，无法续期");
+                .ok_or_else(|| anyhow::anyhow!(reasons::token_missing_record()))?;
+            ensure!(item["revoked"] != true, reasons::token_revoked_no_renew());
             item["expiresAt"] = expires.clone();
             let name = text(item, "name").to_string();
             s.vault.commit(data)?;
@@ -2435,7 +2455,7 @@ fn admin(
         }
         // Unlike revoking, switching a token off can be undone and keeps its scope and secret.
         ("POST", ["tokens", id, "enabled"]) => {
-            ensure!(body["enabled"].is_boolean(), "启用状态格式无效");
+            ensure!(body["enabled"].is_boolean(), reasons::enabled_shape());
             let enabled = body["enabled"] == true;
             let mut data = s.vault.data.clone();
             let item = data["tokens"]
@@ -2443,8 +2463,8 @@ fn admin(
                 .unwrap()
                 .iter_mut()
                 .find(|t| t["id"] == *id)
-                .ok_or_else(|| anyhow::anyhow!("令牌不存在"))?;
-            ensure!(item["revoked"] != true, "令牌已吊销，不能再启用或停用");
+                .ok_or_else(|| anyhow::anyhow!(reasons::token_missing_record()))?;
+            ensure!(item["revoked"] != true, reasons::token_revoked_no_toggle());
             if enabled {
                 item.as_object_mut().unwrap().remove("disabled");
             } else {
@@ -2476,10 +2496,10 @@ fn admin(
         // The name is only a label: grants and audit attribution go by the token id.
         ("POST", ["tokens", id, "name"]) => {
             let name = text(&body, "name").trim().to_string();
-            ensure!(!name.is_empty(), "请填写这个令牌给谁用，如 Claude Code");
+            ensure!(!name.is_empty(), reasons::token_name_required());
             ensure!(
                 name.chars().count() <= TOKEN_NAME_MAX_CHARS,
-                "令牌名称最多 {TOKEN_NAME_MAX_CHARS} 个字"
+                reasons::token_name_too_long(TOKEN_NAME_MAX_CHARS)
             );
             let mut data = s.vault.data.clone();
             let item = data["tokens"]
@@ -2487,7 +2507,7 @@ fn admin(
                 .unwrap()
                 .iter_mut()
                 .find(|t| t["id"] == *id)
-                .ok_or_else(|| anyhow::anyhow!("令牌不存在"))?;
+                .ok_or_else(|| anyhow::anyhow!(reasons::token_missing_record()))?;
             let previous = text(item, "name").to_string();
             item["name"] = json!(name);
             let saved = item.clone();
@@ -2519,7 +2539,7 @@ fn admin(
                 .unwrap()
                 .iter_mut()
                 .find(|t| t["id"] == *id)
-                .ok_or_else(|| anyhow::anyhow!("令牌不存在"))?;
+                .ok_or_else(|| anyhow::anyhow!(reasons::token_missing_record()))?;
             if *action == "scope" {
                 item["connections"] = scope;
                 item["connectionModes"] = modes;
@@ -2561,12 +2581,12 @@ fn admin(
         // The App has no file API; the gateway writes to a path the user picked in a system save panel.
         ("POST", ["audit", "export"]) => {
             let path = PathBuf::from(text(&body, "path"));
-            ensure!(path.is_absolute(), "导出路径必须是绝对路径");
+            ensure!(path.is_absolute(), reasons::export_path_relative());
             ensure!(
                 path.extension().is_some_and(
                     |e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("json")
                 ),
-                "只支持导出为 .csv 或 .json"
+                reasons::export_format()
             );
             let filters: HashMap<String, String> = body
                 .as_object()
@@ -2593,7 +2613,7 @@ fn admin(
             let task_id = query.get("taskId").map(String::as_str).unwrap_or("");
             ensure!(
                 !token_id.is_empty() && !task_id.is_empty(),
-                "需要 tokenId 和 taskId"
+                reasons::task_ids_required()
             );
             let audit = s.audit.clone();
             drop(s);
@@ -2609,7 +2629,7 @@ fn admin(
             };
             let after = number("after", 0)?;
             let limit = number("limit", 100)?;
-            ensure!(after >= 0 && limit >= 1, "变更游标或数量无效");
+            ensure!(after >= 0 && limit >= 1, reasons::changes_cursor_invalid());
             let actor = query
                 .get("actor")
                 .map(String::as_str)
@@ -2625,7 +2645,7 @@ fn admin(
                 .map(|value| value.parse::<i64>())
                 .transpose()?
                 .unwrap_or(0);
-            ensure!(after >= 0, "已读位置无效");
+            ensure!(after >= 0, reasons::read_position_invalid());
             let audit = s.audit.clone();
             drop(s);
             audit.denied_summary(after)
@@ -2641,7 +2661,7 @@ fn admin(
         ("POST", ["approvals", id]) => {
             let allow = body["allow"]
                 .as_bool()
-                .ok_or_else(|| anyhow::anyhow!("审批决定无效"))?;
+                .ok_or_else(|| anyhow::anyhow!(reasons::approval_decision_invalid()))?;
             s.approvals.decide(id, allow)?;
             crate::log("approval_decided", &format!("id={id} allow={allow}"));
             Ok(json!({"ok":true}))
@@ -2716,10 +2736,7 @@ fn admin(
         ("POST", ["master-password"]) => {
             master(&mut s, text(&body, "password"), false)?;
             let next = text(&body, "newPassword");
-            ensure!(
-                next != text(&body, "password"),
-                "新主密码不能和当前主密码相同"
-            );
+            ensure!(next != text(&body, "password"), reasons::master_unchanged());
             // The Keychain record is bound to the vault salt, so it has to move with the new salt.
             let keychain_account = crate::keychain::supported()
                 .then(|| crate::keychain::account(&s.vault.dir).ok())
@@ -2736,9 +2753,9 @@ fn admin(
                     .and_then(|account| crate::keychain::save(&account, next));
                 if let Err(e) = moved {
                     crate::log("keychain_update_failed", &e.to_string());
-                    result["warning"] = json!(format!(
-                        "主密码已修改，但钥匙串没能同步更新（{e}）。请用新主密码解锁，需要时再存入钥匙串。"
-                    ));
+                    let warning = reasons::master_changed_keychain_stale(&e);
+                    result["warning"] = json!(warning.message);
+                    result["warningReason"] = reason_ref(&warning);
                 }
             }
             let audit = s.audit.clone();
@@ -2755,10 +2772,7 @@ fn admin(
             drop(s);
             // Installing would register the desktop shell itself as the background service and
             // exit this process, taking the window with it.
-            ensure!(
-                mode != EMBEDDED_MODE,
-                "网关随 Warden 界面运行，不支持安装为后台服务"
-            );
+            ensure!(mode != EMBEDDED_MODE, reasons::service_embedded());
             if action == "install" {
                 if mode == "launchd" {
                     return Ok(json!({"ok":true,"already":true}));
@@ -2773,7 +2787,7 @@ fn admin(
                     if action == "uninstall" {
                         return Ok(json!({"ok":true,"already":true}));
                     }
-                    bail!("网关不是后台服务，关掉 App 就会停");
+                    bail!(reasons::service_not_installed());
                 }
                 std::thread::spawn(move || {
                     std::thread::sleep(HANDOVER_DELAY);
@@ -2784,7 +2798,7 @@ fn admin(
             }
             Ok(json!({"ok":true}))
         }
-        _ => error(404, "接口不存在"),
+        _ => error(404, reasons::endpoint_missing()),
     }
 }
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
@@ -3257,11 +3271,7 @@ fn isolate_request(shared: &Shared, run: impl FnOnce()) {
 fn request(mut req: Request, shared: &Shared, port: u16) {
     let host = header(&req, "host");
     if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
-        respond(
-            req,
-            403,
-            json!({"error":"只允许通过 127.0.0.1 或 localhost 访问"}),
-        );
+        respond(req, 403, reason_body(&reasons::host_not_local()));
         return;
     }
     // CORS response headers alone do not stop simple cross-site requests from mutating local state.
@@ -3281,7 +3291,7 @@ fn request(mut req: Request, shared: &Shared, port: u16) {
         || header(&req, "sec-fetch-site") == "cross-site"
     {
         crate::log("http_origin_rejected", "untrusted browser origin");
-        respond(req, 403, json!({"error":"不允许跨站访问 Warden"}));
+        respond(req, 403, reason_body(&reasons::cross_origin()));
         return;
     }
     if matches!(req.method().as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
@@ -3301,7 +3311,7 @@ fn request(mut req: Request, shared: &Shared, port: u16) {
                 .eq_ignore_ascii_case("application/json")
         {
             crate::log("http_content_type_rejected", "JSON required");
-            respond(req, 415, json!({"error":"请求必须使用 application/json"}));
+            respond(req, 415, reason_body(&reasons::content_type_json()));
             return;
         }
     }
@@ -3327,11 +3337,11 @@ fn request(mut req: Request, shared: &Shared, port: u16) {
         .read_to_end(&mut bytes)
         .is_err()
     {
-        respond(req, 400, json!({"error":"请求读取失败"}));
+        respond(req, 400, reason_body(&reasons::request_unreadable()));
         return;
     }
     if bytes.len() > crate::MAX_BODY {
-        respond(req, 413, json!({"error":"请求超过 1MB"}));
+        respond(req, 413, reason_body(&reasons::request_too_large()));
         return;
     }
     let body = if bytes.is_empty() {
@@ -3346,7 +3356,7 @@ fn request(mut req: Request, shared: &Shared, port: u16) {
                     if path == "/mcp" {
                         rpc_error(Value::Null, -32700, "Parse error")
                     } else {
-                        json!({"error":"JSON 格式错误"})
+                        reason_body(&reasons::json_malformed())
                     },
                 );
                 return;
@@ -3365,7 +3375,7 @@ fn request(mut req: Request, shared: &Shared, port: u16) {
         let capacity = shared.lock().unwrap().ai_capacity.clone();
         let Some(_slot) = capacity.try_acquire() else {
             let error: anyhow::Error =
-                ApiError::new(429, "rate_limited", "AI 请求并发已满，请稍后重试")
+                ApiError::new(429, "rate_limited", reasons::ai_capacity_full())
                     .retry_after(AI_CAPACITY_RETRY_SECS)
                     .into();
             crate::log(
@@ -3404,7 +3414,7 @@ fn request(mut req: Request, shared: &Shared, port: u16) {
         };
         admin(shared, &method, route, &caller, body, &query, port)
     } else {
-        error(404, "接口不存在")
+        error(404, reasons::endpoint_missing())
     };
     match result {
         Ok(v) => respond(req, 200, v),
@@ -3528,7 +3538,7 @@ pub fn serve(dir: PathBuf, port: u16, host: Host) -> Result<()> {
     .open(dir.join("gateway.lock"))?;
     ensure!(
         crate::platform::try_lock(&lock_file),
-        "该数据目录已有 Rust 网关运行"
+        reasons::gateway_already_running()
     );
     let (mode, cli, shell_key) = match host {
         Host::Standalone => (
