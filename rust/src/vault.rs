@@ -1,4 +1,5 @@
 //! Preserve version-1 Node vaults byte-for-byte at the cryptographic boundary.
+use crate::reasons;
 use anyhow::{Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use openssl::{
@@ -139,7 +140,7 @@ impl Vault {
         let key = self
             .key
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Warden 已锁定"))?;
+            .ok_or_else(|| anyhow::anyhow!(reasons::vault_locked()))?;
         let mut wrapping = Zeroizing::new([0u8; KEY_SIZE]);
         openssl::rand::rand_bytes(wrapping.as_mut())?;
         let mut iv = [0u8; 12];
@@ -210,7 +211,7 @@ impl Vault {
         let key = self
             .key
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Warden 已锁定"))?;
+            .ok_or_else(|| anyhow::anyhow!(reasons::vault_locked()))?;
         let mut candidate = Self::derive(password, &self.salt)?;
         let matches = openssl::memcmp::eq(&candidate, key);
         candidate.zeroize();
@@ -221,7 +222,7 @@ impl Vault {
         let key = self
             .key
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Warden 已锁定"))?;
+            .ok_or_else(|| anyhow::anyhow!(reasons::vault_locked()))?;
         fs::create_dir_all(&self.dir)?;
         crate::platform::private_dir(&self.dir)?;
         let mut iv = [0; 12];
@@ -248,7 +249,7 @@ impl Vault {
     /// Change the master password: a fresh salt and key re-encrypt the same contents.
     /// On any failure the previous key stays live and the file on disk is untouched (commit is atomic).
     pub fn rekey(&mut self, password: &str) -> Result<()> {
-        ensure!(self.unlocked(), "Warden 已锁定");
+        ensure!(self.unlocked(), reasons::vault_locked());
         ensure!(password.chars().count() >= 8, "主密码至少 8 位");
         let mut salt = [0; 16];
         openssl::rand::rand_bytes(&mut salt)?;

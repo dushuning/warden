@@ -1,4 +1,5 @@
 //! Single-use approvals bind an immutable request to a short-lived, authenticated desktop review.
+use crate::reasons;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -9,7 +10,7 @@ use std::{
 pub const MAX_PENDING: usize = 4;
 pub const MAX_PENDING_PER_TOKEN: usize = 2;
 /// Tool descriptions share the approval contract so clients do not retry blocked writes.
-pub const AI_GUIDANCE: &str = "启用人工审批时，写操作或无法确认只读的操作最多等待 30 秒；approval_denied 表示拒绝或超时，approval_unavailable 表示审核者不可用。请告知用户并停止自动重试；超时或断线后先核查审计。";
+pub const AI_GUIDANCE: &str = "When human approval is on, a write, or an operation that cannot be proven read-only, waits up to 30 seconds. approval_denied means it was refused or timed out; approval_unavailable means no reviewer is available. Tell the user and stop retrying automatically; after a timeout or a dropped connection, check the audit log first.";
 pub const TTL: Duration = Duration::from_secs(30);
 pub const REVIEWER_LIVENESS: Duration = Duration::from_secs(5);
 pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -24,14 +25,14 @@ pub enum Decision {
     AuthorizationChanged,
 }
 impl Decision {
-    pub fn message(self) -> &'static str {
+    pub fn reason(self) -> reasons::Reason {
         match self {
-            Self::Allowed => "已人工确认",
-            Self::Denied => "人工拒绝，未执行",
-            Self::TimedOut => "审批等待超过 30 秒，未执行",
-            Self::ReviewerOffline => "审批桌面已离线或锁定，未执行",
-            Self::Cancelled => "审批已取消，未执行",
-            Self::AuthorizationChanged => "授权、连接或审批设置已变化，未执行",
+            Self::Allowed => reasons::approval_allowed(),
+            Self::Denied => reasons::approval_denied(),
+            Self::TimedOut => reasons::approval_timed_out(TTL.as_secs()),
+            Self::ReviewerOffline => reasons::approval_reviewer_offline(),
+            Self::Cancelled => reasons::approval_cancelled(),
+            Self::AuthorizationChanged => reasons::approval_authorization_changed(),
         }
     }
 }
@@ -61,11 +62,11 @@ impl Queue {
     pub fn enqueue(&mut self, mut value: Value) -> Result<String> {
         ensure!(
             self.seen.is_some_and(|t| t.elapsed() < REVIEWER_LIVENESS),
-            "请打开并解锁 Warden，写操作需要人工确认"
+            reasons::approval_reviewer_needed()
         );
         ensure!(
             self.entries.len() < MAX_PENDING,
-            "待审批请求过多，请处理现有请求后重试"
+            reasons::approval_queue_full()
         );
         ensure!(
             self.entries
@@ -73,7 +74,7 @@ impl Queue {
                 .filter(|e| e.value["tokenId"] == value["tokenId"])
                 .count()
                 < MAX_PENDING_PER_TOKEN,
-            "此令牌待审批请求过多，请处理现有请求后重试"
+            reasons::approval_token_queue_full()
         );
         // Polling carries only a bounded preview; the immutable full command remains available on demand.
         let full_content = value["content"].as_str().unwrap_or_default().to_owned();
@@ -107,10 +108,10 @@ impl Queue {
         let e = self
             .entries
             .get(id)
-            .ok_or_else(|| anyhow::anyhow!("审批已失效"))?;
+            .ok_or_else(|| anyhow::anyhow!(reasons::approval_gone()))?;
         ensure!(
             e.deadline > Instant::now() && e.decision.is_none(),
-            "审批已处理或过期"
+            reasons::approval_settled()
         );
         let mut value = e.value.clone();
         value["content"] = json!(e.full_content);
@@ -121,10 +122,10 @@ impl Queue {
         let e = self
             .entries
             .get_mut(id)
-            .ok_or_else(|| anyhow::anyhow!("审批已失效"))?;
+            .ok_or_else(|| anyhow::anyhow!(reasons::approval_gone()))?;
         ensure!(
             e.deadline > Instant::now() && e.decision.is_none(),
-            "审批已处理或过期"
+            reasons::approval_settled()
         );
         e.decision = Some(allow);
         Ok(())

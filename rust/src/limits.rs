@@ -18,7 +18,7 @@ pub struct Limits(Arc<Mutex<HashMap<String, Entry>>>);
 /// Why admission failed and how long the caller should wait; surfaced as HTTP 429 + Retry-After.
 #[derive(Debug)]
 pub struct Rejected {
-    pub message: &'static str,
+    pub reason: crate::reasons::Reason,
     pub retry_after_secs: u64,
 }
 pub struct Permit {
@@ -41,7 +41,7 @@ impl Limits {
         let entry = entries.entry(id.to_owned()).or_default();
         if entry.active >= CONCURRENT_REQUESTS {
             return Err(Rejected {
-                message: "此令牌已有 2 个请求执行中，请等待完成后重试",
+                reason: crate::reasons::token_busy(CONCURRENT_REQUESTS),
                 retry_after_secs: 1,
             });
         }
@@ -58,7 +58,7 @@ impl Limits {
                 .map(|start| WINDOW.saturating_sub(now.duration_since(start)))
                 .unwrap_or(WINDOW);
             return Err(Rejected {
-                message: "此令牌每分钟最多执行 60 次，请等待一分钟后重试",
+                reason: crate::reasons::token_rate_limited(REQUESTS_PER_WINDOW),
                 retry_after_secs: remaining.as_secs() + 1,
             });
         }
@@ -93,7 +93,7 @@ impl Permit {
         let entry = entries.entry(self.id.clone()).or_default();
         if entry.active >= CONCURRENT_REQUESTS {
             return Err(Rejected {
-                message: "执行并发已满，本次未执行，请稍后重新请求审批",
+                reason: crate::reasons::approval_resume_busy(),
                 retry_after_secs: 1,
             });
         }

@@ -107,6 +107,8 @@ struct Caller<'a> {
     shell_key: &'a str,
 }
 type Shared = Arc<Mutex<State>>;
+/// A request turned away because every AI slot is busy can try again this soon.
+const AI_CAPACITY_RETRY_SECS: u64 = 1;
 /// Machine-readable error codes let AI clients and scripts branch without parsing Chinese text.
 #[derive(Debug)]
 struct ApiError {
@@ -128,6 +130,47 @@ impl std::fmt::Display for ApiError {
     }
 }
 impl std::error::Error for ApiError {}
+/// What a failing site reports: a declared reason, or plain text at the sites that have not been
+/// given one yet.
+trait Said {
+    fn said(self) -> (String, Option<reasons::Reason>);
+}
+impl Said for reasons::Reason {
+    fn said(self) -> (String, Option<reasons::Reason>) {
+        (self.message.clone(), Some(self))
+    }
+}
+impl Said for String {
+    fn said(self) -> (String, Option<reasons::Reason>) {
+        (self, None)
+    }
+}
+impl Said for &str {
+    fn said(self) -> (String, Option<reasons::Reason>) {
+        (self.to_string(), None)
+    }
+}
+impl ApiError {
+    fn new(status: u16, code: &'static str, said: impl Said) -> Self {
+        let (message, reason) = said.said();
+        Self {
+            status,
+            code,
+            message,
+            retry_after: None,
+            hint: None,
+            reason,
+        }
+    }
+    fn retry_after(mut self, seconds: u64) -> Self {
+        self.retry_after = Some(seconds);
+        self
+    }
+    fn hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+}
 /// Generic codes by status; sites that know a more specific cause use `coded`.
 fn default_code(status: u16) -> &'static str {
     match status {
@@ -144,19 +187,11 @@ fn default_code(status: u16) -> &'static str {
         _ => "error",
     }
 }
-fn error<T>(status: u16, message: impl Into<String>) -> Result<T> {
+fn error<T>(status: u16, message: impl Said) -> Result<T> {
     coded(status, default_code(status), message)
 }
-fn coded<T>(status: u16, code: &'static str, message: impl Into<String>) -> Result<T> {
-    Err(ApiError {
-        status,
-        code,
-        message: message.into(),
-        retry_after: None,
-        hint: None,
-        reason: None,
-    }
-    .into())
+fn coded<T>(status: u16, code: &'static str, message: impl Said) -> Result<T> {
+    Err(ApiError::new(status, code, message).into())
 }
 fn status(e: &anyhow::Error) -> u16 {
     e.downcast_ref::<ApiError>()
@@ -177,26 +212,24 @@ fn reason(e: &anyhow::Error) -> Option<&reasons::Reason> {
 /// Records how a request ended: the English sentence for people reading the raw log, and the
 /// reason code with its values so the interface can show it in the user's language.
 fn describe_outcome(event: &mut Value, e: &anyhow::Error) {
-    event["message"] = json!(e.to_string());
-    if let Some(reason) = reason(e) {
-        event["reason"] = json!(reason.code);
-        event["params"] = Value::Object(reason.params.clone());
+    match reason(e) {
+        Some(reason) => note_reason(event, reason),
+        None => event["message"] = json!(e.to_string()),
     }
+}
+/// The same record for an outcome that is not an error on its way out (a result note, a refusal
+/// decided here).
+fn note_reason(event: &mut Value, reason: &reasons::Reason) {
+    event["message"] = json!(reason.message);
+    event["reason"] = json!(reason.code);
+    event["params"] = Value::Object(reason.params.clone());
 }
 fn hint(e: &anyhow::Error) -> Option<&str> {
     e.downcast_ref::<ApiError>().and_then(|e| e.hint.as_deref())
 }
 /// An error that also tells the AI how to proceed.
-fn hinted<T>(status: u16, code: &'static str, message: impl Into<String>, hint: &str) -> Result<T> {
-    Err(ApiError {
-        status,
-        code,
-        message: message.into(),
-        retry_after: None,
-        hint: Some(hint.to_string()),
-        reason: None,
-    }
-    .into())
+fn hinted<T>(status: u16, code: &'static str, message: impl Said, hint: &str) -> Result<T> {
+    Err(ApiError::new(status, code, message).hint(hint).into())
 }
 fn retry_after(e: &anyhow::Error) -> Option<u64> {
     e.downcast_ref::<ApiError>().and_then(|e| e.retry_after)
@@ -430,15 +463,11 @@ fn keychain_request_allowed(
         "keychain_unlock_throttled",
         &format!("retry_after_secs={}", retry.as_secs() + 1),
     );
-    Err(ApiError {
-        status: 429,
-        code: "rate_limited",
-        message: "钥匙串解锁请求过于频繁，请稍后重试".into(),
-        retry_after: Some(retry.as_secs() + 1),
-        hint: None,
-        reason: None,
-    }
-    .into())
+    Err(
+        ApiError::new(429, "rate_limited", "钥匙串解锁请求过于频繁，请稍后重试")
+            .retry_after(retry.as_secs() + 1)
+            .into(),
+    )
 }
 fn master(s: &mut State, password: &str, unlock: bool) -> Result<()> {
     ensure!(
@@ -715,11 +744,7 @@ fn connections(s: &State) -> &Vec<Value> {
 }
 fn identity(s: &State, auth: &str) -> Result<Value> {
     if !s.vault.unlocked() {
-        return coded(
-            423,
-            LOCKED_CODE,
-            "Warden 已锁定，请在 Warden 页面输入主密码解锁",
-        );
+        return coded(423, LOCKED_CODE, reasons::vault_locked_unlock_in_app());
     }
     let token = auth
         .split_once(' ')
@@ -727,7 +752,7 @@ fn identity(s: &State, auth: &str) -> Result<Value> {
         .map(|(_, t)| t.trim())
         .unwrap_or(auth.trim());
     if token.is_empty() {
-        return coded(401, "token_missing", "缺少访问令牌");
+        return coded(401, "token_missing", reasons::token_missing());
     }
     let hash = crate::hash_token(token);
     let found = s.vault.data["tokens"]
@@ -736,37 +761,25 @@ fn identity(s: &State, auth: &str) -> Result<Value> {
         .iter()
         .find(|t| t["hash"] == hash && t["revoked"] != true);
     if found.is_some_and(expired) {
-        return coded(401, "token_expired", "令牌已过期，请在 Warden 里重新签发");
+        return coded(401, "token_expired", reasons::token_expired());
     }
     if found.is_some_and(|t| t["disabled"] == true) {
-        return coded(
-            401,
-            "token_disabled",
-            "令牌已被管理员停用，请在 Warden 的「AI 令牌」里重新启用",
-        );
+        return coded(401, "token_disabled", reasons::token_disabled());
     }
-    found.cloned().ok_or_else(|| {
-        ApiError {
-            status: 401,
-            code: "token_invalid",
-            message: "令牌无效或已吊销".into(),
-            retry_after: None,
-            hint: None,
-            reason: None,
-        }
-        .into()
-    })
+    found
+        .cloned()
+        .ok_or_else(|| ApiError::new(401, "token_invalid", reasons::token_invalid()).into())
 }
 fn list(s: &State, t: &Value) -> Result<Value> {
     // Authentication and listing hold separate locks; lock/revoke/scope changes must win here too.
     if !s.vault.unlocked() {
-        return error(423, "Warden 已锁定");
+        return error(423, reasons::vault_locked());
     }
     let live = s.vault.data["tokens"]
         .as_array()
         .and_then(|tokens| tokens.iter().find(|v| v["id"] == t["id"] && usable(v)));
     let Some(t) = live else {
-        return coded(401, "token_invalid", "令牌已失效");
+        return coded(401, "token_invalid", reasons::token_no_longer_valid());
     };
     // A disabled connection is not offered at all; asking for it by name still gets a clear refusal.
     Ok(json!(connections(s).iter().filter(|c| policy::allowed(t, c) && disabled_hop(c, connections(s)).is_none()).map(|c| {
@@ -1245,14 +1258,15 @@ fn verify_ssh_host(shared: &Shared, conn: &Value, key: &[u8]) -> Result<()> {
             .unwrap_or(22)
     );
     let mut s = shared.lock().unwrap();
-    ensure!(s.vault.unlocked(), "Warden 已锁定，已取消 SSH 身份验证");
+    ensure!(s.vault.unlocked(), reasons::vault_locked_ssh_cancelled());
     if let Some(pin) = s.vault.data["sshHostKeys"].get(&identity) {
         if pin["fingerprint"] != fingerprint {
             crate::log("ssh_host_key_mismatch", &identity);
-            bail!(
-                "SSH 服务器指纹不匹配（{identity}）。已阻止发送凭据。已保存：{}；当前：{fingerprint}。请核实服务器身份后再重置信任。",
-                text(pin, "fingerprint")
-            );
+            bail!(reasons::ssh_fingerprint_mismatch(
+                &identity,
+                text(pin, "fingerprint"),
+                &fingerprint
+            ));
         }
         return Ok(());
     }
@@ -1293,7 +1307,7 @@ fn query_limit(value: &Value) -> Result<usize> {
     }
     match value.as_u64() {
         Some(limit) if (1..=connectors::MAX_ROWS as u64).contains(&limit) => Ok(limit as usize),
-        _ => error(400, "limit 必须为 1 到 2000 的整数"),
+        _ => error(400, reasons::limit_out_of_range()),
     }
 }
 /// AI-declared task labels only group audit rows, so malformed input is dropped instead of
@@ -1359,7 +1373,7 @@ fn audit_unavailable(error: anyhow::Error) -> anyhow::Error {
     coded::<()>(
         503,
         "audit_unavailable",
-        format!("审计写入失败，未执行：{error}"),
+        reasons::audit_write_failed(&error),
     )
     .unwrap_err()
 }
@@ -1388,27 +1402,21 @@ fn execute(
                 })
             });
         if !live {
-            return error(401, "令牌已失效，请重新访问");
+            return error(401, reasons::token_no_longer_valid_retry());
         }
         // Count policy denials too: a broken agent must not bypass limits by retrying rejected SQL.
         let permit = match s.limits.acquire(text(t, "id")) {
             Ok(permit) => permit,
             Err(rejected) => {
                 event["status"] = json!("denied");
-                event["message"] = json!(rejected.message);
+                note_reason(&mut event, &rejected.reason);
                 let audit = s.audit.clone();
                 drop(s);
                 audit.record(&event).map_err(audit_unavailable)?;
                 crate::log("token_rate_limited", text(t, "id"));
-                return Err(ApiError {
-                    status: 429,
-                    code: "rate_limited",
-                    message: rejected.message.into(),
-                    retry_after: Some(rejected.retry_after_secs),
-                    hint: None,
-                    reason: None,
-                }
-                .into());
+                return Err(ApiError::new(429, "rate_limited", rejected.reason)
+                    .retry_after(rejected.retry_after_secs)
+                    .into());
             }
         };
         // Recorded with the access, including refusals: "what happened on production" has to
@@ -1494,11 +1502,12 @@ fn execute(
                 s.approvals.remove(&id);
                 if decision != crate::approvals::Decision::Allowed {
                     event["status"] = json!("denied");
-                    event["message"] = json!(decision.message());
+                    let reason = decision.reason();
+                    note_reason(&mut event, &reason);
                     drop(s);
                     audit.finish(pending, &event).map_err(audit_unavailable)?;
                     crate::log("approval_cancelled", &format!("id={id}"));
-                    return coded(403, "approval_denied", text(&event, "message"));
+                    return coded(403, "approval_denied", reason);
                 }
                 // Preserve the human decision independently of the eventual execution outcome.
                 event["approvedAt"] = json!(chrono::Utc::now().to_rfc3339());
@@ -1512,22 +1521,16 @@ fn execute(
                 }
                 if let Err(rejected) = permit.resume() {
                     event["status"] = json!("denied");
-                    event["message"] = json!(rejected.message);
+                    note_reason(&mut event, &rejected.reason);
                     drop(s);
                     audit.finish(pending, &event).map_err(audit_unavailable)?;
                     crate::log(
                         "approval_execution_busy",
                         &format!("id={id} token={}", text(t, "id")),
                     );
-                    return Err(ApiError {
-                        status: 429,
-                        code: "rate_limited",
-                        message: rejected.message.into(),
-                        retry_after: Some(rejected.retry_after_secs),
-                        hint: None,
-                        reason: None,
-                    }
-                    .into());
+                    return Err(ApiError::new(429, "rate_limited", rejected.reason)
+                        .retry_after(rejected.retry_after_secs)
+                        .into());
                 }
                 event["status"] = json!("pending");
                 drop(s);
@@ -1554,9 +1557,10 @@ fn execute(
     };
     if !live {
         event["status"] = json!("denied");
-        event["message"] = json!("授权或审批设置已变化，未执行，请重新预检查");
+        let reason = reasons::authorization_changed_recheck();
+        note_reason(&mut event, &reason);
         audit.finish(pending, &event).map_err(audit_unavailable)?;
-        return coded(403, "policy_denied", text(&event, "message"));
+        return coded(403, "policy_denied", reason);
     }
     // Every check has passed and the request is about to reach the connection: that is "used".
     // A refusal is not. Bookkeeping only, so a failure here must not stop the request.
@@ -1581,17 +1585,17 @@ fn execute(
             if kind == "ssh" && value["code"].as_i64().is_some_and(|code| code != 0) {
                 if connectors::grep_no_match(content, &value) {
                     event["outcome"] = json!("no_match");
-                    event["message"] = json!("未找到匹配内容（grep 退出码 1）");
+                    note_reason(&mut event, &reasons::grep_no_match());
                     value["outcome"] = json!("no_match");
                 } else {
                     // Still a failed result for filters and counts, but marked apart from "could not
                     // run at all": the command did run and its output was returned.
                     event["status"] = json!("error");
                     event["outcome"] = json!(connectors::EXIT_NONZERO_OUTCOME);
-                    event["message"] = json!(format!(
-                        "命令已执行，退出码 {}；输出已返回，可能只是部分成功",
-                        value["code"]
-                    ));
+                    note_reason(
+                        &mut event,
+                        &reasons::exit_nonzero(value["code"].as_i64().unwrap_or_default()),
+                    );
                 }
             }
             event["rows"] = value
@@ -1605,7 +1609,7 @@ fn execute(
                 event["rowsKind"] = json!("returned");
             }
             if value["truncated"] == true {
-                event["message"] = json!("结果已截断");
+                note_reason(&mut event, &reasons::result_truncated());
             }
             let mut masked = std::collections::BTreeSet::new();
             // SSH output is free text; everything else is structured and can be masked by key.
@@ -1631,30 +1635,23 @@ fn execute(
             let detail = format!("{e:#}");
             let hint = connectors::network_hint(&conn, all.as_array().unwrap(), &detail);
             event["status"] = json!(if denied { "denied" } else { "error" });
-            event["message"] = json!(if denied {
-                e.to_string()
+            if denied {
+                // The database's own words go along as a value: they say which statement tripped.
+                let reason = reasons::readonly_transaction_refused(&e);
+                note_reason(&mut event, &reason);
+                Err(ApiError::new(403, "readonly_violation", reason).into())
             } else {
-                connectors::with_hint(&e.to_string(), hint.as_deref())
-            });
-            Err(ApiError {
-                status: if denied { 403 } else { 502 },
-                code: if denied {
-                    "readonly_violation"
-                } else if hint.is_some() {
+                event["message"] = json!(connectors::with_hint(&e.to_string(), hint.as_deref()));
+                let code = if hint.is_some() {
                     "network_unreachable"
                 } else {
                     "execution_failed"
-                },
-                message: if denied {
-                    "只读连接：写操作被数据库只读事务拒绝".into()
-                } else {
-                    connectors::with_hint(&detail, hint.as_deref())
-                },
-                retry_after: None,
-                hint: None,
-                reason: None,
+                };
+                Err(
+                    ApiError::new(502, code, connectors::with_hint(&detail, hint.as_deref()))
+                        .into(),
+                )
             }
-            .into())
         }
     };
     // The operation already happened; an audit storage problem is reported, never turned into a failure.
@@ -1663,7 +1660,9 @@ fn execute(
         (Ok(()), result) => result,
         (Err(e), Ok(mut value)) => {
             crate::log("audit_finish_failed", &e.to_string());
-            value["auditWarning"] = json!("执行成功，但审计结果写入失败，这条记录会显示为未完成");
+            value["auditWarning"] = json!(
+                "It ran successfully, but writing the audit result failed; the record will show as unfinished"
+            );
             Ok(value)
         }
         (Err(e), Err(failure)) => {
@@ -1685,53 +1684,49 @@ fn authorize(
     let c = connections(s)
         .iter()
         .find(|c| text(c, "name") == name)
-        .ok_or_else(|| ApiError {
-            status: 404,
-            code: "connection_not_found",
-            message: format!("没有名为「{name}」的连接"),
-            retry_after: None,
-            hint: None,
-            reason: None,
+        .ok_or_else(|| {
+            ApiError::new(
+                404,
+                "connection_not_found",
+                reasons::connection_not_found(name),
+            )
         })?;
     if !policy::allowed(t, c) {
         return hinted(
             403,
             "out_of_scope",
-            format!("令牌无权访问连接「{name}」"),
-            "这是令牌的范围限制，不是连接不存在：用 list_connections 查看你能访问的连接。需要这条连接时，请告诉用户在 Warden 的「AI 令牌」里把它加入该令牌的范围。",
+            reasons::connection_out_of_scope(name),
+            "This is the scope of the token, not a missing connection: use list_connections to see what you can access. If this connection is needed, ask the user to add it to the token under AI Tokens in Warden.",
         );
     }
     // Checked after scope, so a token that may not see this connection learns nothing about it.
     if let Some(hop) = disabled_hop(c, connections(s)) {
         let message = if std::ptr::eq(hop, c) {
-            format!("连接「{name}」已被管理员停用")
+            reasons::connection_disabled(name)
         } else {
-            format!(
-                "连接「{name}」经过的跳板机「{}」已被管理员停用",
-                text(hop, "name")
-            )
+            reasons::jump_disabled(name, text(hop, "name"))
         };
         return hinted(
             403,
             "connection_disabled",
             message,
-            "这是管理员的临时停用，不是命令或权限写错了：不要重试，也不要换别的方式绕过。请告诉用户，需要时在 Warden 的连接页重新启用。",
+            "The administrator has disabled this for now; nothing is wrong with the command or the permission. Do not retry and do not work around it. Tell the user, who can re-enable it on the Connections page in Warden when needed.",
         );
     }
     if kind.is_some_and(|k| k != text(c, "type")) {
-        return coded(403, "type_mismatch", "连接类型不匹配");
+        return coded(403, "type_mismatch", reasons::connection_type_mismatch());
     }
     let mut effective = effective_connection(t, c);
     // A refusal alone looks like a broken command and gets retried verbatim; tell the AI it is a
     // permission boundary and what it can do instead.
     // The advice is only worth composing for a refusal; most requests pass.
-    let denied = |effective: &Value, e: anyhow::Error| ApiError {
-        status: 403,
-        code: "policy_denied",
-        message: e.to_string(),
-        retry_after: None,
-        hint: Some(policy::denial_hint(effective, content)),
-        reason: reasons::of(&e).cloned(),
+    let denied = |effective: &Value, e: anyhow::Error| {
+        let hint = policy::denial_hint(effective, content);
+        match reasons::of(&e) {
+            Some(reason) => ApiError::new(403, "policy_denied", reason.clone()),
+            None => ApiError::new(403, "policy_denied", e.to_string()),
+        }
+        .hint(hint)
     };
     policy::check(c, content).map_err(|e| denied(&effective, e))?;
     effective["_rowLimit"] = json!(row_limit);
@@ -1742,7 +1737,7 @@ fn authorize(
 fn check_policy(shared: &Shared, t: &Value, name: &str, content: &str) -> Result<Value> {
     let s = shared.lock().unwrap();
     if !s.vault.unlocked() {
-        return coded(423, "locked", "Warden 已锁定");
+        return coded(423, "locked", reasons::vault_locked());
     }
     let limit = query_limit(&Value::Null)?;
     Ok(match authorize(&s, t, name, None, content, limit) {
@@ -1916,7 +1911,7 @@ fn admin(
         return error(401, "请先输入主密码");
     }
     if !s.vault.unlocked() {
-        return error(423, "Warden 已锁定");
+        return error(423, reasons::vault_locked());
     }
     let parts: Vec<_> = path.split('/').collect();
     match (method, parts.as_slice()) {
@@ -2803,7 +2798,7 @@ fn describe_connection(
         .unwrap()
         .iter()
         .find(|c| text(c, "name") == name)
-        .ok_or_else(|| anyhow::anyhow!("连接不存在或令牌无权访问"))?;
+        .ok_or_else(|| anyhow::anyhow!(reasons::connection_unavailable()))?;
     let kind = text(connection, "type");
     let query = match kind {
         "mysql" | "mariadb" => {
@@ -2822,7 +2817,7 @@ fn describe_connection(
             "SELECT database, table, name, type FROM system.columns WHERE database = currentDatabase() ORDER BY table, position"
         }
         "mongodb" => r#"{"operation":"listCollections"}"#,
-        _ => return error(400, "此类型暂不支持结构发现，请使用对应查询工具读取元数据"),
+        _ => return error(400, reasons::describe_unsupported()),
     };
     let mut structure = execute(
         shared,
@@ -3353,16 +3348,14 @@ fn request(mut req: Request, shared: &Shared, port: u16) {
         }
         let capacity = shared.lock().unwrap().ai_capacity.clone();
         let Some(_slot) = capacity.try_acquire() else {
-            let error: anyhow::Error = ApiError {
-                status: 429,
-                code: "rate_limited",
-                message: "AI 请求并发已满，请稍后重试".into(),
-                retry_after: Some(1),
-                hint: None,
-                reason: None,
-            }
-            .into();
-            crate::log("ai_capacity_rejected", "retry_after_secs=1");
+            let error: anyhow::Error =
+                ApiError::new(429, "rate_limited", "AI 请求并发已满，请稍后重试")
+                    .retry_after(AI_CAPACITY_RETRY_SECS)
+                    .into();
+            crate::log(
+                "ai_capacity_rejected",
+                &format!("retry_after_secs={AI_CAPACITY_RETRY_SECS}"),
+            );
             respond_with(
                 req,
                 429,
@@ -3658,7 +3651,8 @@ mod authorization_races {
     /// given the state at all, so it cannot read a connection or write an audit record.
     #[test]
     fn a_locked_vault_answers_the_handshake_and_nothing_else() {
-        let locked: anyhow::Error = coded::<()>(423, LOCKED_CODE, "Warden 已锁定").unwrap_err();
+        let locked: anyhow::Error =
+            coded::<()>(423, LOCKED_CODE, reasons::vault_locked()).unwrap_err();
         let ask = |method: &str| json!({"jsonrpc":"2.0","id":7,"method":method,"params":{}});
         let answer = |body: &Value| mcp_while_locked(body, &locked);
         for method in ["initialize", "ping", "tools/list"] {
@@ -3681,7 +3675,10 @@ mod authorization_races {
         assert_eq!(status, 200);
         assert_eq!(call["result"]["isError"], true);
         assert_eq!(call["result"]["structuredContent"]["code"], LOCKED_CODE);
-        assert_eq!(call["result"]["content"][0]["text"], "Warden 已锁定");
+        assert_eq!(
+            call["result"]["content"][0]["text"],
+            reasons::vault_locked().message
+        );
         // Every other method is refused too, as a JSON-RPC error and never with a result.
         for method in [
             "resources/list",

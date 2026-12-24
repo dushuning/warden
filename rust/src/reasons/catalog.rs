@@ -116,4 +116,44 @@ reasons! {
     rules_natural_join() => "With a column-restricted table, NATURAL JOIN cannot be used (it compares denied columns implicitly); write the ON condition explicitly";
     rules_into() => "With a column-restricted table, a query cannot use INTO (writing to a variable, table or file)";
     rules_order_by_ordinal() => "With a column-restricted table, SELECT * cannot be ordered or grouped by column position (it may sort by a denied column); use column names";
+
+    // AI requests: identity, scope, limits, approval and how an execution ended.
+    vault_locked_unlock_in_app() => "Warden is locked; unlock it with the master password in the Warden app";
+    vault_locked() => "Warden is locked";
+    token_missing() => "The access token is missing";
+    token_expired() => "The token has expired; issue a new one in Warden";
+    token_disabled() => "The token has been disabled by the administrator; re-enable it under AI Tokens in Warden";
+    token_invalid() => "The token is not valid or has been revoked";
+    token_no_longer_valid() => "The token is no longer valid";
+    token_no_longer_valid_retry() => "The token is no longer valid; send the request again";
+    connection_not_found(name) => "There is no connection named \"{name}\"";
+    connection_out_of_scope(name) => "The token is not allowed to access the connection \"{name}\"";
+    connection_disabled(name) => "The connection \"{name}\" has been disabled by the administrator";
+    jump_disabled(name, jump) => "The jump host \"{jump}\" used by the connection \"{name}\" has been disabled by the administrator";
+    connection_type_mismatch() => "The connection is of a different type than this tool expects";
+    limit_out_of_range() => "limit must be an integer from 1 to 2000";
+    connection_unavailable() => "The connection does not exist or the token is not allowed to access it";
+    describe_unsupported() => "Structure discovery is not supported for this connection type yet; read the metadata with its query tool";
+    authorization_changed_recheck() => "Authorization or approval settings changed, so it was not run; check the policy again";
+    audit_write_failed(detail) => "Writing the audit record failed, so it was not run: {detail}";
+    grep_no_match() => "No match found (grep exit code 1)";
+    exit_nonzero(code) => "The command ran and exited with code {code}; its output was returned and it may have only partly succeeded";
+    result_truncated() => "The result was truncated";
+    readonly_transaction_refused(detail) => "Read-only connection: the write was refused by the read-only transaction of the database ({detail})";
+    vault_locked_ssh_cancelled() => "Warden is locked, so SSH authentication was cancelled";
+    ssh_fingerprint_mismatch(identity, saved, current) => "The SSH server fingerprint does not match ({identity}). No credentials were sent. Saved: {saved}; now: {current}. Verify the identity of the server before resetting trust.";
+    token_busy(limit) => "This token already has {limit} requests running; wait for them to finish and try again";
+    token_rate_limited(limit) => "This token can run at most {limit} requests a minute; wait a minute and try again";
+    approval_resume_busy() => "All execution slots are busy, so it was not run; ask for approval again shortly";
+    approval_allowed() => "Approved by a person";
+    approval_denied() => "Refused by a person, so it was not run";
+    approval_timed_out(seconds) => "Nobody approved it within {seconds} seconds, so it was not run";
+    approval_reviewer_offline() => "The Warden app went offline or was locked, so it was not run";
+    approval_cancelled() => "The approval was cancelled, so it was not run";
+    approval_authorization_changed() => "Authorization, the connection or approval settings changed, so it was not run";
+    approval_reviewer_needed() => "Open and unlock Warden: writes need to be approved by a person";
+    approval_queue_full() => "Too many requests are waiting for approval; handle the existing ones and try again";
+    approval_token_queue_full() => "This token has too many requests waiting for approval; handle the existing ones and try again";
+    approval_gone() => "The approval request no longer exists";
+    approval_settled() => "The approval request has already been decided or has expired";
 }
