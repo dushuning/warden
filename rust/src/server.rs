@@ -278,16 +278,16 @@ fn expires_at(body: &Value) -> Result<Value> {
     if let Some(value) = body.get("expiresAt").filter(|v| !v.is_null()) {
         ensure!(
             body["expiresInDays"].is_null(),
-            "有效期不能同时指定天数和到期时间"
+            reasons::token_expiry_both()
         );
         let raw = value
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("到期时间格式无效"))?;
+            .ok_or_else(|| anyhow::anyhow!(reasons::token_expiry_format()))?;
         let at = chrono::DateTime::parse_from_rfc3339(raw)?;
         let now = chrono::Utc::now();
         ensure!(
             at > now && at <= now + chrono::Duration::days(MAX_TOKEN_DAYS as i64),
-            "到期时间须在未来且不超过十年"
+            reasons::token_expiry_range()
         );
         return Ok(json!(
             at.with_timezone(&chrono::Utc)
@@ -300,7 +300,7 @@ fn expires_at(body: &Value) -> Result<Value> {
             let days = days
                 .as_u64()
                 .filter(|d| (1..=MAX_TOKEN_DAYS).contains(d))
-                .ok_or_else(|| anyhow::anyhow!("令牌有效期无效"))?;
+                .ok_or_else(|| anyhow::anyhow!(reasons::token_validity_invalid()))?;
             Ok(json!(
                 (chrono::Utc::now() + chrono::Duration::days(days as i64))
                     .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -445,10 +445,10 @@ fn keychain_request_allowed(
     now: Instant,
 ) -> Result<()> {
     if unlocked {
-        return error(409, "保险箱已解锁，无需再次使用钥匙串");
+        return error(409, reasons::keychain_already_unlocked());
     }
     if busy {
-        return error(409, "macOS 正在确认解锁，请稍候");
+        return error(409, reasons::keychain_busy());
     }
     let retry = if let Some(until) = blocked.filter(|_| master_blocked(blocked, now)) {
         until.saturating_duration_since(now)
@@ -464,7 +464,7 @@ fn keychain_request_allowed(
         &format!("retry_after_secs={}", retry.as_secs() + 1),
     );
     Err(
-        ApiError::new(429, "rate_limited", "钥匙串解锁请求过于频繁，请稍后重试")
+        ApiError::new(429, "rate_limited", reasons::keychain_rate_limited())
             .retry_after(retry.as_secs() + 1)
             .into(),
     )
@@ -472,7 +472,7 @@ fn keychain_request_allowed(
 fn master(s: &mut State, password: &str, unlock: bool) -> Result<()> {
     ensure!(
         !master_blocked(s.blocked, Instant::now()),
-        "主密码错误次数过多，请 5 分钟后再试"
+        reasons::master_blocked()
     );
     let result = if unlock {
         s.vault.unlock(password)
@@ -501,7 +501,7 @@ fn master(s: &mut State, password: &str, unlock: bool) -> Result<()> {
     }
 }
 fn bail_master() -> Result<()> {
-    bail!("主密码错误")
+    bail!(reasons::master_wrong())
 }
 /// Header names that would break the request or impersonate the transport if used to carry
 /// the credential.
@@ -526,7 +526,7 @@ fn normalize_http_api(next: &mut Value) -> Result<()> {
                 Value::Array(items) => items.is_empty(),
                 _ => false,
             };
-            ensure!(unset, "此连接类型不支持 HTTP 接口的设置");
+            ensure!(unset, reasons::http_settings_unsupported());
             next.as_object_mut().unwrap().remove(field);
         }
         return Ok(());
@@ -537,7 +537,7 @@ fn normalize_http_api(next: &mut Value) -> Result<()> {
         .to_string();
     ensure!(
         base.is_empty() || policy::http_api_path_ok(&base),
-        "基础路径需要以 / 开头，不能带查询参数、% 转义或 .."
+        reasons::http_base_path()
     );
     next["basePath"] = if base.is_empty() {
         Value::Null
@@ -551,7 +551,7 @@ fn normalize_http_api(next: &mut Value) -> Result<()> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                 && !HTTP_API_RESERVED_HEADERS.contains(&header.to_ascii_lowercase().as_str())),
-        "鉴权头的名称只能是字母、数字、- 和 _，且不能是 Host、Content-Type 这类请求自身的头"
+        reasons::http_auth_header_name()
     );
     next["authHeader"] = if header.is_empty() {
         Value::Null
@@ -559,21 +559,23 @@ fn normalize_http_api(next: &mut Value) -> Result<()> {
         json!(header)
     };
     let secret = text(next, "password");
-    ensure!(!secret.contains(['\r', '\n']), "鉴权头的值不能包含换行");
+    ensure!(
+        !secret.contains(['\r', '\n']),
+        reasons::http_auth_header_value()
+    );
     let mut prefixes: Vec<String> = Vec::new();
     match &next["httpPaths"] {
         Value::Null => {}
         Value::Array(items) => {
             ensure!(
                 items.len() <= policy::HTTP_API_MAX_PATHS,
-                "允许的路径最多 {} 条",
-                policy::HTTP_API_MAX_PATHS
+                reasons::http_allowed_paths_limit(policy::HTTP_API_MAX_PATHS)
             );
             for item in items {
                 let prefix = item.as_str().unwrap_or_default().trim();
                 ensure!(
                     policy::http_api_path_ok(prefix),
-                    "允许的路径需要以 / 开头，不能带查询参数、% 转义或 ..：{prefix}"
+                    reasons::http_allowed_path(prefix)
                 );
                 let prefix = match prefix.trim_end_matches('/') {
                     "" => "/",
@@ -584,7 +586,7 @@ fn normalize_http_api(next: &mut Value) -> Result<()> {
                 }
             }
         }
-        _ => bail!("允许的路径格式无效"),
+        _ => bail!(reasons::http_allowed_paths_shape()),
     }
     next["httpPaths"] = if prefixes.is_empty() {
         Value::Null
@@ -617,7 +619,7 @@ fn destination_part(conn: &Value, field: &str) -> String {
 /// - the connection itself moves while reusing a saved secret;
 /// - a jump host moves: every connection routed through it then hands its own secrets to
 ///   whatever answers at the new address, even though the jump host's secrets were retyped.
-fn move_reuses_secrets(body: &Value, s: &State) -> Option<&'static str> {
+fn move_reuses_secrets(body: &Value, s: &State) -> Option<reasons::Reason> {
     let old = connections(s)
         .iter()
         .find(|c| c["id"] == body["id"] && !body["id"].is_null())?;
@@ -634,7 +636,7 @@ fn move_reuses_secrets(body: &Value, s: &State) -> Option<&'static str> {
         return None;
     }
     if connections(s).iter().any(|c| c["via"] == old["id"]) {
-        return Some("这条连接是其他连接的跳板，修改它的地址前需要验证主密码");
+        return Some(reasons::move_jump_needs_master());
     }
     let cleared = |field: &str| {
         body["clearSecrets"]
@@ -646,7 +648,7 @@ fn move_reuses_secrets(body: &Value, s: &State) -> Option<&'static str> {
         .any(|field| {
             !text(old, field).is_empty() && text(body, field).is_empty() && !cleared(field)
         })
-        .then_some("修改了地址或跳板：请重新填写密码或私钥，或验证主密码以沿用已保存的凭据")
+        .then_some(reasons::move_needs_credentials())
 }
 /// Gate for both saving and draft-testing. Guarantee: a saved secret is only ever sent to the
 /// destination it was entered for, unless the master password confirms the move. The master
@@ -868,7 +870,7 @@ fn normalize_scope(body: &Value, s: &State) -> Result<Value> {
     }
     let ids = body["connections"]
         .as_array()
-        .ok_or_else(|| anyhow::anyhow!("连接范围格式不对"))?;
+        .ok_or_else(|| anyhow::anyhow!(reasons::token_scope_shape()))?;
     Ok(json!(
         ids.iter()
             .filter(|id| connections(s).iter().any(|c| c["id"] == **id))
@@ -881,10 +883,10 @@ fn normalize_modes(body: &Value, s: &State) -> Result<Value> {
     if let Some(value) = body.get("connectionModes") {
         let input = value
             .as_object()
-            .ok_or_else(|| anyhow::anyhow!("连接权限格式不对"))?;
+            .ok_or_else(|| anyhow::anyhow!(reasons::token_modes_shape()))?;
         let scope = normalize_scope(body, s)?;
         for (id, mode) in input {
-            ensure!(mode == "readonly", "连接权限只能设为只读");
+            ensure!(mode == "readonly", reasons::token_modes_readonly_only());
             if connections(s).iter().any(|c| c["id"] == *id)
                 && (scope.is_null() || scope.as_array().unwrap().iter().any(|v| v == id))
             {
@@ -919,7 +921,7 @@ fn private_key(body: &mut Value) -> Result<()> {
         let contents = std::fs::read_to_string(&path)?;
         ensure!(
             contents.starts_with("-----BEGIN"),
-            "不是私钥文件（应以 -----BEGIN 开头）"
+            reasons::private_key_format()
         );
         body["privateKey"] = json!(contents);
         body.as_object_mut().unwrap().remove("privateKeyPath");
@@ -940,7 +942,7 @@ fn draft(body: &mut Value, s: &State) -> Result<Value> {
     private_key(body)?;
     ensure!(
         body["environment"].is_null() || ENVIRONMENTS.contains(&text(body, "environment")),
-        "环境标记无效"
+        reasons::environment_invalid()
     );
     ensure!(
         crate::catalog::KINDS.contains(&text(body, "type")),
@@ -949,21 +951,21 @@ fn draft(body: &mut Value, s: &State) -> Result<Value> {
     // API callers receive the same safe production default as the editor, unless explicitly overridden.
     ensure!(
         body["maskSecrets"].is_null() || body["maskSecrets"].is_boolean(),
-        "敏感列打码只能是开或关"
+        reasons::mask_secrets_shape()
     );
     ensure!(
         body[WRITE_APPROVAL_FIELD].is_null() || body[WRITE_APPROVAL_FIELD].is_boolean(),
-        "写操作需人工确认只能是开或关"
+        reasons::write_approval_shape()
     );
     if let Some(group) = body.get(GROUP_FIELD).filter(|value| !value.is_null()) {
         let name = group
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("分组名格式无效"))?
+            .ok_or_else(|| anyhow::anyhow!(reasons::group_shape()))?
             .trim()
             .to_string();
         ensure!(
             name.chars().count() <= GROUP_MAX_CHARS && !name.chars().any(char::is_control),
-            "分组名最多 {GROUP_MAX_CHARS} 个字，不能有换行"
+            reasons::group_too_long(GROUP_MAX_CHARS)
         );
         body[GROUP_FIELD] = json!(name);
     }
@@ -979,9 +981,7 @@ fn draft(body: &mut Value, s: &State) -> Result<Value> {
             || body["timeoutSecs"].as_u64().is_some_and(|s| {
                 (connectors::MIN_TIMEOUT_SECS..=connectors::MAX_TIMEOUT_SECS).contains(&s)
             }),
-        "查询超时须为 {} 到 {} 秒的整数",
-        connectors::MIN_TIMEOUT_SECS,
-        connectors::MAX_TIMEOUT_SECS
+        reasons::timeout_range(connectors::MIN_TIMEOUT_SECS, connectors::MAX_TIMEOUT_SECS)
     );
     if guarded_environment(text(body, "environment")) && body["readonly"].is_null() {
         body["readonly"] = json!(true);
@@ -991,19 +991,19 @@ fn draft(body: &mut Value, s: &State) -> Result<Value> {
         let path = std::path::Path::new(text(body, "filePath"));
         ensure!(
             path.is_absolute() && path.is_file(),
-            "请选择已存在的 SQLite 数据库文件（绝对路径）"
+            reasons::sqlite_file_missing()
         );
     } else {
         let host = text(body, "host");
         ensure!(
             !host.trim().is_empty() && !host.contains(['/', '?', '#', '@', '\\', '\r', '\n']),
-            "请填写主机名或 IP，不要填写 URL"
+            reasons::host_invalid()
         );
         crate::connectors::port(body)?;
     }
     ensure!(
         !["sqlite", "mongodb"].contains(&kind) || text(body, "via").is_empty(),
-        "此连接类型不支持 SSH 跳板"
+        reasons::jump_unsupported()
     );
     ensure!(
         !(["mysql", "mariadb"].contains(&kind)
@@ -1015,7 +1015,7 @@ fn draft(body: &mut Value, s: &State) -> Result<Value> {
         .iter()
         .find(|c| c["id"] == body["id"] && !body["id"].is_null());
     if !body["id"].is_null() {
-        ensure!(existing.is_some(), "连接不存在");
+        ensure!(existing.is_some(), reasons::connection_missing());
     }
     let mut next = existing
         .cloned()
@@ -1041,10 +1041,13 @@ fn draft(body: &mut Value, s: &State) -> Result<Value> {
     if let Some(list) = body.get("clearSecrets").filter(|v| !v.is_null()) {
         let names = list
             .as_array()
-            .ok_or_else(|| anyhow::anyhow!("清除凭据的字段格式无效"))?;
+            .ok_or_else(|| anyhow::anyhow!(reasons::clear_secrets_shape()))?;
         for name in names {
             let name = name.as_str().unwrap_or_default();
-            ensure!(SECRET_FIELDS.contains(&name), "不能清除字段 {name}");
+            ensure!(
+                SECRET_FIELDS.contains(&name),
+                reasons::clear_secret_unknown(name)
+            );
             // A replacement supplied in the same request wins over removal.
             if text(body, name).is_empty() {
                 next.as_object_mut().unwrap().remove(name);
@@ -1054,7 +1057,7 @@ fn draft(body: &mut Value, s: &State) -> Result<Value> {
     if let Some(value) = next.get("commandAllowlist").filter(|v| !v.is_null()) {
         let items = value
             .as_array()
-            .ok_or_else(|| anyhow::anyhow!("命令白名单格式不对"))?;
+            .ok_or_else(|| anyhow::anyhow!(reasons::allowlist_shape()))?;
         let mut seen = HashSet::new();
         let commands: Vec<String> = items
             .iter()
@@ -1072,7 +1075,7 @@ fn draft(body: &mut Value, s: &State) -> Result<Value> {
     if text(&next, "type") == "ssh" && !next["sshPolicy"].is_null() {
         ensure!(
             ["readonly", "allowlist", "unrestricted"].contains(&text(&next, "sshPolicy")),
-            "SSH 命令策略无效"
+            reasons::ssh_policy_invalid()
         );
         next["readonly"] = json!(next["sshPolicy"] == "readonly");
         if next["sshPolicy"] == "readonly" {
@@ -1092,19 +1095,22 @@ fn draft(body: &mut Value, s: &State) -> Result<Value> {
     {
         let list = paths
             .as_array()
-            .ok_or_else(|| anyhow::anyhow!("禁止路径格式无效"))?;
-        ensure!(list.len() <= 50, "禁止路径最多 50 条");
+            .ok_or_else(|| anyhow::anyhow!(reasons::denied_paths_shape()))?;
+        ensure!(
+            list.len() <= MAX_DENIED_PATHS,
+            reasons::denied_paths_limit(MAX_DENIED_PATHS)
+        );
         let mut normalized = Vec::new();
         for value in list {
             let path = value
                 .as_str()
-                .ok_or_else(|| anyhow::anyhow!("禁止路径格式无效"))?;
+                .ok_or_else(|| anyhow::anyhow!(reasons::denied_paths_shape()))?;
             ensure!(
                 path.starts_with('/') && !path.contains(['\n', '\r', '\0']),
-                "禁止路径须为绝对路径"
+                reasons::denied_path_relative()
             );
             let path = policy::normalize_remote_path(path);
-            ensure!(path != "/", "不能禁止整个根目录");
+            ensure!(path != "/", reasons::denied_path_root());
             if !normalized.contains(&path) {
                 normalized.push(path);
             }
@@ -1116,55 +1122,65 @@ fn draft(body: &mut Value, s: &State) -> Result<Value> {
     policy::jumps(&next, &all)?;
     Ok(next)
 }
+/// Every command is checked against each denied path, so the list stays short.
+const MAX_DENIED_PATHS: usize = 50;
 /// Capability grants are enforced by exact comparison at execution time, so malformed or
 /// unknown entries are rejected on save instead of silently never matching. Empty means off.
 fn normalize_ssh_capabilities(next: &mut Value) -> Result<()> {
     let is_ssh = next["type"] == "ssh";
-    let list = |value: &Value, label: &str| -> Result<Vec<Value>> {
+    let list = |value: &Value, malformed: fn() -> reasons::Reason| -> Result<Vec<Value>> {
         match value {
             Value::Null => Ok(vec![]),
             Value::Array(items) if is_ssh => Ok(items.clone()),
             Value::Array(items) if items.is_empty() => Ok(vec![]),
-            _ => bail!("{label}格式无效"),
+            _ => bail!(malformed()),
         }
     };
     // The switch only means something for SSH; other types never store it.
     ensure!(
         next[policy::ALLOW_SUDO].is_null() || next[policy::ALLOW_SUDO].is_boolean(),
-        "「允许使用 sudo」只能是开或关"
+        reasons::allow_sudo_shape()
     );
     if !is_ssh || next[policy::ALLOW_SUDO] != true {
         next[policy::ALLOW_SUDO] = Value::Null;
     }
-    let services = list(&next["sudoServices"], "sudo 服务白名单")?;
+    let services = list(&next["sudoServices"], reasons::sudo_services_shape)?;
     ensure!(
         services.len() <= policy::MAX_SUDO_SERVICES,
-        "sudo 服务最多 {} 条",
-        policy::MAX_SUDO_SERVICES
+        reasons::sudo_services_limit(policy::MAX_SUDO_SERVICES)
     );
     let mut grants: Vec<Value> = Vec::new();
     for service in &services {
         let name = text(service, "name").trim();
         ensure!(
             policy::valid_unit_name(name),
-            "服务名称无效：{name}（只能包含字母、数字和 _ . @ : -）"
+            reasons::sudo_service_name(name)
         );
         let mut operations: Vec<&str> = Vec::new();
         for op in service["operations"].as_array().into_iter().flatten() {
             let op = op.as_str().unwrap_or_default();
             ensure!(
                 policy::SUDO_SYSTEMCTL_VERBS.contains(&op),
-                "服务 {name} 的操作 {op} 不支持，可用：{}",
-                policy::SUDO_SYSTEMCTL_VERBS.join("、")
+                reasons::sudo_service_operation(
+                    name,
+                    op,
+                    policy::SUDO_SYSTEMCTL_VERBS
+                        .iter()
+                        .map(|verb| verb.to_string())
+                        .collect::<Vec<_>>()
+                )
             );
             if !operations.contains(&op) {
                 operations.push(op);
             }
         }
-        ensure!(!operations.is_empty(), "服务 {name} 没有填写允许的操作");
+        ensure!(
+            !operations.is_empty(),
+            reasons::sudo_service_no_operations(name)
+        );
         ensure!(
             grants.iter().all(|g| g["name"] != name),
-            "服务 {name} 重复填写"
+            reasons::sudo_service_duplicate(name)
         );
         grants.push(json!({"name":name,"operations":operations}));
     }
@@ -1173,32 +1189,28 @@ fn normalize_ssh_capabilities(next: &mut Value) -> Result<()> {
     } else {
         json!(grants)
     };
-    let paths = list(&next["configPaths"], "允许访问的目录")?;
+    let paths = list(&next["configPaths"], reasons::config_paths_shape)?;
     ensure!(
         paths.len() <= policy::MAX_CONFIG_PATHS,
-        "允许访问的目录最多 {} 条",
-        policy::MAX_CONFIG_PATHS
+        reasons::config_paths_limit(policy::MAX_CONFIG_PATHS)
     );
     let mut dirs: Vec<Value> = Vec::new();
     for entry in &paths {
         let raw = text(entry, "path").trim();
         ensure!(
             raw.starts_with('/') && !raw.contains(['\n', '\r', '\0']),
-            "允许访问的目录须为绝对路径"
+            reasons::config_path_relative()
         );
         let path = policy::normalize_remote_path(raw);
-        ensure!(
-            path != "/",
-            "允许访问的目录不能是根目录；不需要限制时请留空"
-        );
+        ensure!(path != "/", reasons::config_path_root());
         let access = text(entry, "access");
         ensure!(
             [policy::CONFIG_ACCESS_READ, policy::CONFIG_ACCESS_READ_WRITE].contains(&access),
-            "目录 {path} 的权限须为 read 或 read_write"
+            reasons::config_path_access(path)
         );
         ensure!(
             dirs.iter().all(|d| d["path"] != path),
-            "目录 {path} 重复填写"
+            reasons::config_path_duplicate(path)
         );
         dirs.push(json!({"path":path,"access":access}));
     }
@@ -2011,7 +2023,7 @@ fn admin(
                 .iter()
                 .find(|c| c["id"] == *id)
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("连接不存在"))?;
+                .ok_or_else(|| anyhow::anyhow!(reasons::connection_missing()))?;
             if body["expected"] != permission_snapshot(&current) {
                 return coded(409, "permission_changed", "权限已变化，请刷新后重试");
             }
@@ -2021,7 +2033,7 @@ fn admin(
             if current["type"] == "ssh" {
                 ensure!(
                     ["readonly", "allowlist", "unrestricted"].contains(&text(&body, "sshPolicy")),
-                    "SSH 命令策略无效"
+                    reasons::ssh_policy_invalid()
                 );
                 ensure!(
                     body["readonly"] == (body["sshPolicy"] == "readonly"),
@@ -2167,7 +2179,7 @@ fn admin(
                 .unwrap()
                 .iter_mut()
                 .find(|c| c["id"] == *id)
-                .ok_or_else(|| anyhow::anyhow!("连接不存在"))?;
+                .ok_or_else(|| anyhow::anyhow!(reasons::connection_missing()))?;
             if enabled {
                 entry.as_object_mut().unwrap().remove("disabled");
             } else {
@@ -2277,7 +2289,7 @@ fn admin(
                 .iter()
                 .find(|c| c["id"] == *id)
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("连接不存在"))?;
+                .ok_or_else(|| anyhow::anyhow!(reasons::connection_missing()))?;
             let conn = crate::vault::SensitiveJson(conn);
             let all =
                 crate::vault::SensitiveJson(Value::Array(execution_chain(connections(&s), &conn)));
@@ -2289,7 +2301,7 @@ fn admin(
                 .iter()
                 .find(|c| c["id"] == *id)
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("连接不存在"))?;
+                .ok_or_else(|| anyhow::anyhow!(reasons::connection_missing()))?;
             let conn = crate::vault::SensitiveJson(conn);
             master(&mut s, text(&body, "password"), false)?;
             let audit = s.audit.clone();
