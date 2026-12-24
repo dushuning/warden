@@ -6,9 +6,19 @@
 
 做法：网关不再为人写句子，只报告“原因代码 + 参数 + 一句英文”。英文给 AI 和命令行看；界面按代码查自己的词条显示成用户的语言，没有词条时显示这句英文。审计库新增 `reason`、`params` 两列，旧记录保持原样。这样网关核心不需要知道语言，英文只写一份。
 
-- 已完成：原因模块（`rust/src/reasons.rs`，清单在 `rust/src/reasons/catalog.rs`）；权限判定（`policy.rs`、`sql_rules.rs`）的 115 种拒绝原因；拒绝后给 AI 的下一步提示、受限命令的语法说明、生成的 sudoers 规则注释改为英文；接口返回和审计记录带上原因代码和参数。中文词条同步放在 `app/src/lib/reasons/zh.json`，界面还没有接。
-- 行为变化：权限拒绝时 AI 收到的原因和提示从中文变成英文。放行还是拒绝的判定没有变。
-- 还没做：`server.rs` 等其余模块的文字；界面的语言机制和英文文案；`scripts/` 下两套后端集成测试仍在比对中文，这个分支上暂时跑不过。
+- 网关已完成：正式代码里的显示文字全部改成原因类型，共 379 种（清单在 `rust/src/reasons/catalog.rs`，导出副本在 `app/src/lib/reasons/catalog.json`，中文词条在 `app/src/lib/reasons/zh.json`）。只给 AI 的说明（接入说明、工具说明、拒绝后的提示）和命令行输出改为英文。保留中文的只有识别敏感列名用的四个关键词。
+- 接口变化（界面要跟着改）：
+  - 报错多了 `reason`（原因代码）和 `params`；`code` 仍是粗分类，`error` 是英文句子。
+  - 成功结果里附带的提醒是 `{code, params, message}`：设置的 `warning`、改主密码后的 `warning`、测试连接的 `message` 和 `notes`、AI 工具配置的单项 `error`。
+  - 测试 SSH 登录不再返回拼好的账号和 sudo 摘要，只返回 `capabilities` 数据。
+  - 连接类型多了 `group`（分类代码），`label` 和 `categoryLabel` 是英文。
+  - 审计记录多了 `reason`、`params`（结果说明）和 `summary`（管理事件的描述）；管理事件的操作者名是 `Administrator` / `Gateway`。
+- 行为变化：
+  - AI 收到的拒绝原因、提示和工具说明从中文变成英文；放行还是拒绝的判定没有变。
+  - 一次保存改了多项设置时，审计里每项各记一行。
+  - 执行失败时，审计和 AI 看到的是同一句。
+- 验证：`cargo test --locked` 137 项、clippy、两套后端集成测试（`scripts/test-rust-backend.mjs`、`scripts/test-extra-connectors.mjs`）都通过。
+- 还没做：界面的语言机制、英文文案、按原因代码显示；托盘菜单、Windows 安装程序、英文文档。**在界面改完之前，这个分支的界面显示是对不上的**（比如测试连接的结果）。
 
 ## 1.1.0
 

@@ -654,10 +654,10 @@ try {
   ).items;
   // The administrator creating the connection is on record too, under the same label.
   assert.deepEqual(
-    allOnProduction.filter((e) => e.client === "管理员").map((e) => e.action),
+    allOnProduction.filter((e) => e.client === "Administrator").map((e) => e.action),
     ["connection_created"],
   );
-  const onProduction = allOnProduction.filter((e) => e.client !== "管理员");
+  const onProduction = allOnProduction.filter((e) => e.client !== "Administrator");
   assert.deepEqual(
     onProduction.map((e) => e.status),
     ["denied", "ok"],
@@ -773,7 +773,8 @@ try {
   await call({ method: "POST", path: "/admin", body: {} }, "policy_denied");
   // 测试连接：任何 HTTP 回复都算连通，并报出状态码。
   const apiTest = await request("/api/admin/connections/" + apiConn.id + "/test", {});
-  assert.match(apiTest.message, /已连通，根路径返回 HTTP 200/);
+  assert.equal(apiTest.message.code, "http_reachable");
+  assert.equal(apiTest.message.params.status, 200);
   // 审计记下了方法和路径，没有密钥。
   const apiAudit = (
     await request("/api/admin/audit?limit=50&offset=0&connection=api")
@@ -826,14 +827,14 @@ try {
     { connection: "sqlite", sql: "SELECT 1" },
     "rate_limited",
   );
-  assert.match(throttled.error, /每分钟/);
+  assert.equal(throttled.reason, "token_rate_limited");
   assert.equal(throttled.code, "rate_limited");
   assert(Number(throttled.retryAfterSecs) >= 1, "MCP retry delay");
   token = full;
   const throttleAudit = await request("/api/admin/audit?tokenId=" + limited.id);
   assert(
     throttleAudit.items.some(
-      (e) => e.status === "denied" && e.message.includes("每分钟"),
+      (e) => e.status === "denied" && e.reason === "token_rate_limited",
     ),
   );
   console.log(

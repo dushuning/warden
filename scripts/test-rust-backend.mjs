@@ -579,7 +579,7 @@ try {
     null,
     403,
   );
-  assert.match(keychainRefused.error, /只能在 Warden 界面里使用/);
+  assert.equal(keychainRefused.reason, "keychain_shell_only");
 
   // 已保存的凭据只发往填写它时的地址：只凭会话把连接指到别处，网关不会带着旧密码连过去。
   let sinkConnections = 0;
@@ -648,15 +648,15 @@ try {
   const adminTrail = (
     await req("/api/admin/audit?connection=" + encodeURIComponent("Move fixture"))
   ).items
-    .filter((item) => item.client === "管理员")
+    .filter((item) => item.client === "Administrator")
     .map((item) => `${item.action}:${item.content}`)
     .reverse();
   assert.deepEqual(adminTrail, [
-    "connection_created:新增连接（只读）",
-    "connection_moved:修改地址或跳板并沿用已保存的凭据",
-    "connection_moved:修改地址或跳板并沿用已保存的凭据",
-    "connection_rules_changed:修改访问规则：只读",
-    "connection_deleted:删除连接",
+    "connection_created:Added a connection (read-only)",
+    "connection_moved:Changed the address or jump host and kept the saved credentials",
+    "connection_moved:Changed the address or jump host and kept the saved credentials",
+    "connection_rules_changed:Changed the access rules: read-only",
+    "connection_deleted:Deleted the connection",
   ]);
   assert.doesNotMatch(JSON.stringify(adminTrail), /redis-pass|typed-again|hop-pass/);
   sink.close();
@@ -698,7 +698,7 @@ try {
     token,
     400,
   );
-  assert.doesNotMatch(noTls.error, /连接成功/);
+  assert.doesNotMatch(noTls.error, /Connected successfully/);
   await ai(
     "mariadb_query",
     { connection: mariaTls.name, sql: "SELECT 1" },
@@ -711,7 +711,7 @@ try {
     token,
     400,
   );
-  assert.match(tlsViaJump.error, /开启 TLS 时暂不支持经 SSH 跳板/);
+  assert.equal(tlsViaJump.reason, "mysql_tls_via_jump");
   await req("/api/admin/connections/" + mariaTls.id, undefined, token, 200, "DELETE");
   const r = await save({
     name: "Redis fixture",
@@ -744,18 +744,18 @@ try {
   });
   // The login test reports what it checked, and says so when it silently pinned a new host key.
   const firstLogin = await req("/api/admin/connections/" + key.id + "/test", {});
-  assert.match(firstLogin.message, /^登录成功（只验证了连接和身份认证）/);
+  assert.equal(firstLogin.message.code, "ssh_login_ok");
   // The fingerprint is shown where the user is looking, not only on the settings page.
-  assert.match(firstLogin.message, /SHA256:/);
+  assert.match(firstLogin.notes[0].message, /SHA256:/);
   assert.equal(firstLogin.enrolledFingerprints.length, 1);
-  assert.match(firstLogin.message, /首次连接，已记录服务器指纹/);
+  assert.equal(firstLogin.notes[0].code, "ssh_fingerprint_recorded");
   assert.deepEqual(firstLogin.enrolledHosts, [`127.0.0.1:${sshPort}`]);
   const secondLogin = await req(
     "/api/admin/connections/" + key.id + "/test",
     {},
   );
   assert.equal(secondLogin.enrolledHosts, undefined);
-  assert.doesNotMatch(secondLogin.message, /首次连接/);
+  assert.equal(secondLogin.notes, undefined);
   // A connection saved without a port stores the type's default, so the list can show it.
   const portless = await save({
     name: "Portless fixture",
@@ -817,7 +817,7 @@ try {
     token,
     "connection_disabled",
   );
-  assert.match(refusedDisabled.hint, /不要重试/);
+  assert.match(refusedDisabled.hint, /Do not retry/);
   const dryRun = await ai("check_policy", {
     connection: "Legacy MySQL",
     sql: "SELECT 1",
@@ -996,15 +996,15 @@ try {
     token,
     "policy_denied",
   );
-  assert.match(deniedChain.hint, /放进单引号/);
-  assert.match(deniedChain.hint, /不要原样重试/);
-  assert(!deniedChain.error.includes("不要原样重试"));
+  assert.match(deniedChain.hint, /single quotes/);
+  assert.match(deniedChain.hint, /do not retry it unchanged/);
+  assert(!deniedChain.error.includes("do not retry it unchanged"));
   const precheck = await ai("check_policy", {
     connection: s.name,
     command: "ls $(whoami)",
   });
   assert.equal(precheck.allowed, false);
-  assert.match(precheck.hint, /放进单引号/);
+  assert.match(precheck.hint, /single quotes/);
   // Dry runs do not count against the rate limit, so the remaining refusals are checked that way.
   const refused = async (command) =>
     assert.equal(
@@ -1306,9 +1306,9 @@ try {
     (c) => c.name === rootView.name,
   );
   assert.equal(describedRoot.sudo, true);
-  assert.match(describedRoot.sudoUsage, /sudo <命令>/);
+  assert.match(describedRoot.sudoUsage, /sudo <command>/);
   // Restricted connections state their writing rules up front instead of teaching by refusal.
-  assert.match(describedRoot.commandSyntax, /放进单引号/);
+  assert.match(describedRoot.commandSyntax, /single quotes/);
   const seenBefore = sudoSeen.length;
   const rootResult = await ai("ssh_exec", {
     connection: rootView.name,
@@ -1349,10 +1349,11 @@ try {
     "/api/admin/connections/" + rootView.id + "/test",
     {},
   );
-  assert.match(
-    rootLogin.message,
-    /账号 deploy（组：deploy、adm）；sudo 可用（保存的密码已通过验证）/,
-  );
+  // What the login can do comes back as data; the interface words it.
+  assert.equal(rootLogin.message.code, "ssh_login_ok");
+  assert.equal(rootLogin.capabilities.account, "deploy");
+  assert.deepEqual(rootLogin.capabilities.groups, ["deploy", "adm"]);
+  assert.equal(rootLogin.capabilities.sudo, "password");
   // With sudo on in a restricted mode, the test also returns sudoers rules built from where
   // this server keeps the allowed programs.
   const { sudoers, ...abilities } = rootLogin.capabilities;
@@ -1384,7 +1385,6 @@ try {
     ...sudoOffBaseline(rootView),
     allowSudo: true,
   });
-  assert.match(draftLogin.message, /sudo 可用（保存的密码已通过验证）/);
   assert.equal(draftLogin.capabilities.sudo, "password");
   // The switch is a boolean and exists only on SSH connections.
   await req(
@@ -1423,9 +1423,10 @@ try {
   assert.equal(switched.hasPrivateKey, false);
   assert.equal(switched.hasPassphrase, false);
   assert.equal(switched.hasPassword, true);
-  assert.match(
-    (await req("/api/admin/connections/" + switched.id + "/test", {})).message,
-    /^登录成功/,
+  assert.equal(
+    (await req("/api/admin/connections/" + switched.id + "/test", {})).message
+      .code,
+    "ssh_login_ok",
   );
   await req(
     "/api/admin/connections",
@@ -1455,7 +1456,7 @@ try {
     token,
     "execution_failed",
   );
-  assert.match(mismatch.error, /指纹不匹配/);
+  assert.equal(mismatch.reason, "ssh_fingerprint_mismatch");
   assert.equal(stolenCredentials, 0);
   const pinsAfter = await req("/api/admin/ssh-hostkeys");
   assert.deepEqual(pinsAfter, pins);
@@ -1828,7 +1829,7 @@ try {
   assert.equal(cliMissing.code, "connection_not_found");
   await assert.rejects(
     runCli(["check", "Legacy MySQL"]),
-    (e) => e.code === 1 && e.stderr.includes("用法"),
+    (e) => e.code === 1 && e.stderr.includes("Usage"),
   );
   await assert.rejects(
     runCli(["check", "Legacy MySQL", "SELECT 1"], {
@@ -1868,11 +1869,11 @@ try {
   assert.equal(cliExecution.items[0].taskTitle, "核对命令行结果");
   await assert.rejects(
     runCli(["redis", r.name, "SET k v"]),
-    (e) => e.code === 1 && e.stdout === "" && /只读/.test(e.stderr),
+    (e) => e.code === 1 && e.stdout === "" && /read-only/.test(e.stderr),
   );
   await assert.rejects(
     runCli(["ls"], { WARDEN_TOKEN: "wd_invalid" }),
-    (e) => e.code === 1 && e.stdout === "" && /令牌/.test(e.stderr),
+    (e) => e.code === 1 && e.stdout === "" && /token/.test(e.stderr),
   );
   await assert.rejects(
     runCli(["ls"], { WARDEN_TOKEN: "" }),
@@ -1883,7 +1884,7 @@ try {
     env: { ...process.env, WARDEN_PORT: String(PORT) },
     encoding: "utf8",
   });
-  assert(cliStatus.includes("已解锁") && cliStatus.includes(dir));
+  assert(cliStatus.includes("unlocked") && cliStatus.includes(dir));
   const cliAudit = execFileSync(
     "target/release/warden-gateway",
     ["audit", "--limit", "5"],
@@ -1896,7 +1897,7 @@ try {
   );
   assert(
     cliAudit.split("\n").filter(Boolean).length >= 1 &&
-      /成功|拒绝|失败/.test(cliAudit),
+      /ok|denied|failed/.test(cliAudit),
   );
   assert.throws(() =>
     execFileSync("target/release/warden-gateway", ["audit"], {
@@ -2095,7 +2096,7 @@ try {
     400,
   );
   assert(
-    (await req("/api/admin/audit?q=" + encodeURIComponent("续期"))).total >= 2,
+    (await req("/api/admin/audit?q=" + encodeURIComponent("Renewed"))).total >= 2,
   );
   // The admin UI must not manufacture AI activity; only an authenticated client request does.
   const untouched = await req("/api/admin/tokens", {
@@ -2447,7 +2448,7 @@ try {
   assert(
     (
       await req(
-        "/api/admin/audit?q=" + encodeURIComponent("写操作需人工确认"),
+        "/api/admin/audit?q=" + encodeURIComponent("Approval for writes"),
       )
     ).items.some((row) => row.connection === writable.name),
   );
@@ -2625,7 +2626,7 @@ try {
   assert(
     (
       await req(
-        "/api/admin/audit?actor=admin&q=" + encodeURIComponent("修改连接权限"),
+        "/api/admin/audit?actor=admin&q=" + encodeURIComponent("Changed the connection permission"),
       )
     ).items.some(
       (r) => r.action === "connection_permissions" && r.status === "ok",
@@ -2722,7 +2723,7 @@ try {
     token,
     400,
   );
-  assert.match(blocked.error, /5 分钟/);
+  assert.match(blocked.error, /5 minutes/);
   console.log(
     JSON.stringify({
       event: "rust_backend_verified",
