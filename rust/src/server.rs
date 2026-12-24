@@ -1,5 +1,7 @@
 //! HTTP/MCP share the same authorization path; the mutex protects vault mutations, never remote I/O.
-use crate::{audit::Audit, connectors, now, policy, settings::Settings, text, vault::Vault};
+use crate::{
+    audit::Audit, connectors, now, policy, reasons, settings::Settings, text, vault::Vault,
+};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -116,6 +118,9 @@ struct ApiError {
     /// What the caller can do instead. Kept apart from `message` so audit records and people
     /// still read the plain reason, while the AI gets a next step rather than a dead end.
     hint: Option<String>,
+    /// The specific cause as a code and its values, when the failing site reported one. `code`
+    /// above stays the coarse class clients branch on; this is what the interface translates.
+    reason: Option<reasons::Reason>,
 }
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -149,6 +154,7 @@ fn coded<T>(status: u16, code: &'static str, message: impl Into<String>) -> Resu
         message: message.into(),
         retry_after: None,
         hint: None,
+        reason: None,
     }
     .into())
 }
@@ -162,6 +168,21 @@ fn code(e: &anyhow::Error) -> &'static str {
         .map(|e| e.code)
         .unwrap_or_else(|| default_code(400))
 }
+/// The specific cause, whether the site wrapped it in an `ApiError` or let it propagate bare.
+fn reason(e: &anyhow::Error) -> Option<&reasons::Reason> {
+    e.downcast_ref::<ApiError>()
+        .and_then(|e| e.reason.as_ref())
+        .or_else(|| reasons::of(e))
+}
+/// Records how a request ended: the English sentence for people reading the raw log, and the
+/// reason code with its values so the interface can show it in the user's language.
+fn describe_outcome(event: &mut Value, e: &anyhow::Error) {
+    event["message"] = json!(e.to_string());
+    if let Some(reason) = reason(e) {
+        event["reason"] = json!(reason.code);
+        event["params"] = Value::Object(reason.params.clone());
+    }
+}
 fn hint(e: &anyhow::Error) -> Option<&str> {
     e.downcast_ref::<ApiError>().and_then(|e| e.hint.as_deref())
 }
@@ -173,6 +194,7 @@ fn hinted<T>(status: u16, code: &'static str, message: impl Into<String>, hint: 
         message: message.into(),
         retry_after: None,
         hint: Some(hint.to_string()),
+        reason: None,
     }
     .into())
 }
@@ -182,6 +204,10 @@ fn retry_after(e: &anyhow::Error) -> Option<u64> {
 /// Error body shared by HTTP and MCP so both audiences see the same code and text.
 fn error_body(e: &anyhow::Error) -> Value {
     let mut value = json!({"error":format!("{e:#}"),"code":code(e)});
+    if let Some(reason) = reason(e) {
+        value["reason"] = json!(reason.code);
+        value["params"] = Value::Object(reason.params.clone());
+    }
     if let Some(seconds) = retry_after(e) {
         value["retryAfterSecs"] = json!(seconds);
     }
@@ -410,6 +436,7 @@ fn keychain_request_allowed(
         message: "钥匙串解锁请求过于频繁，请稍后重试".into(),
         retry_after: Some(retry.as_secs() + 1),
         hint: None,
+        reason: None,
     }
     .into())
 }
@@ -725,6 +752,7 @@ fn identity(s: &State, auth: &str) -> Result<Value> {
             message: "令牌无效或已吊销".into(),
             retry_after: None,
             hint: None,
+            reason: None,
         }
         .into()
     })
@@ -1378,6 +1406,7 @@ fn execute(
                     message: rejected.message.into(),
                     retry_after: Some(rejected.retry_after_secs),
                     hint: None,
+                    reason: None,
                 }
                 .into());
             }
@@ -1395,7 +1424,7 @@ fn execute(
             Ok(c) => crate::vault::SensitiveJson(c),
             Err(e) => {
                 event["status"] = json!("denied");
-                event["message"] = json!(e.to_string());
+                describe_outcome(&mut event, &e);
                 let audit = s.audit.clone();
                 drop(s);
                 audit.record(&event).map_err(audit_unavailable)?;
@@ -1496,6 +1525,7 @@ fn execute(
                         message: rejected.message.into(),
                         retry_after: Some(rejected.retry_after_secs),
                         hint: None,
+                        reason: None,
                     }
                     .into());
                 }
@@ -1622,6 +1652,7 @@ fn execute(
                 },
                 retry_after: None,
                 hint: None,
+                reason: None,
             }
             .into())
         }
@@ -1660,6 +1691,7 @@ fn authorize(
             message: format!("没有名为「{name}」的连接"),
             retry_after: None,
             hint: None,
+            reason: None,
         })?;
     if !policy::allowed(t, c) {
         return hinted(
@@ -1699,6 +1731,7 @@ fn authorize(
         message: e.to_string(),
         retry_after: None,
         hint: Some(policy::denial_hint(effective, content)),
+        reason: reasons::of(&e).cloned(),
     };
     policy::check(c, content).map_err(|e| denied(&effective, e))?;
     effective["_rowLimit"] = json!(row_limit);
@@ -3326,6 +3359,7 @@ fn request(mut req: Request, shared: &Shared, port: u16) {
                 message: "AI 请求并发已满，请稍后重试".into(),
                 retry_after: Some(1),
                 hint: None,
+                reason: None,
             }
             .into();
             crate::log("ai_capacity_rejected", "retry_after_secs=1");

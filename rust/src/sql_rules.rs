@@ -10,6 +10,7 @@
 //! parser and the server disagree in places (MySQL runs `1 --(SELECT …)` as arithmetic where the
 //! parser sees a comment), and a rule that trusts the tree can be hidden from. Matching words
 //! over-refuses now and then (an alias that happens to equal a denied table) and never under-refuses.
+use crate::reasons;
 use crate::{catalog, policy, text};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
@@ -291,8 +292,8 @@ fn last_name(name: &sqlparser::ast::ObjectName) -> Option<String> {
         _ => None,
     }
 }
-fn stop(message: &str) -> ControlFlow<anyhow::Error> {
-    ControlFlow::Break(anyhow::anyhow!("{message}"))
+fn stop(reason: reasons::Reason) -> ControlFlow<anyhow::Error> {
+    ControlFlow::Break(reason.into())
 }
 /// First pass: table functions that reach tables by string, and the names a restricted table goes
 /// by inside this statement.
@@ -318,9 +319,9 @@ impl sqlparser::ast::Visitor for Sources<'_> {
                     && (TABLE_BY_NAME_FUNCTIONS.contains(&name.as_str())
                         || policy::READONLY_DENIED_TABLE_FUNCTIONS.contains(&name.as_str()))
                 {
-                    return ControlFlow::Break(anyhow::anyhow!(
-                        "设置了表或列限制的连接禁止表函数 {name}（按字符串指定要读的表，限制无法核对）"
-                    ));
+                    return ControlFlow::Break(anyhow::anyhow!(reasons::rules_table_function(
+                        &name
+                    )));
                 }
             }
             TableFactor::Table { name, alias, .. } => {
@@ -329,7 +330,7 @@ impl sqlparser::ast::Visitor for Sources<'_> {
                 {
                     // `FROM users AS u(a, b, c)` renames every column, the denied ones included.
                     if !alias.columns.is_empty() {
-                        return stop("带列限制的表不能在别名里重命名列，请直接使用原列名");
+                        return stop(reasons::rules_column_alias());
                     }
                     self.aliases.insert(alias.name.value.to_lowercase());
                 }
@@ -337,7 +338,7 @@ impl sqlparser::ast::Visitor for Sources<'_> {
             TableFactor::NestedJoin {
                 alias: Some(alias), ..
             } if !self.restricted.is_empty() && !alias.columns.is_empty() => {
-                return stop("带列限制的表不能在别名里重命名列，请直接使用原列名");
+                return stop(reasons::rules_column_alias());
             }
             _ => {}
         }
@@ -380,9 +381,7 @@ impl sqlparser::ast::Visitor for Shape<'_> {
         // `TABLE t` is `SELECT * FROM t`.
         if holds_table_statement(&query.body) {
             if !(top && matches!(*query.body, SetExpr::Table(_))) {
-                return stop(
-                    "涉及带列限制的表时，TABLE 语句只能单独使用；子查询、CTE 和 UNION 中请列出具体列名",
-                );
+                return stop(reasons::rules_table_statement());
             }
             self.wildcard_at_top = true;
         }
@@ -406,14 +405,12 @@ impl sqlparser::ast::Visitor for Shape<'_> {
                     options,
                 ) => options,
                 SelectItem::QualifiedWildcard(..) => {
-                    return stop("涉及带列限制的表时不能对表达式使用 .*，请列出具体列名");
+                    return stop(reasons::rules_expr_wildcard());
                 }
                 _ => continue,
             };
             if !top {
-                return stop(
-                    "涉及带列限制的表时，* 只能用在最外层查询的列清单里；子查询、CTE、UNION 和写入语句中请列出具体列名",
-                );
+                return stop(reasons::rules_wildcard_outer_only());
             }
             if options.opt_ilike.is_some()
                 || options.opt_exclude.is_some()
@@ -422,7 +419,7 @@ impl sqlparser::ast::Visitor for Shape<'_> {
                 || options.opt_rename.is_some()
                 || options.opt_alias.is_some()
             {
-                return stop("涉及带列限制的表时，* 不能带 EXCEPT、REPLACE 等修饰，请列出具体列名");
+                return stop(reasons::rules_wildcard_modifiers());
             }
             self.wildcard_at_top = true;
         }
@@ -438,19 +435,16 @@ impl sqlparser::ast::Visitor for Shape<'_> {
         use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments};
         match expr {
             Expr::Wildcard(_) | Expr::QualifiedWildcard(..) => {
-                stop("涉及带列限制的表时，* 不能用在表达式里，请列出具体列名")
+                stop(reasons::rules_wildcard_in_expr())
             }
             // PostgreSQL and ClickHouse read a bare table name or alias as the whole row.
             Expr::Identifier(ident) if self.whole_rows.contains(&ident.value.to_lowercase()) => {
-                ControlFlow::Break(anyhow::anyhow!(
-                    "{} 是带列限制的表或它的别名，不能作为整行引用，请列出具体列名",
-                    ident.value
-                ))
+                ControlFlow::Break(anyhow::anyhow!(reasons::rules_whole_row(&ident.value)))
             }
             Expr::Function(function) => {
                 let name = last_name(&function.name).unwrap_or_default();
                 if name == COLUMNS_BY_PATTERN {
-                    return stop("涉及带列限制的表时不能按模式选择列，请列出具体列名");
+                    return stop(reasons::rules_column_pattern());
                 }
                 let FunctionArguments::List(list) = &function.args else {
                     return ControlFlow::Continue(());
@@ -463,7 +457,7 @@ impl sqlparser::ast::Visitor for Shape<'_> {
                     };
                     let plain_count = matches!(arg, FunctionArgExpr::Wildcard) && name == COUNT;
                     if !plain_count && !matches!(arg, FunctionArgExpr::Expr(_)) {
-                        return stop("涉及带列限制的表时，* 只能用于 count(*)，不能传给其他函数");
+                        return stop(reasons::rules_wildcard_function());
                     }
                 }
                 ControlFlow::Continue(())
@@ -476,19 +470,18 @@ fn check_rules(rules: &Rules, kind: &str, command: &str) -> Result<()> {
     use sqlparser::ast::{Statement, Visit};
     ensure!(
         !UNICODE_ESCAPE.is_match(command),
-        "设置了表或列限制的连接不接受 U& 转义写法的名称"
+        reasons::rules_unicode_escape()
     );
-    let (code, words) = words(kind, command).map_err(|e| {
-        anyhow::anyhow!("这条连接设置了表或列的访问限制，无法可靠识别这条 SQL，已拒绝：{e}")
-    })?;
+    let (code, words) =
+        words(kind, command).map_err(|e| anyhow::anyhow!(reasons::rules_unrecognized(&e)))?;
     ensure!(
         !words.iter().any(|word| word.chars().any(|c| FOLDABLE_RANGES
             .iter()
             .any(|range| range.contains(&(c as u32))))),
-        "设置了表或列限制的连接不接受带变音符号或全角字母的名称（数据库可能把它当成普通字母）"
+        reasons::rules_confusable_name()
     );
     if let Some(table) = rules.tables.iter().find(|table| words.contains(*table)) {
-        bail!("表 {table} 已被这条连接设为禁止访问（语句中不能出现这个名称）");
+        bail!(reasons::rules_table_denied(table));
     }
     let restricted: Vec<&ColumnRule> = rules
         .columns
@@ -497,31 +490,25 @@ fn check_rules(rules: &Rules, kind: &str, command: &str) -> Result<()> {
         .collect();
     for rule in &restricted {
         if let Some(column) = rule.columns.iter().find(|column| words.contains(*column)) {
-            bail!(
-                "列 {}.{column} 已被这条连接设为禁止读取（涉及表 {} 的语句中不能出现这个名称；其余列可以照常查询）",
-                rule.table,
-                rule.table
-            );
+            bail!(reasons::rules_column_denied(&rule.table, column));
         }
     }
     if let Some(word) = BYPASS_WORDS.iter().find(|word| words.contains(**word)) {
-        bail!("设置了表或列限制的连接禁止使用 {word}（可以绕过限制读取数据）");
+        bail!(reasons::rules_word_denied(word));
     }
     // MySQL only ends a `--` comment after whitespace; the parser below always does.
     ensure!(
         !(["mysql", "mariadb"].contains(&kind) && code.contains("--")),
-        "设置了表或列限制的连接要求 -- 后面跟空格（注释），或把连续减号写成 a - -b"
+        reasons::rules_double_dash()
     );
     // The parser does not read `PRAGMA name(arg)`; a pragma returns structure, never rows.
     if kind == "sqlite" && policy::SQLITE_PRAGMA.is_match(command) {
         return Ok(());
     }
     let dialect = policy::sql_dialect(kind);
-    let statements =
-        sqlparser::parser::Parser::parse_sql(dialect.as_ref(), command).map_err(|e| {
-            anyhow::anyhow!("这条连接设置了表或列的访问限制，无法解析这条 SQL，已拒绝：{e}")
-        })?;
-    ensure!(statements.len() == 1, "不允许一次执行多条语句");
+    let statements = sqlparser::parser::Parser::parse_sql(dialect.as_ref(), command)
+        .map_err(|e| anyhow::anyhow!(reasons::rules_unparsed(&e)))?;
+    ensure!(statements.len() == 1, reasons::multiple_statements());
     let mut statement = &statements[0];
     while let Statement::Explain {
         statement: inner, ..
@@ -540,7 +527,7 @@ fn check_rules(rules: &Rules, kind: &str, command: &str) -> Result<()> {
                 | Statement::CreateProcedure { .. }
                 | Statement::CreateTrigger(_)
         ),
-        "设置了表或列限制的连接不允许预处理语句、调用或创建存储过程、函数和触发器（其中的 SQL 无法核对）"
+        reasons::rules_procedures()
     );
     let restricted_tables: HashSet<String> =
         restricted.iter().map(|rule| rule.table.clone()).collect();
@@ -570,19 +557,16 @@ fn check_rules(rules: &Rules, kind: &str, command: &str) -> Result<()> {
                 | Statement::ShowVariables { .. }
                 | Statement::ShowStatus { .. }
         ),
-        "带列限制的表只能查询或增删改数据，不能改结构、建视图或复制到别处"
+        reasons::rules_structure()
     );
-    ensure!(
-        !words.contains("natural"),
-        "涉及带列限制的表时不能使用 NATURAL JOIN（会按被禁的列隐式比较），请写明 ON 条件"
-    );
+    ensure!(!words.contains("natural"), reasons::rules_natural_join());
     let query = match statement {
         Statement::Query(query) => Some(&**query),
         _ => None,
     };
     ensure!(
         query.is_none() || !words.contains("into"),
-        "涉及带列限制的表时，查询不能使用 INTO（写入变量、表或文件）"
+        reasons::rules_into()
     );
     let mut shape = Shape {
         whole_rows: &sources.aliases,
@@ -599,7 +583,7 @@ fn check_rules(rules: &Rules, kind: &str, command: &str) -> Result<()> {
     }
     ensure!(
         !(shape.wildcard_at_top && shape.sorted_by_position),
-        "涉及带列限制的表时，SELECT * 不能按列序号排序或分组（可能按被禁的列排序），请写列名"
+        reasons::rules_order_by_ordinal()
     );
     Ok(())
 }

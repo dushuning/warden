@@ -1,4 +1,5 @@
 //! Authorization rejects before opening a network connection; SQL additionally runs in a read-only transaction.
+use crate::reasons;
 use crate::text;
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
@@ -177,7 +178,7 @@ pub fn tokenize(line: &str) -> Result<Vec<String>> {
             has = true;
         }
     }
-    ensure!(quote.is_none(), "引号没有闭合");
+    ensure!(quote.is_none(), reasons::quote_unclosed());
     if has {
         args.push(cur);
     }
@@ -187,7 +188,6 @@ pub fn tokenize(line: &str) -> Result<Vec<String>> {
 /// the remote program receives. `tokenize` above follows redis-cli (`"\n"` is a newline there);
 /// a shell keeps a backslash inside double quotes unless it precedes `$`, a backtick, `"` or `\`.
 pub fn shell_words(line: &str) -> Result<Vec<String>> {
-    const UNCLOSED: &str = "引号没有闭合";
     let mut args = Vec::new();
     let mut cur = String::new();
     let mut has = false;
@@ -200,7 +200,7 @@ pub fn shell_words(line: &str) -> Result<Vec<String>> {
                     match chars.next() {
                         Some('\'') => break,
                         Some(c) => cur.push(c),
-                        None => bail!(UNCLOSED),
+                        None => bail!(reasons::quote_unclosed()),
                     }
                 }
             }
@@ -216,10 +216,10 @@ pub fn shell_words(line: &str) -> Result<Vec<String>> {
                                 cur.push('\\');
                                 cur.push(c);
                             }
-                            None => bail!(UNCLOSED),
+                            None => bail!(reasons::quote_unclosed()),
                         },
                         Some(c) => cur.push(c),
-                        None => bail!(UNCLOSED),
+                        None => bail!(reasons::quote_unclosed()),
                     }
                 }
             }
@@ -276,10 +276,7 @@ pub(crate) fn lex_sql(
             i += 1;
             let mut closed = false;
             while i < chars.len() {
-                ensure!(
-                    chars[i] != '\\',
-                    "SQL 的引号内容不支持反斜杠转义，请使用重复引号"
-                );
+                ensure!(chars[i] != '\\', reasons::sql_backslash_escape());
                 if chars[i] == quote {
                     i += 1;
                     if chars.get(i) == Some(&quote) {
@@ -293,7 +290,7 @@ pub(crate) fn lex_sql(
                 content.push(chars[i]);
                 i += 1;
             }
-            ensure!(closed, "SQL 引号没有闭合");
+            ensure!(closed, reasons::sql_quote_unclosed());
             quoted(quote, content);
             out.push_str(placeholder);
         } else if c == '/' && chars.get(i + 1) == Some(&'*') {
@@ -303,13 +300,13 @@ pub(crate) fn lex_sql(
                         .get(i + 2)
                         .is_some_and(|c| c.eq_ignore_ascii_case(&'m'))
                         && chars.get(i + 3) == Some(&'!')),
-                "不允许可执行注释"
+                reasons::sql_executable_comment()
             );
             i += 2;
             while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
                 i += 1;
             }
-            ensure!(i + 1 < chars.len(), "SQL 注释没有闭合");
+            ensure!(i + 1 < chars.len(), reasons::sql_comment_unclosed());
             i += 2;
             out.push(' ');
         } else if c == '#'
@@ -451,31 +448,27 @@ impl ReadOnlyQueries {
     fn body(set: &sqlparser::ast::SetExpr) -> Result<()> {
         use sqlparser::ast::SetExpr;
         match set {
-            SetExpr::Select(select) => ensure!(
-                select.into.is_none(),
-                "只读连接禁止 SELECT ... INTO（写入表、变量或文件）"
-            ),
+            SetExpr::Select(select) => {
+                ensure!(select.into.is_none(), reasons::readonly_select_into())
+            }
             SetExpr::SetOperation { left, right, .. } => {
                 Self::body(left)?;
                 Self::body(right)?;
             }
             SetExpr::Query(_) | SetExpr::Values(_) | SetExpr::Table(_) => {}
-            _ => bail!("只读连接禁止在 WITH 或子查询中修改数据"),
+            _ => bail!(reasons::readonly_modifying_subquery()),
         }
         Ok(())
     }
     fn query(query: &sqlparser::ast::Query) -> Result<()> {
-        ensure!(
-            query.locks.is_empty(),
-            "只读连接禁止加锁读（FOR UPDATE / FOR SHARE）"
-        );
+        ensure!(query.locks.is_empty(), reasons::readonly_locking_read());
         ensure!(
             query.settings.is_none() && query.format_clause.is_none(),
-            "只读连接不允许 SETTINGS / FORMAT 子句"
+            reasons::readonly_settings_format()
         );
         ensure!(
             query.pipe_operators.is_empty(),
-            "只读连接不支持管道查询语法"
+            reasons::readonly_pipe_syntax()
         );
         Self::body(&query.body)
     }
@@ -502,7 +495,7 @@ impl sqlparser::ast::Visitor for ReadOnlyQueries {
         };
         if READONLY_DENIED_TABLE_FUNCTIONS.contains(&name.as_str()) {
             return std::ops::ControlFlow::Break(anyhow::anyhow!(
-                "只读连接禁止表函数 {name}（会访问库外的文件、网络或其他服务器）"
+                reasons::readonly_table_function(&name)
             ));
         }
         std::ops::ControlFlow::Continue(())
@@ -586,19 +579,18 @@ const SQLSERVER_PLAIN_WHITESPACE: [char; 3] = ['\t', '\n', '\r'];
 fn check_readonly_sqlserver(command: &str) -> Result<()> {
     use sqlparser::ast::{Statement, Visit};
     use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
-    const UNPARSED: &str = "只读连接无法解析这条 SQL，为安全起见拒绝执行";
     // Everything below trusts that this code and the server split the text into the same
     // words. Characters that are whitespace to one reader and nothing to another break that.
     ensure!(
         !command
             .chars()
             .any(|c| c.is_control() && !SQLSERVER_PLAIN_WHITESPACE.contains(&c)),
-        "只读连接的 SQL 里不能有控制字符"
+        reasons::readonly_control_chars()
     );
     let dialect = sqlparser::dialect::MsSqlDialect {};
     let tokens = Tokenizer::new(&dialect, command)
         .tokenize()
-        .map_err(|e| anyhow::anyhow!("{UNPARSED}：{e}"))?;
+        .map_err(|e| anyhow::anyhow!(reasons::readonly_unparsed(&e)))?;
     // A comment is the one place where the two readers are known to disagree: SQL Server's
     // documentation ends a `--` comment at a carriage return or a line feed, the parser here
     // only at a line feed. `SELECT 1 --\rDELETE …` is then a query to this check and a write to
@@ -610,7 +602,7 @@ fn check_readonly_sqlserver(command: &str) -> Result<()> {
                 Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_)
             )
         )),
-        "只读的 SQL Server 连接不接受带注释的 SQL，请去掉 -- 和 /* */ 注释后重试"
+        reasons::sqlserver_readonly_comments()
     );
     // `1eDELETE` is a number and a harmless name here; a server that reads `1e` as a float
     // sees the keyword. Nothing legitimate writes a word straight after a number.
@@ -619,7 +611,7 @@ fn check_readonly_sqlserver(command: &str) -> Result<()> {
             pair,
             [Token::Number(..), Token::Word(word)] if word.quote_style.is_none()
         )),
-        "只读连接的 SQL 里数字后面不能紧跟标识符，请用空格分开"
+        reasons::readonly_number_identifier()
     );
     // `NEXT VALUE FOR seq` advances a sequence, which no rollback undoes. `NEXT` alone has to
     // stay usable: paging is written `OFFSET n ROWS FETCH NEXT m ROWS ONLY`.
@@ -636,7 +628,7 @@ fn check_readonly_sqlserver(command: &str) -> Result<()> {
         !words
             .windows(2)
             .any(|pair| pair[0] == "next" && pair[1] == "value"),
-        "只读连接不能使用 NEXT VALUE FOR（会推进序列）"
+        reasons::readonly_next_value()
     );
     for token in &tokens {
         match token {
@@ -648,20 +640,19 @@ fn check_readonly_sqlserver(command: &str) -> Result<()> {
                         // Extended and system procedures are only reachable by name.
                         && !name.starts_with("xp_")
                         && !name.starts_with("sp_"),
-                    "只读连接只允许单条 SELECT / WITH 查询，不能包含 {}",
-                    word.value.to_ascii_uppercase()
+                    reasons::sqlserver_readonly_word(word.value.to_ascii_uppercase())
                 );
             }
             _ => {}
         }
     }
     let statements = sqlparser::parser::Parser::parse_sql(&dialect, command)
-        .map_err(|e| anyhow::anyhow!("{UNPARSED}：{e}"))?;
-    ensure!(!statements.is_empty(), "内容为空");
-    ensure!(statements.len() == 1, "不允许一次执行多条语句");
+        .map_err(|e| anyhow::anyhow!(reasons::readonly_unparsed(&e)))?;
+    ensure!(!statements.is_empty(), reasons::content_empty());
+    ensure!(statements.len() == 1, reasons::multiple_statements());
     ensure!(
         matches!(statements[0], Statement::Query(_)),
-        "只读连接只允许 SELECT / WITH 查询"
+        reasons::sqlserver_readonly_select_only()
     );
     if let std::ops::ControlFlow::Break(e) = statements[0].visit(&mut ReadOnlyQueries) {
         return Err(e);
@@ -675,19 +666,19 @@ fn check_readonly_sql(kind: &str, command: &str) -> Result<()> {
         let normalized = readonly_sql(command)?;
         ensure!(
             !normalized.trim_end().trim_end_matches(';').contains(';'),
-            "不允许一次执行多条语句"
+            reasons::multiple_statements()
         );
         return check_readonly_sqlserver(command);
     }
     let normalized = readonly_sql(command)?;
     ensure!(
         !normalized.trim_end().trim_end_matches(';').contains(';'),
-        "不允许一次执行多条语句"
+        reasons::multiple_statements()
     );
     // Lexical backstop in case the parser's tokenizer hides text the server would execute (e.g. MySQL `--x`).
     ensure!(
         !READ_LOCK_OR_EXPORT.is_match(&normalized),
-        "只读连接禁止 INTO（导出文件、写入表或变量）和加锁读"
+        reasons::readonly_into_or_lock()
     );
     // sqlparser only accepts literal PRAGMA arguments; `PRAGMA table_info(t)` gets an exact grammar instead.
     if kind == "sqlite"
@@ -697,15 +688,15 @@ fn check_readonly_sql(kind: &str, command: &str) -> Result<()> {
     {
         ensure!(
             SQLITE_READ_PRAGMAS.contains(&name.as_str()),
-            "只读连接只允许查看结构的 PRAGMA（如 table_info、index_list）"
+            reasons::readonly_pragma()
         );
         return Ok(());
     }
     let dialect = sql_dialect(kind);
     let statements = sqlparser::parser::Parser::parse_sql(dialect.as_ref(), command)
-        .map_err(|e| anyhow::anyhow!("只读连接无法解析这条 SQL，为安全起见拒绝执行：{e}"))?;
-    ensure!(!statements.is_empty(), "内容为空");
-    ensure!(statements.len() == 1, "不允许一次执行多条语句");
+        .map_err(|e| anyhow::anyhow!(reasons::readonly_unparsed(&e)))?;
+    ensure!(!statements.is_empty(), reasons::content_empty());
+    ensure!(statements.len() == 1, reasons::multiple_statements());
     let statement = &statements[0];
     let sqlite = kind == "sqlite";
     let allowed = match statement {
@@ -722,7 +713,7 @@ fn check_readonly_sql(kind: &str, command: &str) -> Result<()> {
                         o.name.value.eq_ignore_ascii_case("analyze")
                             || o.name.value.eq_ignore_ascii_case("analyse")
                     }),
-                "只读连接禁止 EXPLAIN ANALYZE（会实际执行语句）"
+                reasons::readonly_explain_analyze()
             );
             !sqlite || *describe_alias == sqlparser::ast::DescribeAlias::Explain
         }
@@ -735,7 +726,7 @@ fn check_readonly_sql(kind: &str, command: &str) -> Result<()> {
             };
             ensure!(
                 !is_eq && SQLITE_READ_PRAGMAS.contains(&pragma.as_str()),
-                "只读连接只允许查看结构的 PRAGMA（如 table_info、index_list）"
+                reasons::readonly_pragma()
             );
             true
         }
@@ -761,9 +752,9 @@ fn check_readonly_sql(kind: &str, command: &str) -> Result<()> {
         allowed,
         "{}",
         if sqlite {
-            "只读连接只允许 SELECT/WITH/EXPLAIN 和查看结构的 PRAGMA"
+            reasons::sqlite_readonly_statements()
         } else {
-            "只读连接只允许 SELECT/SHOW/DESCRIBE/EXPLAIN/WITH"
+            reasons::readonly_statements()
         }
     );
     if let std::ops::ControlFlow::Break(e) = statement.visit(&mut ReadOnlyQueries) {
@@ -771,13 +762,13 @@ fn check_readonly_sql(kind: &str, command: &str) -> Result<()> {
     }
     let tokens = sqlparser::tokenizer::Tokenizer::new(dialect.as_ref(), command)
         .tokenize()
-        .map_err(|e| anyhow::anyhow!("只读连接无法解析这条 SQL，为安全起见拒绝执行：{e}"))?;
+        .map_err(|e| anyhow::anyhow!(reasons::readonly_unparsed(&e)))?;
     for token in tokens {
         if let sqlparser::tokenizer::Token::Word(word) = token {
             let name = word.value.to_ascii_lowercase();
             ensure!(
                 !READONLY_DENIED_FUNCTIONS.contains(&name.as_str()),
-                "只读连接禁止调用 {name}"
+                reasons::readonly_function(&name)
             );
         }
     }
@@ -836,14 +827,11 @@ pub fn sudo_systemctl(conn: &Value, command: &str) -> Result<Option<Vec<String>>
         && words[0] == "sudo"
         && words[1] == "systemctl"
         && words.len() == if words[2] == SUDO_DAEMON_RELOAD { 3 } else { 4 };
-    ensure!(
-        shape_ok,
-        "sudo 只支持「sudo systemctl <操作> <单个服务>」这一种写法，不能附加选项、多个服务或其他命令"
-    );
+    ensure!(shape_ok, reasons::sudo_systemctl_shape());
     let verb = words[2].as_str();
     ensure!(
         SUDO_SYSTEMCTL_VERBS.contains(&verb),
-        "sudo systemctl 不支持 {verb} 操作"
+        reasons::sudo_systemctl_verb(verb)
     );
     let grants_verb = |grant: &Value| {
         grant["operations"]
@@ -852,7 +840,7 @@ pub fn sudo_systemctl(conn: &Value, command: &str) -> Result<Option<Vec<String>>
     };
     let granted = match words.get(3) {
         Some(unit) => {
-            ensure!(valid_unit_name(unit), "服务名称含有不支持的字符");
+            ensure!(valid_unit_name(unit), reasons::sudo_unit_name());
             let unit = canonical_unit(unit);
             grants
                 .iter()
@@ -860,11 +848,11 @@ pub fn sudo_systemctl(conn: &Value, command: &str) -> Result<Option<Vec<String>>
         }
         None => grants.iter().any(grants_verb),
     };
-    ensure!(granted, "该服务或操作不在连接的 sudo 服务白名单中");
+    ensure!(granted, reasons::sudo_service_not_granted());
     // View-only connections and tokens tightened to read-only keep inspection, never state changes.
     ensure!(
         !conn["readonly"].as_bool().unwrap_or(false) || SUDO_SYSTEMCTL_READ_VERBS.contains(&verb),
-        "只读权限下 sudo systemctl 只允许查看类操作"
+        reasons::sudo_systemctl_readonly()
     );
     Ok(Some(words[1..].to_vec()))
 }
@@ -883,23 +871,21 @@ fn sudo_stage<'a>(conn: &Value, stage: &'a str) -> Result<(bool, &'a str)> {
     else {
         return Ok((false, stage));
     };
-    ensure!(
-        sudo_allowed(conn),
-        "该连接没有开放 sudo；需要以 root 身份执行时，请告诉用户在连接里打开「允许使用 sudo」"
-    );
+    ensure!(sudo_allowed(conn), reasons::sudo_not_enabled());
     let inner = rest.trim_start();
     ensure!(
         !inner.is_empty()
             && !inner.starts_with('-')
             && inner.split_whitespace().next() != Some(SUDO),
-        "sudo 只接受「sudo <命令>」这一种写法，不能带 -u、-i、-s 等选项"
+        reasons::sudo_shape()
     );
     Ok((true, inner))
 }
 /// A restricted command is taken apart and every word is compared with every protected name, all
 /// while the gateway state is locked. Looking at things never needs a command this long, and the
 /// bound keeps that work small whatever is sent.
-const RESTRICTED_COMMAND_MAX_BYTES: usize = 16 * 1024;
+const BYTES_PER_KB: usize = 1024;
+const RESTRICTED_COMMAND_MAX_BYTES: usize = 16 * BYTES_PER_KB;
 /// Whether a shell pattern could expand to `name`. Classes are read as "any one character",
 /// which only widens the match. Like a shell, a leading `*` or `?` does not match a leading dot.
 ///
@@ -1158,14 +1144,12 @@ fn check_protected_reads(command: &str, elevated: bool) -> Result<()> {
                     continue;
                 }
                 if elevated {
-                    bail!("不允许以 root 身份读取账号密码、sudo 规则或私钥这类文件（{path}）");
+                    bail!(reasons::sudo_protected_file(&path));
                 }
                 if public_material(&path) {
                     continue;
                 }
-                bail!(
-                    "受限连接默认不允许读取私钥、密钥环、进程环境变量和设备文件（{path}）；确实需要时请用户自己登录查看"
-                );
+                bail!(reasons::restricted_protected_file(&path));
             }
         }
     }
@@ -1326,15 +1310,15 @@ pub fn sudoers_rules(
     // sudo skips files in sudoers.d whose names contain a dot.
     let file = format!("{SUDOERS_FILE_PREFIX}{}", account.replace('.', "_"));
     let mode = if restricted_allowlist(conn).1 {
-        "自定义命令"
+        "custom commands"
     } else {
-        "仅查看"
+        "view only"
     };
     let rules = format!(
-        "# Warden 为账号 {account} 生成（权限模式：{mode}）。保存为 {file}\n\
-         # 作用：这个账号经 sudo 只能运行下面列出的程序。\n\
-         # 注意：只写程序名的条目不限制参数；参数上的限制仍由 Warden 检查。\n\
-         # 注意：这份规则只增加许可。账号若还在 sudo / wheel 组或另有 ALL 规则，仍然可以运行任何命令。\n\
+        "# Generated by Warden for the account {account} (permission mode: {mode}). Save as {file}\n\
+         # Effect: through sudo, this account can run only the programs listed below.\n\
+         # Note: an entry that names only a program does not limit its arguments; Warden still checks those.\n\
+         # Note: these rules only add permissions. An account in the sudo / wheel group, or with another ALL rule, can still run any command.\n\
          Cmnd_Alias {SUDOERS_ALIAS} = \\\n    {}\n\
          {account} ALL=(root) {}{SUDOERS_ALIAS}\n",
         specs.join(", \\\n    "),
@@ -1384,7 +1368,7 @@ fn check_denied_paths(conn: &Value, command: &str) -> Result<()> {
         for path in paths.iter().filter_map(Value::as_str) {
             ensure!(
                 !within(&candidate, &normalize_remote_path(path)),
-                "命中禁止路径（辅助检测），请求已拒绝"
+                reasons::path_denied()
             );
         }
     }
@@ -1408,11 +1392,11 @@ fn check_config_paths(conn: &Value, command: &str) -> Result<()> {
             .filter(|g| within(&candidate, &normalize_remote_path(text(g, "path"))))
             .max_by_key(|g| g["access"] == CONFIG_ACCESS_READ_WRITE);
         let Some(grant) = grant else {
-            bail!("路径不在允许访问的目录中（辅助检测），请求已拒绝");
+            bail!(reasons::path_outside_allowed());
         };
         ensure!(
             view_only || grant["access"] == CONFIG_ACCESS_READ_WRITE,
-            "该目录仅允许查看类命令（辅助检测），请求已拒绝"
+            reasons::path_view_only()
         );
     }
     Ok(())
@@ -1467,7 +1451,7 @@ const REDIS_CLUSTER: &str = "CLUSTER";
 const REDIS_CLUSTER_READ: &str =
     "INFO NODES SLOTS SHARDS MYID MYSHARDID KEYSLOT COUNTKEYSINSLOT LINKS REPLICAS SLAVES";
 pub fn check(conn: &Value, command: &str) -> Result<()> {
-    ensure!(!command.trim().is_empty(), "内容为空");
+    ensure!(!command.trim().is_empty(), reasons::content_empty());
     let readonly = conn["readonly"].as_bool().unwrap_or(false);
     let kind = text(conn, "type");
     if kind == "ssh" {
@@ -1489,7 +1473,7 @@ pub fn check(conn: &Value, command: &str) -> Result<()> {
             // Writable SQL keeps the raw rule (semicolons in literals too): no sql_mode-dependent parsing.
             ensure!(
                 !command.trim_end().trim_end_matches(';').contains(';'),
-                "不允许一次执行多条语句（字符串内的分号也请使用 CHAR(59) 表示）"
+                reasons::multiple_statements_semicolon()
             );
             if kind != "mysql" && kind != "mariadb" {
                 readonly_sql(command)?;
@@ -1498,7 +1482,7 @@ pub fn check(conn: &Value, command: &str) -> Result<()> {
         if kind == "clickhouse" {
             ensure!(
                 !CLICKHOUSE_SETTINGS.is_match(&readonly_sql(command)?),
-                "ClickHouse 查询不允许覆盖输出格式、导出文件或运行设置"
+                reasons::clickhouse_settings()
             );
         }
         return Ok(());
@@ -1511,39 +1495,41 @@ pub fn check(conn: &Value, command: &str) -> Result<()> {
                 !"MONITOR SUBSCRIBE PSUBSCRIBE SSUBSCRIBE SYNC PSYNC SHUTDOWN QUIT RESET"
                     .split_whitespace()
                     .any(|x| x == name),
-                "{name} 会一直占着连接或影响服务，不允许通过 Warden 执行"
+                reasons::redis_blocking(&name)
             );
             // Topology and health are plain reads; every other CLUSTER subcommand reshapes the cluster.
             if name == REDIS_CLUSTER {
                 let sub = args.get(1).map(|s| s.to_uppercase()).unwrap_or_default();
                 ensure!(
                     REDIS_CLUSTER_READ.split_whitespace().any(|x| x == sub),
-                    "CLUSTER 只允许查看类子命令（{}），不允许 {sub}",
-                    REDIS_CLUSTER_READ.replace(' ', "、")
+                    reasons::redis_cluster_subcommand(
+                        REDIS_CLUSTER_READ
+                            .split_whitespace()
+                            .map(str::to_string)
+                            .collect::<Vec<_>>(),
+                        &sub
+                    )
                 );
                 return Ok(());
             }
             ensure!(
                 !REDIS_ADMIN_COMMANDS.split_whitespace().any(|x| x == name),
-                "Redis 管理、脚本及跨库命令不允许通过 Warden 执行：{name}"
+                reasons::redis_admin(&name)
             );
             if name == "CLIENT" {
                 let sub = args.get(1).map(|s| s.to_uppercase()).unwrap_or_default();
                 ensure!(
                     ["GETNAME", "ID", "INFO", "LIST", "TRACKINGINFO"].contains(&sub.as_str()),
-                    "不允许通过 Warden 修改 Redis 客户端或连接状态"
+                    reasons::redis_client_state()
                 );
             }
             if !readonly {
                 return Ok(());
             }
-            ensure!(
-                name != "KEYS",
-                "KEYS 在大库上会阻塞整个 Redis，请用 SCAN 0 MATCH <模式> COUNT 100"
-            );
+            ensure!(name != "KEYS", reasons::redis_keys());
             ensure!(
                 REDIS_READ.split_whitespace().any(|x| x == name),
-                "只读连接只允许查询类命令，{name} 不在其中"
+                reasons::redis_readonly_command(&name)
             );
             let sub = args.get(1).map(|s| s.to_uppercase()).unwrap_or_default();
             let subs = match name.as_str() {
@@ -1555,15 +1541,14 @@ pub fn check(conn: &Value, command: &str) -> Result<()> {
             if let Some(subs) = subs {
                 ensure!(
                     subs.split_whitespace().any(|s| s == sub),
-                    "只读连接不允许 {name} {sub}"
+                    reasons::redis_readonly_subcommand(&name, &sub)
                 );
             }
         }
         "ssh" if readonly || conn["sshPolicy"] == "allowlist" => {
             ensure!(
                 command.len() <= RESTRICTED_COMMAND_MAX_BYTES,
-                "受限连接上的命令过长（上限 {} KB），请拆成多条",
-                RESTRICTED_COMMAND_MAX_BYTES / 1024
+                reasons::restricted_command_too_long(RESTRICTED_COMMAND_MAX_BYTES / BYTES_PER_KB)
             );
             // Pipes and sequences are allowed because every stage is checked on its own:
             // `grep x | head` passes, `… | sh` or `…; tee file` fail as commands outside the list.
@@ -1579,7 +1564,7 @@ pub fn check(conn: &Value, command: &str) -> Result<()> {
         "elasticsearch" | "opensearch" => check_search(conn, command)?,
         crate::catalog::HTTP_API => check_http_api(conn, command)?,
         "ssh" => {}
-        _ => bail!("类型无效"),
+        _ => bail!(reasons::connection_type_invalid()),
     }
     Ok(())
 }
@@ -1587,52 +1572,52 @@ pub fn check(conn: &Value, command: &str) -> Result<()> {
 /// invites the same call again; this says it is a permission boundary and what to try instead.
 /// `effective` is the connection as this token sees it (after any read-only tightening).
 pub fn denial_hint(effective: &Value, content: &str) -> String {
-    const CLOSING: &str = "这是权限限制，不是命令写错：不要原样重试，可先用 check_policy 预检查。确实需要更高权限时，请告诉用户在 Warden 里调整这条连接或令牌的权限。";
+    const CLOSING: &str = "This is a permission limit, not a mistake in the command: do not retry it unchanged, and use check_policy to test a rewrite first. If more access is really needed, ask the user to adjust the permission of this connection or token in Warden.";
     let kind = text(effective, "type");
     let readonly = effective["readonly"].as_bool().unwrap_or(false);
     let specific = if kind == "ssh" {
         let restricted = readonly || effective["sshPolicy"] == "allowlist";
         if content.split_whitespace().any(|word| word == SUDO) && sudo_allowed(effective) {
-            "该连接允许 sudo，但只接受「sudo <命令>」：命令本身必须是这条连接允许的命令（见 list_connections 返回的 allowedCommands），不能带 -u、-i 等选项，也不能用它读取账号密码、sudo 规则或私钥文件。".to_string()
+            "This connection allows sudo, but only as \"sudo <command>\": the command itself must be one this connection allows (see allowedCommands from list_connections), sudo cannot take options such as -u or -i, and it cannot be used to read account passwords, sudo rules or private keys.".to_string()
         } else if content.split_whitespace().next() == Some(SUDO) {
-            "该连接没有开放通用的 sudo。如果 list_connections 返回了 sudoServices，只接受「sudo systemctl <操作> <单个服务>」且服务和操作须在其中；否则 sudo 不可用，需要 root 权限时请告诉用户在连接里打开「允许使用 sudo」。".to_string()
+            "General sudo is not enabled on this connection. If list_connections returned sudoServices, only \"sudo systemctl <action> <one service>\" is accepted, and the service and action must be listed there; otherwise sudo is unavailable, and if root is needed, ask the user to turn on \"Allow sudo\" for the connection.".to_string()
         } else if restricted && restricted_stages(content).is_err() {
-            "该连接的命令受限：引号外不能用重定向、后台 &、$()、反引号、括号和反斜杠。正则这类带特殊字符的参数请整个放进单引号（如 grep -E '^\\s*(a|b)$' 文件），参数里本身有双引号时也用单引号包住；! 后面只能跟空格或 =。可以用管道、;、&& 和 || 串联，但每一段都必须是允许的命令。".to_string()
+            "Commands on this connection are restricted: outside quotes there can be no redirection, background &, $(), backticks, parentheses or backslashes. Put arguments with special characters, such as regular expressions, entirely in single quotes (for example grep -E '^\\s*(a|b)$' file), and do the same when the argument itself contains double quotes; ! may only be followed by a space or =. Pipes, ;, && and || can chain commands, but every stage must be an allowed command.".to_string()
         } else if restricted {
             format!(
-                "该连接只允许{}（见 list_connections 返回的 allowedCommands），部分命令还限制了参数。换一条允许的命令或去掉被拒的参数来达到同样目的。",
+                "This connection allows only {} (see allowedCommands from list_connections), and some commands are also limited in their arguments. Reach the same goal with an allowed command, or drop the refused argument.",
                 if readonly {
-                    "查看类命令"
+                    "view commands"
                 } else {
-                    "名单内的命令"
+                    "the commands on its allowlist"
                 }
             )
         } else {
-            "该连接配置了路径限制或 sudo 限制（见 list_connections 返回的 deniedPaths / allowedPaths / sudoServices）。换用允许范围内的路径或写法。".to_string()
+            "This connection has path or sudo restrictions (see deniedPaths / allowedPaths / sudoServices from list_connections). Use a path or form that is within them.".to_string()
         }
     } else if crate::catalog::sql(kind) && crate::sql_rules::check(effective, content).is_err() {
-        "该连接设置了表或列的访问限制（见 list_connections 返回的 deniedTables / deniedColumns）。被禁的表不能出现在语句里；被禁的列不能在涉及该表的语句里出现，其余列照常查询。需要整行时可以在最外层用 SELECT *，被禁的列会返回 ******；子查询、CTE、UNION 里请列出具体列名。".to_string()
+        "This connection restricts access to some tables or columns (see deniedTables / deniedColumns from list_connections). A denied table must not appear in the statement; a denied column must not appear in statements that involve its table, and other columns can be queried as usual. For whole rows, use SELECT * in the outermost query, where denied columns come back as ******; in subqueries, CTEs and UNIONs list the columns by name.".to_string()
     } else if crate::catalog::sql(kind) {
         if readonly {
-            "该连接对你是只读的：只能执行 SELECT / SHOW / DESCRIBE / EXPLAIN 这类查询，且一次一条语句。写入、DDL 和多语句不会放行；如果目标只是查看数据，请改写成查询。".to_string()
+            "This connection is read-only for you: only queries such as SELECT / SHOW / DESCRIBE / EXPLAIN run, one statement at a time. Writes, DDL and multiple statements are not let through; if the goal is only to look at data, rewrite it as a query.".to_string()
         } else {
-            "该连接一次只执行一条语句，且不允许导出文件等越界写法。请拆成单条语句分别执行。"
+            "This connection runs one statement at a time and does not allow forms that reach outside it, such as exporting to a file. Split the work into single statements."
                 .to_string()
         }
     } else if kind == "redis" {
         if readonly {
-            "该连接对你是只读的：只能用 GET、SCAN、HGETALL、TTL 这类读命令（KEYS 请改用 SCAN）。"
+            "This connection is read-only for you: only read commands such as GET, SCAN, HGETALL and TTL run (use SCAN instead of KEYS)."
                 .to_string()
         } else {
-            "Redis 的管理、脚本、跨库和阻塞类命令不通过 Warden 执行，请改用普通的数据读写命令。"
+            "Redis administration, scripting, cross-database and blocking commands are not run through Warden; use ordinary data read and write commands instead."
                 .to_string()
         }
     } else if readonly {
-        "该连接对你是只读的：只能执行读取类操作。".to_string()
+        "This connection is read-only for you: only read operations run.".to_string()
     } else {
-        "该操作超出了这条连接允许的范围。".to_string()
+        "This operation is outside what this connection allows.".to_string()
     };
-    format!("{specific}{CLOSING}")
+    format!("{specific} {CLOSING}")
 }
 /// One command of a restricted line, with the operator that ties it to the one before it.
 pub struct Stage {
@@ -1651,7 +1636,7 @@ const HISTORY_LITERAL_BEFORE: [char; 4] = [' ', '\t', '=', '('];
 /// The writing rules of restricted connections, told to the AI with the connection list. Learning
 /// them from a refusal costs a call in every new conversation; the wording follows
 /// `restricted_stages`, and a test keeps its examples passing.
-pub const RESTRICTED_SYNTAX: &str = "可以用 |、;、&&、|| 串联，每一段都须是 allowedCommands 里的命令。带特殊字符的参数（如正则）整个放进单引号，例如 grep -E '^\\s*(a|b)$' 文件。引号外不能用重定向（包括 2>/dev/null 和 2>&1）、后台 &、$()、反引号、括号、反斜杠和 #；双引号里不能用 \\\"、反引号和会展开的 $；! 后面只能跟空格或 =。";
+pub const RESTRICTED_SYNTAX: &str = "Commands can be chained with |, ;, && and ||, and every stage must be a command in allowedCommands. Put an argument with special characters (such as a regular expression) entirely in single quotes, for example grep -E '^\\s*(a|b)$' file. Outside quotes there can be no redirection (including 2>/dev/null and 2>&1), background &, $(), backticks, parentheses, backslashes or #; inside double quotes there can be no \\\", backticks or $ that would expand; ! may only be followed by a space or =.";
 /// Reads a restricted command line and splits it into the commands a shell would run in turn.
 ///
 /// Quoted text reaches the program as written and runs nothing, so punctuation is free there;
@@ -1661,8 +1646,10 @@ pub const RESTRICTED_SYNTAX: &str = "可以用 |、;、&&、|| 串联，每一�
 /// and a single-quoted string ending in a backslash (fish does not end it).
 /// Outside quotes a backslash stays refused too: `--out\put` would reach the program as `--output`.
 pub fn restricted_stages(command: &str) -> Result<Vec<Stage>> {
-    const UNCLOSED: &str = "引号没有闭合";
-    ensure!(!command.contains(['\r', '\n']), "受限命令必须写在一行里");
+    ensure!(
+        !command.contains(['\r', '\n']),
+        reasons::restricted_multiline()
+    );
     let chars: Vec<char> = command.chars().collect();
     // csh and tcsh rewrite the line at `!` before they look at quotes, so quoting does not
     // contain it: `'q' !#:1:s/q/x' ; cmd ; 'y/` runs `cmd`. They leave `!` alone only before a
@@ -1672,7 +1659,7 @@ pub fn restricted_stages(command: &str) -> Result<Vec<Stage>> {
             chars
                 .get(at + 1)
                 .is_none_or(|next| HISTORY_LITERAL_BEFORE.contains(next)),
-            "受限命令里的 ! 后面只能是空格、= 或 (（csh 会把其他写法当作历史替换，引号也拦不住）"
+            reasons::restricted_history()
         );
     }
     let mut stages = vec![Stage {
@@ -1689,10 +1676,10 @@ pub fn restricted_stages(command: &str) -> Result<Vec<Stage>> {
                 while chars.get(i).is_some_and(|c| *c != '\'') {
                     i += 1;
                 }
-                ensure!(i < chars.len(), UNCLOSED);
+                ensure!(i < chars.len(), reasons::quote_unclosed());
                 ensure!(
                     i == start + 1 || chars[i - 1] != '\\',
-                    "单引号里的内容不能以反斜杠结尾（不同的 shell 对它的理解不一致）"
+                    reasons::restricted_single_quote_backslash()
                 );
                 i += 1;
             }
@@ -1700,15 +1687,15 @@ pub fn restricted_stages(command: &str) -> Result<Vec<Stage>> {
                 i += 1;
                 loop {
                     match chars.get(i) {
-                        None => bail!(UNCLOSED),
+                        None => bail!(reasons::quote_unclosed()),
                         Some('"') => break,
-                        Some('`') => bail!("受限命令不允许反引号（子命令）"),
+                        Some('`') => bail!(reasons::restricted_backtick()),
                         // csh has no `\"`: it ends the string there, and a `#` further on hides
                         // the quote that would otherwise be left unbalanced. Every shell must
                         // agree on where a string ends, so the spelling is refused.
-                        Some('\\') if chars.get(i + 1) == Some(&'"') => bail!(
-                            "双引号里不能用 \\\" 转义引号（csh 不这样读），请改用单引号包住整个参数"
-                        ),
+                        Some('\\') if chars.get(i + 1) == Some(&'"') => {
+                            bail!(reasons::restricted_escaped_quote())
+                        }
                         // An escaped backslash is two characters that end no string anywhere.
                         Some('\\') if chars.get(i + 1) == Some(&'\\') => i += 1,
                         Some('\\') => {}
@@ -1716,7 +1703,7 @@ pub fn restricted_stages(command: &str) -> Result<Vec<Stage>> {
                             chars
                                 .get(i + 1)
                                 .is_some_and(|next| LITERAL_DOLLAR_BEFORE.contains(next)),
-                            "双引号里的 $ 只能用在正则结尾；其他写法请改用单引号（单引号里的 $ 不会被展开）"
+                            reasons::restricted_dollar()
                         ),
                         Some(_) => {}
                     }
@@ -1740,9 +1727,7 @@ pub fn restricted_stages(command: &str) -> Result<Vec<Stage>> {
                 joiner = Some(";");
                 i += 1;
             }
-            c if UNQUOTED_DENIED.contains(c) => bail!(
-                "受限命令在引号外不允许重定向、后台 &、$、反引号、括号、反斜杠和 #；正则等带特殊字符的参数请放进单引号（管道、;、&&、|| 可以用，每一段都须在允许范围内）"
-            ),
+            c if UNQUOTED_DENIED.contains(c) => bail!(reasons::restricted_unquoted()),
             _ => i += 1,
         }
         match joiner {
@@ -1755,7 +1740,7 @@ pub fn restricted_stages(command: &str) -> Result<Vec<Stage>> {
     }
     ensure!(
         stages.iter().all(|stage| !stage.text.trim().is_empty()),
-        "管道和 ;、&&、|| 两边都必须是一条完整命令"
+        reasons::restricted_empty_stage()
     );
     Ok(stages)
 }
@@ -1850,10 +1835,9 @@ fn check_restricted_stage(conn: &Value, command: &str) -> Result<()> {
         !want.is_empty() && tokens.starts_with(&want)
     });
     let Some(entry) = matched else {
-        bail!(
-            "命令 {} 不在连接的允许名单中",
+        bail!(reasons::command_not_allowed(
             tokens.first().copied().unwrap_or_default()
-        );
+        ));
     };
     if !custom {
         check_default_view_args(entry, &tokens)?;
@@ -1867,20 +1851,17 @@ fn mongo_collection_allowed(name: &str) -> bool {
 }
 fn check_mongo(conn: &Value, command: &str) -> Result<()> {
     let input: Value = serde_json::from_str(command)?;
-    ensure!(input.is_object(), "MongoDB 操作必须是 JSON 对象");
+    ensure!(input.is_object(), reasons::mongo_not_object());
     let operation = text(&input, "operation");
     let read = ["ping", "listCollections", "find", "aggregate", "count"].contains(&operation);
     ensure!(
         read || ["insertOne", "updateMany", "deleteMany"].contains(&operation),
-        "不支持的 MongoDB 操作"
+        reasons::mongo_unsupported()
     );
-    ensure!(
-        conn["readonly"] != true || read,
-        "只读 MongoDB 连接禁止写入"
-    );
+    ensure!(conn["readonly"] != true || read, reasons::mongo_readonly());
     if !["ping", "listCollections"].contains(&operation) {
         let name = text(&input, "collection");
-        ensure!(mongo_collection_allowed(name), "集合名无效或为系统集合");
+        ensure!(mongo_collection_allowed(name), reasons::mongo_collection());
     }
     fn safe(value: &Value) -> bool {
         match value {
@@ -1904,12 +1885,9 @@ fn check_mongo(conn: &Value, command: &str) -> Result<()> {
             _ => true,
         }
     }
-    ensure!(
-        safe(&input),
-        "MongoDB 操作禁止系统集合、无效聚合来源、写出聚合和服务端 JavaScript"
-    );
+    ensure!(safe(&input), reasons::mongo_unsafe());
     if operation == "aggregate" {
-        ensure!(input["pipeline"].is_array(), "pipeline 必须是数组");
+        ensure!(input["pipeline"].is_array(), reasons::mongo_pipeline());
     }
     Ok(())
 }
@@ -1960,38 +1938,36 @@ fn under_http_prefix(path: &str, prefix: &str) -> bool {
 /// A generic HTTP request: the caller chooses method, path, query, body and a few harmless
 /// headers. The host, the scheme and the credential come from the connection and nowhere else.
 fn check_http_api(conn: &Value, command: &str) -> Result<()> {
-    let input: Value = serde_json::from_str(command).map_err(|_| {
-        anyhow::anyhow!(
-            "请求需要是 JSON 字符串，如 {{\"method\":\"GET\",\"path\":\"/api/v1/status\"}}"
-        )
-    })?;
-    ensure!(input.is_object(), "请求需要是 JSON 对象");
+    let input: Value = serde_json::from_str(command)
+        .map_err(|_| anyhow::anyhow!(reasons::http_request_not_json()))?;
+    ensure!(input.is_object(), reasons::http_request_not_object());
     for key in input.as_object().into_iter().flatten().map(|(key, _)| key) {
         ensure!(
             ["method", "path", "query", "body", "headers"].contains(&key.as_str()),
-            "请求里不认识的字段：{key}（可用 method、path、query、body、headers）"
+            reasons::http_unknown_field(key)
         );
     }
     let method = text(&input, "method");
     ensure!(
         HTTP_API_METHODS.contains(&method),
-        "不支持的 HTTP 方法（可用 {}）",
-        HTTP_API_METHODS.join("、")
+        reasons::http_method(
+            HTTP_API_METHODS
+                .iter()
+                .map(|method| method.to_string())
+                .collect::<Vec<_>>()
+        )
     );
     let path = text(&input, "path");
-    ensure!(
-        http_api_path_ok(path),
-        "path 需要是以 / 开头的路径：不能带主机名、查询参数（放进 query）、% 转义或 .. "
-    );
+    ensure!(http_api_path_ok(path), reasons::http_path());
     match &input["query"] {
         Value::Null => {}
         Value::Object(pairs) => ensure!(
             pairs
                 .values()
                 .all(|v| v.is_string() || v.is_number() || v.is_boolean()),
-            "query 的值只能是字符串、数字或布尔"
+            reasons::http_query_value()
         ),
-        _ => bail!("query 需要是对象，如 {{\"limit\":10}}"),
+        _ => bail!(reasons::http_query_shape()),
     }
     match &input["headers"] {
         Value::Null => {}
@@ -1999,22 +1975,22 @@ fn check_http_api(conn: &Value, command: &str) -> Result<()> {
             for (name, value) in pairs {
                 ensure!(
                     HTTP_API_CALLER_HEADERS.contains(&name.to_ascii_lowercase().as_str()),
-                    "不能设置请求头 {name}：只能设置 Accept、Content-Type、Accept-Language，鉴权头由 Warden 添加"
+                    reasons::http_header_forbidden(name)
                 );
                 ensure!(
                     value.as_str().is_some_and(|v| !v.contains(['\r', '\n'])),
-                    "请求头的值需要是不含换行的字符串"
+                    reasons::http_header_value()
                 );
             }
         }
-        _ => bail!("headers 需要是对象"),
+        _ => bail!(reasons::http_headers_shape()),
     }
     if conn["readonly"] == true {
         ensure!(
             HTTP_API_READ_METHODS.contains(&method),
-            "只读连接只允许 GET 和 HEAD 请求"
+            reasons::http_readonly_method()
         );
-        ensure!(input["body"].is_null(), "只读连接的请求不能带请求体");
+        ensure!(input["body"].is_null(), reasons::http_readonly_body());
     }
     if let Some(prefixes) = conn["httpPaths"].as_array().filter(|list| !list.is_empty()) {
         ensure!(
@@ -2022,7 +1998,7 @@ fn check_http_api(conn: &Value, command: &str) -> Result<()> {
                 .iter()
                 .filter_map(Value::as_str)
                 .any(|prefix| under_http_prefix(path, prefix)),
-            "这条连接只允许访问指定的路径（见 list_connections 的 allowedPaths），{path} 不在其中"
+            reasons::http_path_not_allowed(path)
         );
     }
     Ok(())
@@ -2035,11 +2011,11 @@ fn check_search(conn: &Value, command: &str) -> Result<()> {
     let path = text(&input, "path");
     ensure!(
         ["GET", "POST", "PUT", "DELETE", "HEAD"].contains(&method),
-        "不支持的 HTTP 方法"
+        reasons::search_method()
     );
     ensure!(
         path.starts_with('/') && !path.starts_with("//") && literal_path(path),
-        "仅允许服务内的绝对路径，不允许 URL、转义路径或查询参数"
+        reasons::search_path()
     );
     if conn["readonly"] == true {
         let tail = path.rsplit('/').next().unwrap_or("");
@@ -2062,19 +2038,16 @@ fn check_search(conn: &Value, command: &str) -> Result<()> {
                 || path == "/_cat/indices"
                 || ["_mapping", "_settings", "_stats"].contains(&tail)
                 || path.contains("/_doc/"));
-        ensure!(
-            query || metadata,
-            "只读搜索连接仅允许查询、文档读取和指定元数据接口"
-        );
+        ensure!(query || metadata, reasons::search_readonly());
         ensure!(
             !path.contains("/_doc/") || path.split('/').count() == 4,
-            "文档读取路径无效"
+            reasons::search_document_path()
         );
     }
     if let Some(size) = input["body"].get("size") {
         ensure!(
             size.as_u64().is_some_and(|n| n <= 2000),
-            "搜索 size 不得超过 2000"
+            reasons::search_size()
         );
     }
     Ok(())
@@ -2785,12 +2758,8 @@ fn check_default_view_args(entry: &str, tokens: &[&str]) -> Result<()> {
     };
     let skip = entry.split_whitespace().count();
     let args = &tokens[skip..];
-    let deny = |token: &str| -> Result<()> {
-        bail!("默认查看模式不允许 {entry} 带 {token}（可能修改系统）；需要时请改为自定义名单")
-    };
-    let unknown = |token: &str| -> Result<()> {
-        bail!("默认查看模式只放行 {entry} 的常用查看参数，{token} 不在其中；需要时请改为自定义名单")
-    };
+    let deny = |token: &str| -> Result<()> { bail!(reasons::view_flag_modifies(entry, token)) };
+    let unknown = |token: &str| -> Result<()> { bail!(reasons::view_flag_unknown(entry, token)) };
     // Walk the options once, remembering which tokens are values of value-taking options.
     let mut positional: Vec<&str> = Vec::new();
     let mut consume_next = false;
@@ -2883,9 +2852,7 @@ fn check_default_view_args(entry: &str, tokens: &[&str]) -> Result<()> {
             .iter()
             .find(|t| !t.starts_with('+') && t.contains(GLOB_CHARS))
     {
-        bail!(
-            "默认查看模式不允许 {entry} 的参数带通配符（{pattern} 可能展开成多个文件）；请写出具体的文件名"
-        )
+        bail!(reasons::view_glob(entry, pattern))
     }
     match rule.positional {
         Positional::Any => {}
@@ -2919,24 +2886,20 @@ fn check_default_view_args(entry: &str, tokens: &[&str]) -> Result<()> {
             ensure!(
                 long_options.iter().any(|name| name == "--property")
                     || short_options.contains(['p', 'P']),
-                "默认查看模式下 {entry} 必须用 -p 指定要看的属性（完整输出里有单元的环境变量，常含密码）"
+                reasons::view_property_required(entry)
             );
             if let Some(word) = args.iter().find(|t| t.contains(UNIT_ENVIRONMENT)) {
-                bail!("默认查看模式不允许 {entry} 读取 {word}（单元的环境变量常含密码）")
+                bail!(reasons::view_unit_environment(entry, word))
             }
         }
         Positional::GitNoSignatureFormat => {
             if let Some(format) = args.iter().find(|t| t.contains(GIT_SIGNATURE_PLACEHOLDER)) {
-                bail!(
-                    "默认查看模式不允许 {entry} 的格式里带 %G 开头的签名占位符（{format} 会运行 gpg）"
-                )
+                bail!(reasons::view_git_signature(entry, format))
             }
         }
         Positional::PsNoEnvironment => {
             if let Some(word) = ps_environment_word(args) {
-                bail!(
-                    "默认查看模式不允许 ps 这样带 {word}：其中的 e 会被读成“显示进程的环境变量”（里面常有密码）。列出全部进程请只用 ps -ef、ps -eo 列名 或 ps aux，不要和别的写法混用"
-                );
+                bail!(reasons::view_ps_environment(word));
             }
         }
         Positional::NoClockValue => {
@@ -3076,15 +3039,12 @@ pub fn jumps(conn: &Value, connections: &[Value]) -> Result<Vec<Value>> {
     let mut result = Vec::new();
     let mut current = conn;
     while !text(current, "via").is_empty() {
-        ensure!(
-            result.len() < MAX_JUMP_DEPTH,
-            "跳板机嵌套超过 3 层（可能是循环引用）"
-        );
+        ensure!(result.len() < MAX_JUMP_DEPTH, reasons::jump_too_deep());
         let jump = connections
             .iter()
             .find(|c| c["id"] == current["via"])
-            .ok_or_else(|| anyhow::anyhow!("跳板机不存在"))?;
-        ensure!(text(jump, "type") == "ssh", "跳板机必须是 Linux（SSH）连接");
+            .ok_or_else(|| anyhow::anyhow!(reasons::jump_missing()))?;
+        ensure!(text(jump, "type") == "ssh", reasons::jump_not_ssh());
         result.push(jump.clone());
         current = jump;
     }
@@ -3203,7 +3163,7 @@ mod tests {
     fn the_syntax_told_to_the_ai_matches_the_rules() {
         let c = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly"});
         // The example it gives must run, and each thing it says is refused must be refused.
-        assert!(RESTRICTED_SYNTAX.contains(r"grep -E '^\s*(a|b)$' 文件"));
+        assert!(RESTRICTED_SYNTAX.contains(r"grep -E '^\s*(a|b)$' file"));
         assert!(
             check(
                 &c,
@@ -3878,15 +3838,15 @@ mod tests {
         let view = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly"});
         let chained = denial_hint(&view, "ps | grep java; ls /proc/$(pgrep java)");
         assert!(
-            chained.contains("单引号") && chained.contains("管道"),
+            chained.contains("single quotes") && chained.contains("Pipes"),
             "{chained}"
         );
-        assert!(denial_hint(&view, "rm -rf /tmp/x").contains("查看类命令"));
+        assert!(denial_hint(&view, "rm -rf /tmp/x").contains("view commands"));
         let custom = json!({"type":"ssh","readonly":false,"sshPolicy":"allowlist"});
-        assert!(denial_hint(&custom, "apt install x").contains("名单内的命令"));
+        assert!(denial_hint(&custom, "apt install x").contains("allowlist"));
         assert!(denial_hint(&view, "sudo cat /etc/shadow").contains("sudo systemctl"));
         let db = json!({"type":"mysql","readonly":true});
-        assert!(denial_hint(&db, "DELETE FROM t").contains("只读"));
+        assert!(denial_hint(&db, "DELETE FROM t").contains("read-only"));
         let redis = json!({"type":"redis","readonly":true});
         assert!(denial_hint(&redis, "KEYS *").contains("SCAN"));
         for hint in [
@@ -3895,7 +3855,7 @@ mod tests {
             denial_hint(&json!({"type":"mongodb","readonly":true}), "{}"),
         ] {
             assert!(
-                hint.contains("不要原样重试") && hint.contains("check_policy"),
+                hint.contains("do not retry it unchanged") && hint.contains("check_policy"),
                 "{hint}"
             );
         }
@@ -4488,8 +4448,12 @@ mod readonly_sql_parser {
             rejects(kind, "SELECT 'a\\'; DELETE FROM t; -- '");
             rejects(kind, "SELECT 'unterminated");
             rejects(kind, "SELECT 1 /* unterminated");
-            let err = check(&ro(kind), "SELECT (1 +").unwrap_err().to_string();
-            assert!(err.contains("无法解析"), "{kind}: {err}");
+            let err = check(&ro(kind), "SELECT (1 +").unwrap_err();
+            assert_eq!(
+                reasons::of(&err).map(|r| r.code),
+                Some("readonly_unparsed"),
+                "{kind}: {err}"
+            );
         }
         for kind in MYSQL {
             accepts(kind, "SELECT `a;b` FROM `my;table`");
@@ -4949,6 +4913,8 @@ mod exposure_tests {
 mod default_view_args_tests {
     use super::*;
     use serde_json::json;
+    /// Every refusal that comes from the default view argument rules shares this prefix.
+    const VIEW_CODE_PREFIX: &str = "view_";
     fn conn() -> Value {
         json!({"type":"ssh","readonly":true})
     }
@@ -4991,15 +4957,15 @@ mod default_view_args_tests {
             "date -I 010112002030",
             "git branch --abbrev feature",
         ] {
-            let err = check(&conn(), cmd).unwrap_err().to_string();
-            assert!(err.contains("默认查看模式"), "{cmd}: {err}");
+            let err = check(&conn(), cmd).unwrap_err();
+            let code = reasons::of(&err).map(|r| r.code).unwrap_or_default();
+            assert!(code.starts_with(VIEW_CODE_PREFIX), "{cmd}: {err}");
         }
         // Backslashes are refused outright before any argument rule runs.
-        assert!(
-            check(&conn(), "git diff --out\\put=/tmp/x")
-                .unwrap_err()
-                .to_string()
-                .contains("反斜杠")
+        let backslash = check(&conn(), "git diff --out\\put=/tmp/x").unwrap_err();
+        assert_eq!(
+            reasons::of(&backslash).map(|r| r.code),
+            Some("restricted_unquoted")
         );
     }
     #[test]

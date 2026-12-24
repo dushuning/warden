@@ -63,7 +63,19 @@ const ADDED_COLUMNS: &[(&str, &str)] = &[
     // The connection's environment label at the time of the access: later relabelling must not
     // rewrite what an old record says it touched.
     ("environment", "environment TEXT"),
+    // Why the access ended the way it did, as a code and its values. `message` keeps the English
+    // sentence; the interface renders these two in the user's language. Rows written before
+    // these columns exist have only `message`, in the language of the time.
+    ("reason", "reason TEXT"),
+    ("params", "params TEXT"),
 ];
+/// Reason parameters are kept as JSON text; a reason without parameters stores nothing.
+fn stored_params(e: &Value) -> Option<String> {
+    e["params"]
+        .as_object()
+        .filter(|params| !params.is_empty())
+        .map(|params| Value::Object(params.clone()).to_string())
+}
 pub struct Audit {
     db: Mutex<Connection>,
     path: PathBuf,
@@ -190,7 +202,7 @@ impl Audit {
         let tx = db.unchecked_transaction()?;
         let rev = next_rev(&tx)?;
         tx.execute(
-            "UPDATE audit SET status = ?, rows = ?, duration_ms = ?, message = ?, rev = ?, rows_kind = coalesce(?, rows_kind), approved_at = coalesce(approved_at, ?), outcome = ? WHERE id = ?",
+            "UPDATE audit SET status = ?, rows = ?, duration_ms = ?, message = ?, rev = ?, rows_kind = coalesce(?, rows_kind), approved_at = coalesce(approved_at, ?), outcome = ?, reason = ?, params = ? WHERE id = ?",
             params![
                 crate::text(e, "status"),
                 e["rows"].as_i64(),
@@ -200,6 +212,8 @@ impl Audit {
                 e["rowsKind"].as_str(),
                 e["approvedAt"].as_str(),
                 e["outcome"].as_str(),
+                e["reason"].as_str(),
+                stored_params(e),
                 id
             ],
         )?;
@@ -226,7 +240,7 @@ impl Audit {
         let tx = db.unchecked_transaction()?;
         let (task_id, task_title) = resolve_task(&tx, e["tokenId"].as_str(), task_id, task_title)?;
         let rev = next_rev(&tx)?;
-        tx.execute("INSERT INTO audit(ts,client,via,connection,conn_type,action,content,status,rows,duration_ms,message,token_id,task_id,task_title,rev,operation,rows_kind,outcome,environment) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![crate::now(),s("client"),s("via"),s("connection"),s("connType"),s("action"),content,status,e["rows"].as_i64(),e["durationMs"].as_i64(),message,e["tokenId"].as_str(),task_id,task_title,rev,operation,rows_kind,e["outcome"].as_str(),e["environment"].as_str()])?;
+        tx.execute("INSERT INTO audit(ts,client,via,connection,conn_type,action,content,status,rows,duration_ms,message,token_id,task_id,task_title,rev,operation,rows_kind,outcome,environment,reason,params) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![crate::now(),s("client"),s("via"),s("connection"),s("connType"),s("action"),content,status,e["rows"].as_i64(),e["durationMs"].as_i64(),message,e["tokenId"].as_str(),task_id,task_title,rev,operation,rows_kind,e["outcome"].as_str(),e["environment"].as_str(),e["reason"].as_str(),stored_params(e)])?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(id)
@@ -621,7 +635,7 @@ fn selection(
 }
 fn row_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(
-        json!({"id":r.get::<_,i64>(0)?,"ts":r.get::<_,String>(1)?,"client":r.get::<_,String>(2)?,"via":r.get::<_,String>(3)?,"connection":r.get::<_,String>(4)?,"conn_type":r.get::<_,String>(5)?,"action":r.get::<_,String>(6)?,"connectionActivity":crate::catalog::is_connection_activity(&r.get::<_,String>(6)?),"content":r.get::<_,String>(7)?,"status":r.get::<_,String>(8)?,"rows":r.get::<_,Option<i64>>(9)?,"duration_ms":r.get::<_,Option<i64>>(10)?,"message":r.get::<_,Option<String>>(11)?,"tokenId":r.get::<_,Option<String>>("token_id")?,"taskId":r.get::<_,Option<String>>("task_id")?,"taskTitle":r.get::<_,Option<String>>("task_title")?,"rev":r.get::<_,Option<i64>>("rev")?,"operation":r.get::<_,Option<String>>("operation")?,"rows_kind":r.get::<_,Option<String>>("rows_kind")?,"approvedAt":r.get::<_,Option<String>>("approved_at")?,"outcome":r.get::<_,Option<String>>("outcome")?,"environment":r.get::<_,Option<String>>("environment")?}),
+        json!({"id":r.get::<_,i64>(0)?,"ts":r.get::<_,String>(1)?,"client":r.get::<_,String>(2)?,"via":r.get::<_,String>(3)?,"connection":r.get::<_,String>(4)?,"conn_type":r.get::<_,String>(5)?,"action":r.get::<_,String>(6)?,"connectionActivity":crate::catalog::is_connection_activity(&r.get::<_,String>(6)?),"content":r.get::<_,String>(7)?,"status":r.get::<_,String>(8)?,"rows":r.get::<_,Option<i64>>(9)?,"duration_ms":r.get::<_,Option<i64>>(10)?,"message":r.get::<_,Option<String>>(11)?,"tokenId":r.get::<_,Option<String>>("token_id")?,"taskId":r.get::<_,Option<String>>("task_id")?,"taskTitle":r.get::<_,Option<String>>("task_title")?,"rev":r.get::<_,Option<i64>>("rev")?,"operation":r.get::<_,Option<String>>("operation")?,"rows_kind":r.get::<_,Option<String>>("rows_kind")?,"approvedAt":r.get::<_,Option<String>>("approved_at")?,"outcome":r.get::<_,Option<String>>("outcome")?,"environment":r.get::<_,Option<String>>("environment")?,"reason":r.get::<_,Option<String>>("reason")?,"params":r.get::<_,Option<String>>("params")?.and_then(|text| serde_json::from_str::<Value>(&text).ok())}),
     )
 }
 fn query_on(db: &Connection, args: &std::collections::HashMap<String, String>) -> Result<Value> {
@@ -726,7 +740,7 @@ mod tests {
     // 内存数据库验证完整查询和分页，避免 UI 只搜索当前页而漏掉旧记录。
     fn fixture() -> Connection {
         let audit = Connection::open_in_memory().unwrap();
-        audit.execute_batch("CREATE TABLE audit(id INTEGER PRIMARY KEY,ts TEXT,client TEXT,via TEXT,connection TEXT,conn_type TEXT,action TEXT,content TEXT,status TEXT,rows INTEGER,duration_ms INTEGER,message TEXT,token_id TEXT,task_id TEXT,task_title TEXT,rev INTEGER,operation TEXT,rows_kind TEXT,approved_at TEXT,outcome TEXT,environment TEXT);").unwrap();
+        audit.execute_batch("CREATE TABLE audit(id INTEGER PRIMARY KEY,ts TEXT,client TEXT,via TEXT,connection TEXT,conn_type TEXT,action TEXT,content TEXT,status TEXT,rows INTEGER,duration_ms INTEGER,message TEXT,token_id TEXT,task_id TEXT,task_title TEXT,rev INTEGER,operation TEXT,rows_kind TEXT,approved_at TEXT,outcome TEXT,environment TEXT,reason TEXT,params TEXT);").unwrap();
         for (id, ts, content, message) in [
             (1, "2026-11-05T08:00:00.000Z", "SELECT 100%_done", ""),
             (
@@ -789,6 +803,31 @@ mod tests {
             audit.denied_summary(3).unwrap(),
             json!({"latest":5,"count":1})
         );
+        drop(audit);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_reason_is_stored_with_its_values_and_read_back() {
+        let dir =
+            std::env::temp_dir().join(format!("warden-audit-reason-{}", crate::random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audit = Audit::open(&dir).unwrap();
+        audit
+            .record(&json!({"client":"AI","via":"mcp","connection":"box","connType":"ssh","action":"exec","content":"rm x","status":"denied","message":"The command rm is not in the allowlist of this connection","reason":"command_not_allowed","params":{"command":"rm"}}))
+            .unwrap();
+        let pending = audit
+            .begin(&json!({"client":"AI","via":"mcp","connection":"db","connType":"mysql","action":"query","content":"SELECT 1"}))
+            .unwrap();
+        audit
+            .finish(pending, &json!({"status":"ok","params":{}}))
+            .unwrap();
+        let page = audit.query(&HashMap::new()).unwrap();
+        let denied = &page["items"][1];
+        assert_eq!(denied["reason"], "command_not_allowed");
+        assert_eq!(denied["params"]["command"], "rm");
+        let finished = &page["items"][0];
+        assert!(finished["reason"].is_null() && finished["params"].is_null());
         drop(audit);
         std::fs::remove_dir_all(dir).unwrap();
     }
