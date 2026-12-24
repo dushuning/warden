@@ -1,9 +1,10 @@
 //! Each operation owns short-lived sockets and tunnels; credentials are never retained in a pool.
+use crate::reasons;
 use crate::{
     platform::{Adapter, PrivateStream},
     policy, text,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use mysql::{OptsBuilder, prelude::Queryable};
 use serde_json::{Value, json};
 use ssh2::Session;
@@ -54,7 +55,7 @@ pub(crate) fn port(c: &Value) -> Result<u16> {
         .unwrap_or(fallback as u64);
     ensure!(
         value > 0 && value <= u16::MAX as u64,
-        "端口必须在 1–65535 之间"
+        reasons::port_out_of_range()
     );
     Ok(value as u16)
 }
@@ -76,11 +77,10 @@ fn tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
             Err(e) => last = Some(e),
         }
     }
-    bail!(
-        "连接 {host}:{port} 失败：{}",
-        last.map(|e| e.to_string())
-            .unwrap_or_else(|| "地址不存在".into())
-    )
+    match last {
+        Some(error) => bail!(reasons::connect_failed(host, port, &error)),
+        None => bail!(reasons::address_not_found(host, port)),
+    }
 }
 /// Error texts from std, mysql, reqwest, tokio-postgres and mongodb that mean the packets never reached a host.
 /// "Connection refused" is deliberately absent: it proves the host was reached.
@@ -113,7 +113,6 @@ const INTRANET_SUFFIXES: &[&str] = &[
     ".home",
     ".localdomain",
 ];
-const VPN_HINT: &str = "请确认 VPN 已连接";
 /// RFC 1918, CGNAT 100.64/10 (Tailscale-style VPNs), link-local and IPv6 ULA ranges, or a dot-less / intranet-suffixed name.
 fn intranet_host(host: &str) -> bool {
     let host = host.trim().trim_start_matches('[').trim_end_matches(']');
@@ -142,7 +141,7 @@ fn entry_host(c: &Value, all: &[Value]) -> String {
 }
 /// Home-office users most often fail because the VPN is down. Naming that cause lets the AI
 /// relay it to the user instead of retrying or blaming credentials. SQLite never touches the network.
-pub fn network_hint(c: &Value, all: &[Value], detail: &str) -> Option<String> {
+fn network_cause(c: &Value, all: &[Value], detail: &str) -> Option<reasons::Reason> {
     if text(c, "type") == "sqlite" {
         return None;
     }
@@ -150,25 +149,29 @@ pub fn network_hint(c: &Value, all: &[Value], detail: &str) -> Option<String> {
     let lower = detail.to_ascii_lowercase();
     let unreachable = UNREACHABLE_MARKERS.iter().any(|m| lower.contains(m));
     let unresolved = DNS_MARKERS.iter().any(|m| lower.contains(m));
+    // The driver's own text travels as a value so nothing diagnostic is lost.
     if unresolved && host.parse::<std::net::IpAddr>().is_err() {
-        Some(format!(
-            "域名 {host} 无法解析，内网域名需要 VPN 推送的 DNS，{VPN_HINT}或改填 IP"
-        ))
+        Some(reasons::name_unresolved(detail, &host))
     } else if unreachable && intranet_host(&host) {
-        Some(format!("{host} 是内网地址，{VPN_HINT}"))
+        Some(reasons::private_unreachable(detail, &host))
     } else {
         None
     }
 }
-/// The hint is appended to the driver's own text so nothing diagnostic is lost.
-pub fn with_hint(detail: &str, hint: Option<&str>) -> String {
-    match hint {
-        Some(hint) => format!("{detail}；{hint}"),
-        None => detail.to_string(),
+/// How a failed attempt is reported, and whether the network explains it (callers use that to
+/// tell the AI the target was never reached). Text from drivers and the operating system is not
+/// ours to translate: it is passed on as the value of a reason.
+pub fn failure(c: &Value, all: &[Value], error: &anyhow::Error) -> (reasons::Reason, bool) {
+    let detail = format!("{error:#}");
+    match network_cause(c, all, &detail) {
+        Some(cause) => (cause, true),
+        None => (
+            reasons::of(error)
+                .cloned()
+                .unwrap_or_else(|| reasons::remote_failure(&detail)),
+            false,
+        ),
     }
-}
-pub fn failure_message(c: &Value, all: &[Value], detail: &str) -> String {
-    with_hint(detail, network_hint(c, all, detail).as_deref())
 }
 /// Socket pairs have no address another process can connect to.
 #[derive(Debug)]
@@ -342,7 +345,7 @@ fn ssh(c: &Value, stream: Transport, verify: VerifyHost) -> Result<Session> {
     session.handshake()?;
     let (key, _) = session
         .host_key()
-        .ok_or_else(|| anyhow::anyhow!("SSH 服务器未提供主机公钥"))?;
+        .ok_or_else(|| anyhow::anyhow!(reasons::ssh_no_host_key()))?;
     // Verification precedes password or private-key authentication, so a changed host gets no credentials.
     verify(c, key)?;
     if !text(c, "privateKey").is_empty() {
@@ -355,7 +358,7 @@ fn ssh(c: &Value, stream: Transport, verify: VerifyHost) -> Result<Session> {
     } else {
         session.userauth_password(text(c, "username"), text(c, "password"))?;
     }
-    ensure!(session.authenticated(), "SSH 身份验证失败");
+    ensure!(session.authenticated(), reasons::ssh_auth_failed());
     Ok(session)
 }
 struct Endpoint {
@@ -373,7 +376,7 @@ impl Endpoint {
             None if self.forwards.is_empty() => {
                 Ok(Transport::Tcp(tcp(&self.host, self.port, self.timeout)?))
             }
-            None => bail!("跳板通道已使用"),
+            None => bail!(reasons::jump_channel_used()),
         }
     }
 }
@@ -395,13 +398,13 @@ fn endpoint(c: &Value, all: &[Value], verify: VerifyHost) -> Result<Endpoint> {
                 previous
                     .stream
                     .take()
-                    .ok_or_else(|| anyhow::anyhow!("跳板通道不可用"))?,
+                    .ok_or_else(|| anyhow::anyhow!(reasons::jump_channel_unavailable()))?,
             )
         } else {
             Transport::Tcp(tcp(text(hop, "host"), port(hop)?, timeout)?)
         };
         let session = ssh(hop, stream, verify)
-            .with_context(|| format!("连接跳板机「{}」失败", text(hop, "name")))?;
+            .map_err(|e| reasons::jump_connect_failed(text(hop, "name"), format!("{e:#}")))?;
         let next = hops.get(i + 1).unwrap_or(c);
         forwards.push(forward(
             session,
@@ -452,10 +455,9 @@ pub fn run(c: &Value, all: &[Value], command: &str, verify: VerifyHost) -> Resul
         }
         "redis" => redis_run(c, &mut endpoint, command),
         "ssh" => ssh_run(c, &mut endpoint, command, verify),
-        _ => bail!("类型无效"),
+        _ => bail!(reasons::connection_type_invalid()),
     }
 }
-pub const SSH_LOGIN_OK: &str = "登录成功（只验证了连接和身份认证）";
 /// Groups whose members can read the system journal and most of /var/log without sudo.
 const LOG_READER_GROUPS: &[&str] = &["root", "adm", "systemd-journal", "wheel", "sudo"];
 /// Prints the login name and its groups: the two facts that decide what the AI can read.
@@ -521,7 +523,7 @@ fn ssh_sudoers(c: &Value, session: &Session, account: &str) -> Option<Value> {
 /// refuses these probes still counts as a successful login.
 /// sudo is probed only when the connection enables it: a sudo attempt by an account outside
 /// sudoers is logged on the server as an incident, which nobody asked for otherwise.
-fn ssh_capabilities(c: &Value, session: &Session) -> Option<(Value, String)> {
+fn ssh_capabilities(c: &Value, session: &Session) -> Option<Value> {
     let (code, output) = probe(session, PROBE_IDENTITY, None).ok()?;
     let mut lines = output.lines().map(str::trim);
     let account = lines
@@ -532,7 +534,6 @@ fn ssh_capabilities(c: &Value, session: &Session) -> Option<(Value, String)> {
         return None;
     }
     let reads_logs = groups.iter().any(|group| LOG_READER_GROUPS.contains(group));
-    let mut summary = format!("账号 {account}（组：{}）", groups.join("、"));
     let mut capabilities = json!({"account":account,"groups":groups,"readsSystemLogs":reads_logs});
     if policy::sudo_allowed(c) {
         let password = text(c, "password");
@@ -549,20 +550,11 @@ fn ssh_capabilities(c: &Value, session: &Session) -> Option<(Value, String)> {
             "rejected"
         };
         capabilities["sudo"] = json!(state);
-        summary.push_str(match state {
-            "passwordless" => "；sudo 免密可用",
-            "password" => "；sudo 可用（保存的密码已通过验证）",
-            "needs_password" => "；sudo 需要密码，但连接没有保存密码，AI 用不了 sudo",
-            _ => "；保存的密码没有通过 sudo 验证，或该账号不在 sudoers 里，AI 用不了 sudo",
-        });
-    } else if !reads_logs {
-        summary
-            .push_str("；不在 adm / systemd-journal 组，读取系统日志可能需要打开「允许使用 sudo」");
     }
     if let Some(sudoers) = ssh_sudoers(c, session, account) {
         capabilities["sudoers"] = sudoers;
     }
-    Some((capabilities, summary))
+    Some(capabilities)
 }
 pub fn test(c: &Value, all: &[Value], verify: VerifyHost) -> Result<Value> {
     match text(c, "type") {
@@ -590,27 +582,29 @@ pub fn test(c: &Value, all: &[Value], verify: VerifyHost) -> Result<Value> {
             c["readonly"] = json!(true);
             let reply = run(&c, all, r#"{"method":"GET","path":"/"}"#, verify)?;
             let status = reply["status"].as_u64().unwrap_or(0);
-            let note = match status {
-                401 | 403 => "，服务拒绝了这次请求：请确认鉴权头的名称和值",
-                _ => "",
+            let message = match status {
+                401 | 403 => reasons::http_reachable_refused(status),
+                _ => reasons::http_reachable(status),
             };
-            return Ok(json!({"message":format!("已连通，根路径返回 HTTP {status}{note}")}));
+            return Ok(json!({"message":message}));
         }
         "ssh" => {
             let mut endpoint = endpoint(c, all, verify)?;
             let session = ssh(c, endpoint.transport()?, verify)?;
             // Say exactly what was checked, so a pass is not read as "every command works".
             // The only commands run are the fixed identity and sudo probes; none changes anything.
+            // What the login can do is returned as data (account, groups, sudo state): the
+            // interface words it in the user's language.
             return Ok(match ssh_capabilities(c, &session) {
-                Some((capabilities, summary)) => {
-                    json!({"message":format!("{SSH_LOGIN_OK}。{summary}"),"capabilities":capabilities})
+                Some(capabilities) => {
+                    json!({"message":reasons::ssh_login_ok(),"capabilities":capabilities})
                 }
-                None => json!({"message":SSH_LOGIN_OK}),
+                None => json!({"message":reasons::ssh_login_ok()}),
             });
         }
-        _ => bail!("类型无效"),
+        _ => bail!(reasons::connection_type_invalid()),
     };
-    Ok(json!({"message":"连接成功"}))
+    Ok(json!({"message":reasons::connection_ok()}))
 }
 fn mysql_value(value: mysql::Value) -> Value {
     match value {
@@ -629,7 +623,7 @@ fn mysql_value(value: mysql::Value) -> Value {
                         b.iter().map(|v| format!("{v:02x}")).collect::<String>()
                     )
                 } else {
-                    format!("<二进制 {} 字节>", b.len())
+                    format!("<binary, {} bytes>", b.len())
                 })
             }
         },
@@ -672,7 +666,6 @@ fn mysql_route(e: &Endpoint) -> Result<(String, u16, Option<String>)> {
 }
 /// Why MySQL / MariaDB cannot combine TLS with a jump host. Shared by the save-time check and
 /// the connector, so a connection saved before the check existed fails the same way.
-pub(crate) const MYSQL_TLS_VIA_JUMP: &str = "MySQL / MariaDB 开启 TLS 时暂不支持经 SSH 跳板：驱动在隧道里无法校验服务端证书。请直连，或关闭 TLS 并确认跳板到目标之间的网络可信";
 /// TLS for MySQL / MariaDB: the server's certificate and host name are checked against the
 /// system trust store, and a server that does not offer TLS is an error, never a silent
 /// fallback to plaintext.
@@ -686,7 +679,7 @@ fn mysql_tls(c: &Value, e: &Endpoint) -> Result<Option<mysql::SslOpts>> {
     }
     ensure!(
         e.socket.is_none() && e.forwards.is_empty(),
-        MYSQL_TLS_VIA_JUMP
+        reasons::mysql_tls_via_jump()
     );
     Ok(Some(mysql::SslOpts::default()))
 }
@@ -731,7 +724,7 @@ fn mysql_run(c: &Value, e: &Endpoint, sql: &str) -> Result<Value> {
         let row = row?;
         ensure!(
             std::time::Instant::now() <= deadline,
-            "查询超过了连接设置的超时时间，已中止；请缩小查询范围"
+            reasons::query_timed_out()
         );
         count += 1;
         if rows.len() < row_limit(c) {
@@ -743,10 +736,7 @@ fn mysql_run(c: &Value, e: &Endpoint, sql: &str) -> Result<Value> {
                 );
             }
             bytes += serde_json::to_vec(&item)?.len();
-            ensure!(
-                bytes <= MAX_RESPONSE_BYTES,
-                "结果超过 16 MB，请缩小查询范围"
-            );
+            ensure!(bytes <= MAX_RESPONSE_BYTES, reasons::result_too_large());
             rows.push(Value::Object(item));
         }
     }
@@ -790,10 +780,7 @@ fn ssh_run(c: &Value, e: &mut Endpoint, command: &str, verify: VerifyHost) -> Re
         // rebuilt from validated words, never to the caller's text. The argv stays exactly
         // `systemctl <verb> <unit>` so precise sudoers entries still match.
         policy::SudoPlan::Systemctl(argv) => {
-            ensure!(
-                !password.is_empty(),
-                "该连接没有保存登录密码，无法完成 sudo 验证；请在连接中填写密码，或在服务器上配置免密 sudo"
-            );
+            ensure!(!password.is_empty(), reasons::sudo_password_missing());
             crate::log(
                 "ssh_sudo_forwarded",
                 &format!("connection={} argv={}", text(c, "name"), argv.join(" ")),
@@ -836,8 +823,7 @@ fn ssh_run(c: &Value, e: &mut Endpoint, command: &str, verify: VerifyHost) -> Re
     loop {
         ensure!(
             start.elapsed() < timeout,
-            "命令超时（{} 秒）",
-            timeout.as_secs()
+            reasons::command_timed_out(timeout.as_secs())
         );
         let mut progress = false;
         let mut error_stream = channel.stderr();
@@ -909,7 +895,7 @@ fn redis_tls(
 ) -> Result<RedisStream> {
     let secured = connector
         .connect(host, stream)
-        .map_err(|e| anyhow::anyhow!("Redis TLS 握手失败：{e}"))?;
+        .map_err(|e| reasons::redis_tls_failed(&e))?;
     Ok(RedisStream::Tls(Box::new(secured)))
 }
 struct Redis {
@@ -929,17 +915,20 @@ impl Redis {
         self.reply(0)
     }
     fn reply(&mut self, depth: usize) -> Result<Value> {
-        ensure!(depth < 32, "Redis 回复嵌套过深");
+        ensure!(depth < 32, reasons::redis_reply_too_deep());
         let mut line = Vec::new();
         self.stream
             .by_ref()
             .take(MAX_REDIS_REPLY as u64)
             .read_until(b'\n', &mut line)?;
         self.consumed += line.len();
-        ensure!(self.consumed <= MAX_REDIS_REPLY, "Redis 回复超过 16MB");
+        ensure!(
+            self.consumed <= MAX_REDIS_REPLY,
+            reasons::redis_reply_too_large()
+        );
         ensure!(
             line.ends_with(b"\r\n") && line.len() >= 3,
-            "Redis 连接已断开或回复无效"
+            reasons::redis_disconnected()
         );
         let s = String::from_utf8_lossy(&line[1..line.len() - 2]);
         match line[0] {
@@ -953,11 +942,11 @@ impl Redis {
                 }
                 ensure!(
                     n as usize <= MAX_REDIS_REPLY - self.consumed,
-                    "Redis 回复超过 16MB"
+                    reasons::redis_reply_too_large()
                 );
                 let mut b = vec![0; n as usize + 2];
                 self.stream.read_exact(&mut b)?;
-                ensure!(b.ends_with(b"\r\n"), "Redis 回复格式错误");
+                ensure!(b.ends_with(b"\r\n"), reasons::redis_reply_malformed());
                 self.consumed += b.len();
                 Ok(json!(String::from_utf8_lossy(&b[..n as usize])))
             }
@@ -966,14 +955,17 @@ impl Redis {
                 if n < 0 {
                     return Ok(Value::Null);
                 }
-                ensure!(n <= MAX_REDIS_REPLY as i64, "Redis 数组过大");
+                ensure!(
+                    n <= MAX_REDIS_REPLY as i64,
+                    reasons::redis_array_too_large()
+                );
                 let mut a = Vec::new();
                 for _ in 0..n {
                     a.push(self.reply(depth + 1)?);
                 }
                 Ok(Value::Array(a))
             }
-            _ => bail!("Redis 回复格式错误"),
+            _ => bail!(reasons::redis_reply_malformed()),
         }
     }
 }
@@ -1053,6 +1045,13 @@ fn redis_run(c: &Value, e: &mut Endpoint, command: &str) -> Result<Value> {
 #[cfg(test)]
 mod failure_message_tests {
     use super::*;
+    /// The sentence the AI reads for a failure that arrived as this text.
+    fn failure_message(c: &Value, all: &[Value], detail: &str) -> String {
+        failure(c, all, &anyhow::anyhow!("{detail}")).0.message
+    }
+    fn failure_code(c: &Value, all: &[Value], detail: &str) -> &'static str {
+        failure(c, all, &anyhow::anyhow!("{detail}")).0.code
+    }
     fn conn(host: &str, via: Option<&str>) -> Value {
         json!({"id":"c","type":"mysql","host":host,"via":via})
     }
@@ -1061,21 +1060,32 @@ mod failure_message_tests {
         let m = failure_message(
             &conn("10.0.1.20", None),
             &[],
-            "连接 10.0.1.20:3306 失败：Operation timed out (os error 60)",
+            "Connecting to 10.0.1.20:3306 failed: Operation timed out (os error 60)",
         );
-        assert!(m.starts_with("连接 10.0.1.20:3306 失败"), "{m}");
-        assert!(m.contains("10.0.1.20 是内网地址，请确认 VPN 已连接"), "{m}");
+        assert!(m.starts_with("Connecting to 10.0.1.20:3306 failed"), "{m}");
+        assert!(
+            m.contains("10.0.1.20 is a private address, so check that the VPN is connected"),
+            "{m}"
+        );
         // the mysql crate words its connect timeout differently from std
         let mysql = failure_message(
             &conn("10.0.1.20", None),
             &[],
             "DriverError { Could not connect: connection timeout }",
         );
-        assert!(mysql.contains("请确认 VPN 已连接"), "{mysql}");
+        assert!(mysql.contains("check that the VPN is connected"), "{mysql}");
+        assert_eq!(
+            failure_code(
+                &conn("10.0.1.20", None),
+                &[],
+                "DriverError { Could not connect: connection timeout }"
+            ),
+            "private_unreachable"
+        );
     }
     #[test]
     fn refused_and_public_targets_keep_driver_text() {
-        let refused = "连接 10.0.1.20:3306 失败：Connection refused (os error 61)";
+        let refused = "Connecting to 10.0.1.20:3306 failed: Connection refused (os error 61)";
         assert_eq!(
             failure_message(&conn("10.0.1.20", None), &[], refused),
             refused
@@ -1119,8 +1129,13 @@ mod failure_message_tests {
             "failed to lookup address information: nodename nor servname provided, or not known";
         let m = failure_message(&conn("db.example.com", None), &[], dns);
         assert!(
-            m.contains("域名 db.example.com 无法解析") && m.contains("改填 IP"),
+            m.contains("the name db.example.com could not be resolved")
+                && m.contains("enter an IP address"),
             "{m}"
+        );
+        assert_eq!(
+            failure_code(&conn("db.example.com", None), &[], dns),
+            "name_unresolved"
         );
         assert_eq!(failure_message(&conn("10.0.0.1", None), &[], dns), dns);
     }
@@ -1131,9 +1146,9 @@ mod failure_message_tests {
         let m = failure_message(
             &target,
             &[jump.clone(), target.clone()],
-            "连接跳板机「跳板」失败: connection timed out",
+            "Connecting to the jump host \"bastion\" failed: connection timed out",
         );
-        assert!(m.contains("10.0.0.2 是内网地址"), "{m}");
+        assert!(m.contains("10.0.0.2 is a private address"), "{m}");
     }
     #[test]
     fn sqlite_is_never_a_network_problem() {
@@ -1340,7 +1355,7 @@ mod redis_tls_tests {
         let system = native_tls::TlsConnector::new().unwrap();
         let refused = redis_tls(dial(port), CERT_HOST, &system).err().unwrap();
         assert!(
-            refused.to_string().contains("Redis TLS 握手失败"),
+            reasons::of(&refused).is_some_and(|r| r.code == "redis_tls_failed"),
             "{refused}"
         );
         assert!(!String::from_utf8_lossy(&server.join().unwrap()).contains("AUTH"));
@@ -1395,7 +1410,10 @@ mod redis_tls_tests {
         let refused = mysql_tls(&json!({"tls":true}), &endpoint(Some("/tmp/adapter")))
             .err()
             .unwrap();
-        assert_eq!(refused.to_string(), MYSQL_TLS_VIA_JUMP);
+        assert_eq!(
+            reasons::of(&refused).map(|r| r.code),
+            Some("mysql_tls_via_jump")
+        );
     }
 }
 

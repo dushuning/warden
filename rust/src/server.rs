@@ -948,7 +948,7 @@ fn draft(body: &mut Value, s: &State) -> Result<Value> {
     );
     ensure!(
         crate::catalog::KINDS.contains(&text(body, "type")),
-        "类型无效"
+        reasons::connection_type_invalid()
     );
     // API callers receive the same safe production default as the editor, unless explicitly overridden.
     ensure!(
@@ -1011,7 +1011,7 @@ fn draft(body: &mut Value, s: &State) -> Result<Value> {
         !(["mysql", "mariadb"].contains(&kind)
             && body["tls"] == true
             && !text(body, "via").is_empty()),
-        crate::connectors::MYSQL_TLS_VIA_JUMP
+        reasons::mysql_tls_via_jump()
     );
     let existing = connections(s)
         .iter()
@@ -1657,8 +1657,6 @@ fn execute(
                 || e.downcast_ref::<tokio_postgres::Error>()
                     .and_then(|e| e.as_db_error())
                     .is_some_and(|e| e.code().code() == "25006");
-            let detail = format!("{e:#}");
-            let hint = connectors::network_hint(&conn, all.as_array().unwrap(), &detail);
             event["status"] = json!(if denied { "denied" } else { "error" });
             if denied {
                 // The database's own words go along as a value: they say which statement tripped.
@@ -1666,16 +1664,14 @@ fn execute(
                 note_reason(&mut event, &reason);
                 Err(ApiError::new(403, "readonly_violation", reason).into())
             } else {
-                event["message"] = json!(connectors::with_hint(&e.to_string(), hint.as_deref()));
-                let code = if hint.is_some() {
+                let (reason, unreached) = connectors::failure(&conn, all.as_array().unwrap(), &e);
+                note_reason(&mut event, &reason);
+                let code = if unreached {
                     "network_unreachable"
                 } else {
                     "execution_failed"
                 };
-                Err(
-                    ApiError::new(502, code, connectors::with_hint(&detail, hint.as_deref()))
-                        .into(),
-                )
+                Err(ApiError::new(502, code, reason).into())
             }
         }
     };
@@ -1794,12 +1790,7 @@ fn test_connection(shared: &Shared, conn: &Value, all: &[Value]) -> Result<Value
     };
     let before = pinned();
     let mut result = connectors::test(conn, all, &|c, key| verify_ssh_host(shared, c, key))
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "{}",
-                connectors::failure_message(conn, all, &format!("{e:#}"))
-            )
-        })?;
+        .map_err(|e| connectors::failure(conn, all, &e).0)?;
     // Trust on first use happens silently inside the handshake; surface it where the user is
     // looking, otherwise nobody knows there is a fingerprint to check.
     let mut enrolled: Vec<String> = pinned().difference(&before).cloned().collect();
@@ -1816,15 +1807,12 @@ fn test_connection(shared: &Shared, conn: &Value, all: &[Value]) -> Result<Value
                 })
                 .collect()
         };
-        result["message"] = json!(format!(
-            "{}。首次连接，已记录服务器指纹：{}；请与服务器管理员提供的指纹核对，之后可在「设置 › SSH 服务器指纹」管理",
-            text(&result, "message"),
+        result["notes"] = json!([reasons::ssh_fingerprint_recorded(
             fingerprints
                 .iter()
                 .map(|f| format!("{} {}", text(f, "host"), text(f, "fingerprint")))
                 .collect::<Vec<_>>()
-                .join("、")
-        ));
+        )]);
         result["enrolledHosts"] = json!(enrolled);
         result["enrolledFingerprints"] = json!(fingerprints);
     }

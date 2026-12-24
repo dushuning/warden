@@ -1,4 +1,5 @@
 //! Native drivers and bounded responses share existing token, audit and SSH transport boundaries.
+use crate::reasons;
 use crate::{
     connectors::{CONNECT_TIMEOUT, MAX_RESPONSE_BYTES, Transport, command_timeout, row_limit},
     text,
@@ -43,7 +44,7 @@ pub(crate) fn postgres(c: &Value, stream: Transport, sql: &str) -> Result<Value>
             result
         })
         .await
-        .map_err(|_| anyhow::anyhow!("PostgreSQL 操作超时"))?
+        .map_err(|_| reasons::operation_timed_out("PostgreSQL"))?
     })
 }
 /// tokio takes a socket over only once it is non-blocking. Must run inside the runtime.
@@ -113,10 +114,7 @@ async fn postgres_statement(
                         })
                         .collect();
                     bytes += serde_json::to_vec(&item)?.len();
-                    ensure!(
-                        bytes <= MAX_RESPONSE_BYTES,
-                        "结果超过 16 MB，请缩小查询范围"
-                    );
+                    ensure!(bytes <= MAX_RESPONSE_BYTES, reasons::result_too_large());
                     rows.push(Value::Object(item));
                 }
             }
@@ -179,7 +177,7 @@ pub(crate) fn sqlserver(c: &Value, stream: Transport, sql: &str) -> Result<Value
             sqlserver_statement(c, &mut client, sql).await
         })
         .await
-        .map_err(|_| anyhow::anyhow!("{SQLSERVER_LABEL} 操作超时"))?
+        .map_err(|_| reasons::operation_timed_out(SQLSERVER_LABEL))?
     })
 }
 /// The driver's error text is kept, minus nothing: it never contains the password, and the
@@ -252,10 +250,7 @@ async fn sqlserver_statement(c: &Value, client: &mut SqlServerClient, sql: &str)
                             .zip(row.into_iter().map(sqlserver_value))
                             .collect();
                         bytes += serde_json::to_vec(&item)?.len();
-                        ensure!(
-                            bytes <= MAX_RESPONSE_BYTES,
-                            "结果超过 16 MB，请缩小查询范围"
-                        );
+                        ensure!(bytes <= MAX_RESPONSE_BYTES, reasons::result_too_large());
                         rows.push(Value::Object(item));
                     }
                 }
@@ -271,10 +266,7 @@ async fn sqlserver_statement(c: &Value, client: &mut SqlServerClient, sql: &str)
         // No open transaction means the statement committed and left nothing to roll back.
         let open = number(sqlserver_control(client, "SELECT @@TRANCOUNT").await?);
         sqlserver_control(client, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION").await?;
-        ensure!(
-            open > 0,
-            "只读连接的保护事务被这条语句提交了，其中的修改可能已经生效；请检查数据，并只执行单条查询"
-        );
+        ensure!(open > 0, reasons::readonly_transaction_committed());
     } else if columns.is_empty() {
         // Nothing has run on this session since the statement, so the counter is still its own.
         affected = number(sqlserver_control(client, "SELECT @@ROWCOUNT").await?);
@@ -384,7 +376,7 @@ pub fn sqlite(c: &Value, sql: &str) -> Result<Value> {
     let mut statement = conn.prepare(sql)?;
     ensure!(
         c["readonly"] != true || statement.readonly(),
-        "只读 SQLite 连接禁止写入"
+        reasons::sqlite_readonly()
     );
     let columns: Vec<String> = statement
         .column_names()
@@ -417,10 +409,7 @@ pub fn sqlite(c: &Value, sql: &str) -> Result<Value> {
                 item.insert(name.clone(), value);
             }
             bytes += serde_json::to_vec(&item)?.len();
-            ensure!(
-                bytes <= MAX_RESPONSE_BYTES,
-                "结果超过 16 MB，请缩小查询范围"
-            );
+            ensure!(bytes <= MAX_RESPONSE_BYTES, reasons::result_too_large());
             rows.push(Value::Object(item));
         }
     }
@@ -464,18 +453,15 @@ fn tunnel_http_client(
     };
     let mut builder = http_client();
     if text(c, "host").parse::<std::net::IpAddr>().is_ok() {
-        ensure!(
-            c["tls"] != true,
-            "Windows 版经跳板机访问 HTTPS 时，主机需要填域名而不是 IP"
-        );
+        ensure!(c["tls"] != true, reasons::windows_jump_https_needs_name());
         url.set_ip_host(adapter.ip())
-            .map_err(|_| anyhow::anyhow!("跳板通道地址无效"))?;
+            .map_err(|_| anyhow::anyhow!(reasons::jump_channel_address()))?;
     } else {
         // The override ignores the port: it comes from the URL, set just below.
         builder = builder.resolve(text(c, "host"), adapter);
     }
     url.set_port(Some(adapter.port()))
-        .map_err(|_| anyhow::anyhow!("跳板通道地址无效"))?;
+        .map_err(|_| anyhow::anyhow!(reasons::jump_channel_address()))?;
     Ok((builder.build()?, Some(host_header)))
 }
 /// Disable proxies and redirects so credentials cannot escape the configured endpoint, including over SSH.
@@ -498,7 +484,7 @@ pub fn http(c: &Value, socket: Option<&str>, command: &str) -> Result<Value> {
     } else {
         DIRECT_HTTP_CLIENT
             .as_ref()
-            .map_err(|e| anyhow::anyhow!("HTTP 客户端初始化失败：{e}"))?
+            .map_err(|e| reasons::http_client_init(e))?
     };
     let request = if kind == "clickhouse" {
         url.query_pairs_mut()
@@ -532,7 +518,7 @@ pub fn http(c: &Value, socket: Option<&str>, command: &str) -> Result<Value> {
         // The read-only rule judged the path by its shape; it has to arrive in that shape.
         ensure!(
             crate::policy::path_sent_as_written(url.path(), text(&input, "path")),
-            "请求路径无效"
+            reasons::request_path_invalid()
         );
         url.query_pairs_mut().append_pair("format", "json");
         let method = reqwest::Method::from_bytes(text(&input, "method").as_bytes())?;
@@ -559,10 +545,13 @@ pub fn http(c: &Value, socket: Option<&str>, command: &str) -> Result<Value> {
         .read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() <= MAX_RESPONSE_BYTES,
-        "结果超过 16 MB，请缩小查询范围"
+        reasons::result_too_large()
     );
     // Never echo remote error bodies: they may contain credentials embedded in a submitted query.
-    ensure!(status.is_success(), "远程服务返回 HTTP {}", status.as_u16());
+    ensure!(
+        status.is_success(),
+        reasons::remote_http_status(status.as_u16())
+    );
     if bytes.is_empty() {
         return Ok(json!({"ok":true,"rowCount":0}));
     }
@@ -570,7 +559,7 @@ pub fn http(c: &Value, socket: Option<&str>, command: &str) -> Result<Value> {
     if kind == "clickhouse" {
         let all_rows = value["data"]
             .as_array()
-            .ok_or_else(|| anyhow::anyhow!("ClickHouse 未返回 JSON 数据行"))?;
+            .ok_or_else(|| anyhow::anyhow!(reasons::clickhouse_no_rows()))?;
         let rows: Vec<_> = all_rows.iter().take(row_limit(c)).cloned().collect();
         let truncated = all_rows.len() > row_limit(c)
             || value["rows_before_limit_at_least"].as_u64().unwrap_or(0) > row_limit(c) as u64;
@@ -678,17 +667,20 @@ pub fn http_api(c: &Value, socket: Option<&str>, command: &str) -> Result<Value>
     } else {
         DIRECT_HTTP_CLIENT
             .as_ref()
-            .map_err(|e| anyhow::anyhow!("HTTP 客户端初始化失败：{e}"))?
+            .map_err(|e| reasons::http_client_init(e))?
     };
     let base = text(c, "basePath").trim_end_matches('/');
     let path = format!("{base}{}", text(&input, "path"));
     // Checked again here, on the path actually sent: this function is also reached by the
     // connection test, which does not go through the policy check.
-    ensure!(crate::policy::http_api_path_ok(&path), "请求路径无效");
+    ensure!(
+        crate::policy::http_api_path_ok(&path),
+        reasons::request_path_invalid()
+    );
     url.set_path(&path);
     ensure!(
         crate::policy::path_sent_as_written(url.path(), &path),
-        "请求路径无效"
+        reasons::request_path_invalid()
     );
     if let Some(pairs) = input["query"].as_object().filter(|pairs| !pairs.is_empty()) {
         let mut query = url.query_pairs_mut();
@@ -742,10 +734,9 @@ pub fn http_api(c: &Value, socket: Option<&str>, command: &str) -> Result<Value>
         .read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() <= MAX_RESPONSE_BYTES,
-        "结果超过 16 MB，请缩小查询范围"
+        reasons::result_too_large()
     );
-    let mut body = String::from_utf8(bytes)
-        .map_err(|_| anyhow::anyhow!("响应不是文本（HTTP {status}），无法返回二进制内容"))?;
+    let mut body = String::from_utf8(bytes).map_err(|_| reasons::response_not_text(status))?;
     redact_text(&mut body, &secret_forms);
     let mut result = json!({"status":status,"headers":headers});
     let structured = serde_json::from_str::<Value>(&body)
@@ -827,16 +818,16 @@ pub fn mongo(c: &Value, command: &str) -> Result<Value> {
                     let filter = mongo_document(&input["filter"])?;
                     serde_json::to_value(collection.delete_many(filter).await?)?
                 }
-                _ => bail!("不支持的 MongoDB 操作"),
+                _ => bail!(reasons::mongo_unsupported()),
             };
             ensure!(
                 serde_json::to_vec(&result)?.len() <= MAX_RESPONSE_BYTES,
-                "结果超过 16 MB，请缩小查询范围"
+                reasons::result_too_large()
             );
             Ok::<_, anyhow::Error>(result)
         })
         .await
-        .map_err(|_| anyhow::anyhow!("MongoDB 操作超时"))?
+        .map_err(|_| reasons::operation_timed_out("MongoDB"))?
     })
 }
 /// A missing argument is an empty document; anything that is not an object is refused.
@@ -845,7 +836,7 @@ fn mongo_document(v: &Value) -> Result<mongodb::bson::Document> {
     mongodb::bson::Bson::try_from(value)?
         .as_document()
         .cloned()
-        .ok_or_else(|| anyhow::anyhow!("MongoDB 参数必须是 JSON 对象"))
+        .ok_or_else(|| anyhow::anyhow!(reasons::mongo_param_not_object()))
 }
 const MONGO_DEFAULT_PORT: u16 = 27017;
 const MONGO_DEFAULT_AUTH_DATABASE: &str = "admin";
@@ -918,7 +909,7 @@ async fn mongo_read(
     } else {
         let pipeline = input["pipeline"]
             .as_array()
-            .ok_or_else(|| anyhow::anyhow!("pipeline 必须是数组"))?
+            .ok_or_else(|| anyhow::anyhow!(reasons::mongo_pipeline()))?
             .iter()
             .map(mongo_document)
             .collect::<Result<Vec<_>>>()?;
@@ -938,10 +929,7 @@ async fn mongo_read(
         }
         let row = serde_json::to_value(row)?;
         bytes += serde_json::to_vec(&row)?.len();
-        ensure!(
-            bytes <= MAX_RESPONSE_BYTES,
-            "结果超过 16 MB，请缩小查询范围"
-        );
+        ensure!(bytes <= MAX_RESPONSE_BYTES, reasons::result_too_large());
         rows.push(row);
     }
     Ok(json!({"rowCount": rows.len(), "rows": rows, "truncated": truncated}))

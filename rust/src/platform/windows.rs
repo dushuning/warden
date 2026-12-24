@@ -241,7 +241,7 @@ pub fn stream_pair() -> io::Result<(PrivateStream, PrivateStream)> {
     }
     Err(io::Error::new(
         io::ErrorKind::ConnectionRefused,
-        "本机有其他程序在抢占跳板通道",
+        "another local program is contending for the jump channel",
     ))
 }
 /// 这条回环连接的发起端是不是本进程：系统的 TCP 表记着每条连接属于哪个进程。

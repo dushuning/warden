@@ -309,4 +309,44 @@ reasons! {
     client_config_exists() => "A configuration named warden already exists; confirm replacing it and try again";
     client_config_raced() => "The configuration changed before it could be written, so it was not overwritten; detect it again";
     client_backup_cleanup_failed() => "The configuration was written, but cleaning up old backups failed; check the .warden-backup-* files in the configuration directory";
+
+    // Reaching and using a connection: connect failures, limits on results, and what a connection test found.
+    port_out_of_range() => "The port must be between 1 and 65535";
+    connect_failed(host, port, detail) => "Connecting to {host}:{port} failed: {detail}";
+    address_not_found(host, port) => "Connecting to {host}:{port} failed: the address was not found";
+    name_unresolved(detail, host) => "{detail}; the name {host} could not be resolved. Private names need the DNS pushed by the VPN: check that the VPN is connected, or enter an IP address instead";
+    private_unreachable(detail, host) => "{detail}; {host} is a private address, so check that the VPN is connected";
+    remote_failure(detail) => "{detail}";
+    ssh_no_host_key() => "The SSH server did not provide a host key";
+    ssh_auth_failed() => "SSH authentication failed";
+    jump_channel_used() => "The jump channel has already been used";
+    jump_channel_unavailable() => "The jump channel is not available";
+    jump_connect_failed(name, detail) => "Connecting to the jump host \"{name}\" failed: {detail}";
+    ssh_login_ok() => "Login succeeded (only the connection and authentication were checked)";
+    connection_ok() => "Connected successfully";
+    http_reachable(status) => "Reachable; the root path returned HTTP {status}";
+    http_reachable_refused(status) => "Reachable; the root path returned HTTP {status}, so the service refused this request: check the name and value of the authentication header";
+    ssh_fingerprint_recorded(fingerprints) => "First connection: the server fingerprint was recorded: {fingerprints}. Compare it with the fingerprint from the server administrator; it can be managed later under Settings › SSH server fingerprints";
+    mysql_tls_via_jump() => "MySQL / MariaDB with TLS cannot go through an SSH jump host yet: the driver cannot verify the server certificate inside the tunnel. Connect directly, or turn TLS off and make sure the network between the jump host and the target is trusted";
+    query_timed_out() => "The query ran longer than the timeout of the connection and was stopped; narrow the query";
+    result_too_large() => "The result is larger than 16 MB; narrow the query";
+    sudo_password_missing() => "This connection has no saved login password, so sudo cannot be verified; enter the password in the connection, or set up passwordless sudo on the server";
+    command_timed_out(seconds) => "The command timed out ({seconds} seconds)";
+    redis_tls_failed(detail) => "The Redis TLS handshake failed: {detail}";
+    redis_reply_too_deep() => "The Redis reply is nested too deeply";
+    redis_reply_too_large() => "The Redis reply is larger than 16 MB";
+    redis_disconnected() => "The Redis connection was closed or the reply is not valid";
+    redis_reply_malformed() => "The Redis reply is malformed";
+    redis_array_too_large() => "The Redis array is too large";
+    operation_timed_out(system) => "The {system} operation timed out";
+    readonly_transaction_committed() => "This statement committed the protective transaction of the read-only connection, so changes in it may have taken effect; check the data and run single queries only";
+    sqlite_readonly() => "A read-only SQLite connection does not allow writes";
+    windows_jump_https_needs_name() => "On Windows, HTTPS through a jump host needs the host entered as a name, not an IP address";
+    jump_channel_address() => "The jump channel address is not valid";
+    http_client_init(detail) => "The HTTP client could not be initialized: {detail}";
+    request_path_invalid() => "The request path is not valid";
+    remote_http_status(status) => "The remote service returned HTTP {status}";
+    clickhouse_no_rows() => "ClickHouse did not return JSON data rows";
+    response_not_text(status) => "The response is not text (HTTP {status}), and binary content cannot be returned";
+    mongo_param_not_object() => "A MongoDB parameter must be a JSON object";
 }
