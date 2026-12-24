@@ -386,4 +386,12 @@ reasons! {
     event_mcp_handshake() => "MCP handshake";
     event_tools_listed() => "Listed the available tools";
     event_connections_listed() => "Listed the authorized connections";
+
+    // Background service and platform hooks.
+    service_macos_only() => "Only macOS (launchd) is supported for now";
+    service_port_in_use(port) => "Port {port} is already in use; quit the Warden app or the manually started gateway first";
+    service_port_still_in_use(port) => "The old background service was removed, but port {port} is still in use";
+    service_missing() => "The background service is not installed yet";
+    service_action_unknown() => "Unknown service action";
+    sleep_monitor_failed(status) => "Could not watch for Mac sleep events ({status})";
 }

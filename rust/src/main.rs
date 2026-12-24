@@ -38,7 +38,7 @@ fn call(port: u16, method: &str, path: &str, body: Option<Value>, auth: &Auth) -
             let token = std::env::var("WARDEN_TOKEN").unwrap_or_default();
             ensure!(
                 !token.is_empty(),
-                "未设置环境变量 WARDEN_TOKEN（在 Warden App 签发）"
+                "The WARDEN_TOKEN environment variable is not set (issue a token in the Warden app)"
             );
             request = request
                 .bearer_auth(token)
@@ -52,15 +52,15 @@ fn call(port: u16, method: &str, path: &str, body: Option<Value>, auth: &Auth) -
     if let Some(body) = body {
         ensure!(
             serde_json::to_vec(&body)?.len() <= warden_core::MAX_BODY,
-            "请求超过 1MB"
+            "The request is larger than 1 MB"
         );
         request = request.json(&body);
     }
     let response = request.send().map_err(|e| {
         if e.is_connect() {
-            anyhow::anyhow!("网关未运行（127.0.0.1:{port}）：{e}")
+            anyhow::anyhow!("The gateway is not running (127.0.0.1:{port}): {e}")
         } else {
-            anyhow::anyhow!("网关请求失败：{e}")
+            anyhow::anyhow!("The request to the gateway failed: {e}")
         }
     })?;
     let status = response.status();
@@ -74,7 +74,7 @@ fn call(port: u16, method: &str, path: &str, body: Option<Value>, auth: &Auth) -
         value["error"]["message"]
             .as_str()
             .or_else(|| value["error"].as_str())
-            .unwrap_or("网关请求失败")
+            .unwrap_or("The request to the gateway failed")
     );
     Ok(value)
 }
@@ -91,15 +91,20 @@ fn rpc(port: u16, method: &str, params: Value, id: Option<u64>) -> Result<Value>
     }
     ensure!(
         value["jsonrpc"] == "2.0" && value["id"] == json!(id),
-        "MCP 回复无效"
+        "The MCP reply is not valid"
     );
     if let Some(error) = value.get("error") {
-        bail!("{}", error["message"].as_str().unwrap_or("MCP 请求失败"));
+        bail!(
+            "{}",
+            error["message"]
+                .as_str()
+                .unwrap_or("The MCP request failed")
+        );
     }
     value
         .get("result")
         .cloned()
-        .ok_or_else(|| anyhow::anyhow!("MCP 回复缺少结果"))
+        .ok_or_else(|| anyhow::anyhow!("The MCP reply has no result"))
 }
 
 /// Each CLI invocation is a short MCP client session; task labels travel as JSON, preserving Unicode.
@@ -117,7 +122,7 @@ fn call_tool(port: u16, name: &str, mut args: Value) -> Result<Value> {
     )?;
     ensure!(
         init["protocolVersion"] == MCP_PROTOCOL_VERSION,
-        "网关 MCP 版本不兼容，请更新 Warden"
+        "The MCP version of the gateway is not compatible; update Warden"
     );
     rpc(port, "notifications/initialized", json!({}), None)?;
     let result = rpc(
@@ -130,7 +135,7 @@ fn call_tool(port: u16, name: &str, mut args: Value) -> Result<Value> {
         let reason = result["structuredContent"]["error"]
             .as_str()
             .or_else(|| result["content"][0]["text"].as_str())
-            .unwrap_or("工具执行失败");
+            .unwrap_or("The tool call failed");
         // Scripts and AI tools driving the CLI need the same next step the MCP caller gets.
         match result["structuredContent"]["hint"].as_str() {
             Some(hint) => bail!("{reason}\n{hint}"),
@@ -141,9 +146,12 @@ fn call_tool(port: u16, name: &str, mut args: Value) -> Result<Value> {
     // results (including Redis's `result` field and audit warnings) must stay intact.
     let structured = result
         .get("structuredContent")
-        .ok_or_else(|| anyhow::anyhow!("MCP 回复缺少结构化结果"))?;
+        .ok_or_else(|| anyhow::anyhow!("The MCP reply has no structured result"))?;
     if name == "list_connections" {
-        ensure!(structured["result"].is_array(), "MCP 连接列表无效");
+        ensure!(
+            structured["result"].is_array(),
+            "The MCP connection list is not valid"
+        );
         Ok(structured["result"].clone())
     } else {
         Ok(structured.clone())
@@ -161,34 +169,35 @@ fn read_password(prompt: &str) -> Result<String> {
     read?;
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
+const SECONDS_PER_MINUTE: u64 = 60;
 fn status_report(port: u16) -> Result<()> {
     let s = call(port, "GET", "/api/admin/status", None, &Auth::None)?;
     let text = |k: &str| s[k].as_str().unwrap_or("").to_string();
     let service = match text("service").as_str() {
-        "launchd" => "后台服务",
+        "launchd" => "background service",
         // 网关在 Warden 界面程序的进程里：界面退出它就停。
-        "app" => "随 Warden 运行",
-        _ => "手动启动",
+        "app" => "inside the Warden app",
+        _ => "started manually",
     };
     println!(
-        "网关：在线  127.0.0.1:{port}  版本 {} ({})",
+        "Gateway: online  127.0.0.1:{port}  version {} ({})",
         text("version"),
         text("backend")
     );
     println!(
-        "保险箱：{}",
+        "Vault: {}",
         if s["initialized"] != true {
-            "未初始化"
+            "not set up"
         } else if s["unlocked"] == true {
-            "已解锁"
+            "unlocked"
         } else {
-            "已锁定（AI 请求会被拒绝，请在 App 里解锁）"
+            "locked (AI requests are refused; unlock it in the app)"
         }
     );
-    println!("运行方式：{service}");
-    println!("数据目录：{}", text("dataDir"));
+    println!("Run mode: {service}");
+    println!("Data directory: {}", text("dataDir"));
     if let Some(seconds) = s["uptimeSeconds"].as_u64() {
-        println!("运行时长：{} 分钟", seconds / 60);
+        println!("Uptime: {} minutes", seconds / SECONDS_PER_MINUTE);
     }
     Ok(())
 }
@@ -211,13 +220,13 @@ fn audit_report(port: u16, args: &[String]) -> Result<()> {
                     .get(i)
                     .and_then(|v| v.parse().ok())
                     .filter(|v| (1..=MAX_AUDIT_ROWS).contains(v))
-                    .ok_or_else(|| anyhow::anyhow!("--limit 须为 1 到 {MAX_AUDIT_ROWS}"))?;
+                    .ok_or_else(|| anyhow::anyhow!("--limit must be from 1 to {MAX_AUDIT_ROWS}"))?;
             }
-            other => bail!("未知参数：{other}"),
+            other => bail!("Unknown option: {other}"),
         }
         i += 1;
     }
-    let password = read_password("主密码：")?;
+    let password = read_password("Master password: ")?;
     let unlocked = call(
         port,
         "POST",
@@ -275,13 +284,13 @@ fn audit_report(port: u16, args: &[String]) -> Result<()> {
 /// Keep waiting, execution and outcome labels distinct in terminal audit reports.
 fn audit_status_label(status: &str) -> &'static str {
     match status {
-        "ok" => "成功",
-        "denied" => "已拒绝",
-        "awaiting_approval" => "等待人工确认",
-        "error" => "失败",
-        "pending" => "执行中",
-        "unknown" => "结果未知",
-        _ => "异常",
+        "ok" => "ok",
+        "denied" => "denied",
+        "awaiting_approval" => "awaiting approval",
+        "error" => "failed",
+        "pending" => "running",
+        "unknown" => "result unknown",
+        _ => "unexpected",
     }
 }
 /// `update` marks a row already printed as pending whose outcome has now arrived.
@@ -295,9 +304,9 @@ fn print_audit_line(item: &Value, update: bool) {
         })
         .unwrap_or_else(|_| text("ts").to_string());
     let status = if text("status") == "ok" && text("outcome") == "no_match" {
-        "未匹配"
+        "no match"
     } else if text("outcome") == warden_core::connectors::EXIT_NONZERO_OUTCOME {
-        "非零退出"
+        "non-zero exit"
     } else {
         audit_status_label(text("status"))
     };
@@ -364,7 +373,7 @@ fn run() -> Result<()> {
         "check" => {
             ensure!(
                 args.len() >= 3,
-                "用法：warden-gateway check <连接名> <SQL 或命令>"
+                "Usage: warden-gateway check <connection> <SQL or command>"
             );
             // check_policy resolves the actual connection type; no extra list call or client-side catalog is needed.
             let result = call_tool(
@@ -379,7 +388,7 @@ fn run() -> Result<()> {
         | "mongodb" | "elasticsearch" | "opensearch" | "http" | "redis" | "ssh" => {
             ensure!(
                 args.len() >= 3,
-                "用法：warden-gateway {command} <连接名> <SQL 或命令>"
+                "Usage: warden-gateway {command} <connection> <SQL or command>"
             );
             let kind = if command == "sql" { "mysql" } else { command };
             let mut body = json!({"connection":args[1]});
@@ -400,11 +409,11 @@ fn run() -> Result<()> {
         }
         "help" | "--help" => {
             println!(
-                "warden-gateway serve [port]\nwarden-gateway service <install|uninstall|start|stop|restart|status>\nwarden-gateway status                      网关是否在线、保险箱是否解锁\nwarden-gateway audit [--limit N] [--all] [--follow]   看审计记录（需主密码；默认只看 AI 事件）\nwarden-gateway ls\nwarden-gateway check <connection> <SQL 或命令>   预检查，JSON 返回 allowed / requiresApproval，不执行\nwarden-gateway <sql|mysql|mariadb|postgres|sqlite|clickhouse|mongodb|elasticsearch|opensearch|redis|ssh> <connection> <command>\n环境变量：WARDEN_TOKEN（令牌）、WARDEN_PORT（端口）、WARDEN_TASK_ID / WARDEN_TASK（审计归类用的任务 id 与一句话说明，可选）"
+                "warden-gateway serve [port]\nwarden-gateway service <install|uninstall|start|stop|restart|status>\nwarden-gateway status                      whether the gateway is online and the vault unlocked\nwarden-gateway audit [--limit N] [--all] [--follow]   show audit records (needs the master password; AI events only by default)\nwarden-gateway ls\nwarden-gateway check <connection> <SQL or command>   dry run: returns allowed / requiresApproval as JSON, runs nothing\nwarden-gateway <sql|mysql|mariadb|postgres|sqlite|clickhouse|mongodb|elasticsearch|opensearch|redis|ssh> <connection> <command>\nEnvironment: WARDEN_TOKEN (token), WARDEN_PORT (port), WARDEN_TASK_ID / WARDEN_TASK (optional task id and one-line description, used to group the audit log)"
             );
             Ok(())
         }
-        _ => bail!("未知命令：{command}"),
+        _ => bail!("Unknown command: {command}"),
     }
 }
 fn main() {
@@ -419,9 +428,9 @@ mod tests {
     use super::*;
     #[test]
     fn audit_labels_distinguish_approval_from_failures() {
-        assert_eq!(audit_status_label("awaiting_approval"), "等待人工确认");
-        assert_eq!(audit_status_label("ok"), "成功");
-        assert_eq!(audit_status_label("error"), "失败");
-        assert_eq!(audit_status_label("pending"), "执行中");
+        assert_eq!(audit_status_label("awaiting_approval"), "awaiting approval");
+        assert_eq!(audit_status_label("ok"), "ok");
+        assert_eq!(audit_status_label("error"), "failed");
+        assert_eq!(audit_status_label("pending"), "running");
     }
 }

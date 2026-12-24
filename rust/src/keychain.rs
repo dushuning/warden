@@ -28,7 +28,7 @@ unsafe extern "C" {
     ) -> libc::c_int;
 }
 fn call(account: &str, action: i32, input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    ensure!(supported(), "此环境不支持钥匙串");
+    ensure!(supported(), reasons::keychain_unsupported());
     #[cfg(target_os = "macos")]
     {
         let account = std::ffi::CString::new(account)?;
@@ -61,7 +61,7 @@ fn call(account: &str, action: i32, input: &[u8]) -> Result<Zeroizing<Vec<u8>>> 
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (account, action, input);
-        anyhow::bail!("此环境不支持钥匙串")
+        anyhow::bail!(reasons::keychain_unsupported())
     }
 }
 pub fn saved(account: &str) -> bool {

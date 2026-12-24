@@ -119,7 +119,7 @@ impl Vault {
             Ok(p) => p,
             Err(_) => {
                 key.zeroize();
-                bail!("主密码错误");
+                bail!(reasons::master_wrong());
             }
         };
         let parsed = serde_json::from_slice::<Value>(&plain);

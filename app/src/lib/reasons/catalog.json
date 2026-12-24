@@ -1,0 +1,2132 @@
+[
+  {
+    "code": "quote_unclosed",
+    "params": [],
+    "template": "A quote is not closed"
+  },
+  {
+    "code": "sql_backslash_escape",
+    "params": [],
+    "template": "Backslash escapes are not supported inside SQL quotes; double the quote character instead"
+  },
+  {
+    "code": "sql_quote_unclosed",
+    "params": [],
+    "template": "A SQL quote is not closed"
+  },
+  {
+    "code": "sql_executable_comment",
+    "params": [],
+    "template": "Executable comments are not allowed"
+  },
+  {
+    "code": "sql_comment_unclosed",
+    "params": [],
+    "template": "A SQL comment is not closed"
+  },
+  {
+    "code": "content_empty",
+    "params": [],
+    "template": "The statement or command is empty"
+  },
+  {
+    "code": "multiple_statements",
+    "params": [],
+    "template": "Only one statement can be executed at a time"
+  },
+  {
+    "code": "multiple_statements_semicolon",
+    "params": [],
+    "template": "Only one statement can be executed at a time (write a semicolon inside a string as CHAR(59))"
+  },
+  {
+    "code": "readonly_select_into",
+    "params": [],
+    "template": "A read-only connection does not allow SELECT ... INTO (it writes to a table, variable or file)"
+  },
+  {
+    "code": "readonly_modifying_subquery",
+    "params": [],
+    "template": "A read-only connection does not allow modifying data inside WITH or a subquery"
+  },
+  {
+    "code": "readonly_locking_read",
+    "params": [],
+    "template": "A read-only connection does not allow locking reads (FOR UPDATE / FOR SHARE)"
+  },
+  {
+    "code": "readonly_settings_format",
+    "params": [],
+    "template": "A read-only connection does not allow SETTINGS or FORMAT clauses"
+  },
+  {
+    "code": "readonly_pipe_syntax",
+    "params": [],
+    "template": "A read-only connection does not support pipe query syntax"
+  },
+  {
+    "code": "readonly_table_function",
+    "params": [
+      "name"
+    ],
+    "template": "A read-only connection does not allow the table function {name} (it reaches files, the network or other servers outside the database)"
+  },
+  {
+    "code": "readonly_unparsed",
+    "params": [
+      "detail"
+    ],
+    "template": "This SQL could not be parsed on a read-only connection, so it was refused to be safe: {detail}"
+  },
+  {
+    "code": "readonly_control_chars",
+    "params": [],
+    "template": "SQL on a read-only connection must not contain control characters"
+  },
+  {
+    "code": "sqlserver_readonly_comments",
+    "params": [],
+    "template": "A read-only SQL Server connection does not accept SQL with comments; remove -- and /* */ comments and try again"
+  },
+  {
+    "code": "readonly_number_identifier",
+    "params": [],
+    "template": "On a read-only connection a number must not be followed directly by an identifier; separate them with a space"
+  },
+  {
+    "code": "readonly_next_value",
+    "params": [],
+    "template": "A read-only connection cannot use NEXT VALUE FOR (it advances a sequence)"
+  },
+  {
+    "code": "sqlserver_readonly_word",
+    "params": [
+      "word"
+    ],
+    "template": "A read-only connection allows a single SELECT / WITH query only, and it must not contain {word}"
+  },
+  {
+    "code": "sqlserver_readonly_select_only",
+    "params": [],
+    "template": "A read-only connection allows SELECT / WITH queries only"
+  },
+  {
+    "code": "readonly_into_or_lock",
+    "params": [],
+    "template": "A read-only connection does not allow INTO (export to a file, write to a table or variable) or locking reads"
+  },
+  {
+    "code": "readonly_pragma",
+    "params": [],
+    "template": "A read-only connection allows only PRAGMAs that show structure (such as table_info and index_list)"
+  },
+  {
+    "code": "readonly_explain_analyze",
+    "params": [],
+    "template": "A read-only connection does not allow EXPLAIN ANALYZE (it actually runs the statement)"
+  },
+  {
+    "code": "sqlite_readonly_statements",
+    "params": [],
+    "template": "A read-only connection allows only SELECT, WITH, EXPLAIN and PRAGMAs that show structure"
+  },
+  {
+    "code": "readonly_statements",
+    "params": [],
+    "template": "A read-only connection allows only SELECT, SHOW, DESCRIBE, EXPLAIN and WITH"
+  },
+  {
+    "code": "readonly_function",
+    "params": [
+      "name"
+    ],
+    "template": "A read-only connection does not allow calling {name}"
+  },
+  {
+    "code": "sudo_systemctl_shape",
+    "params": [],
+    "template": "sudo is accepted only as \"sudo systemctl <action> <one service>\", with no options, extra services or other commands"
+  },
+  {
+    "code": "sudo_systemctl_verb",
+    "params": [
+      "verb"
+    ],
+    "template": "sudo systemctl does not support the {verb} action"
+  },
+  {
+    "code": "sudo_unit_name",
+    "params": [],
+    "template": "The service name contains unsupported characters"
+  },
+  {
+    "code": "sudo_service_not_granted",
+    "params": [],
+    "template": "This service or action is not in the sudo service list of the connection"
+  },
+  {
+    "code": "sudo_systemctl_readonly",
+    "params": [],
+    "template": "With read-only permission, sudo systemctl allows only actions that view state"
+  },
+  {
+    "code": "sudo_not_enabled",
+    "params": [],
+    "template": "sudo is not enabled on this connection; if root is needed, ask the user to turn on \"Allow sudo\" for the connection in Warden"
+  },
+  {
+    "code": "sudo_shape",
+    "params": [],
+    "template": "sudo is accepted only as \"sudo <command>\", without options such as -u, -i or -s"
+  },
+  {
+    "code": "sudo_protected_file",
+    "params": [
+      "path"
+    ],
+    "template": "Reading account passwords, sudo rules or private keys as root is not allowed ({path})"
+  },
+  {
+    "code": "restricted_protected_file",
+    "params": [
+      "path"
+    ],
+    "template": "A restricted connection does not allow reading private keys, keyrings, process environments or device files ({path}); if it is really needed, ask the user to log in and look themselves"
+  },
+  {
+    "code": "path_denied",
+    "params": [],
+    "template": "The command touches a denied path (best-effort check), so the request was refused"
+  },
+  {
+    "code": "path_outside_allowed",
+    "params": [],
+    "template": "The path is outside the directories this connection allows (best-effort check), so the request was refused"
+  },
+  {
+    "code": "path_view_only",
+    "params": [],
+    "template": "Only view commands are allowed in this directory (best-effort check), so the request was refused"
+  },
+  {
+    "code": "clickhouse_settings",
+    "params": [],
+    "template": "A ClickHouse query must not override the output format, export to a file or change settings"
+  },
+  {
+    "code": "redis_blocking",
+    "params": [
+      "name"
+    ],
+    "template": "{name} holds the connection open or affects the server, so it cannot be run through Warden"
+  },
+  {
+    "code": "redis_cluster_subcommand",
+    "params": [
+      "allowed",
+      "sub"
+    ],
+    "template": "CLUSTER allows only subcommands that view state ({allowed}), not {sub}"
+  },
+  {
+    "code": "redis_admin",
+    "params": [
+      "name"
+    ],
+    "template": "Redis administration, scripting and cross-database commands cannot be run through Warden: {name}"
+  },
+  {
+    "code": "redis_client_state",
+    "params": [],
+    "template": "Changing Redis client or connection state through Warden is not allowed"
+  },
+  {
+    "code": "redis_keys",
+    "params": [],
+    "template": "KEYS blocks the whole Redis server on a large database; use SCAN 0 MATCH <pattern> COUNT 100 instead"
+  },
+  {
+    "code": "redis_readonly_command",
+    "params": [
+      "name"
+    ],
+    "template": "A read-only connection allows only read commands, and {name} is not one of them"
+  },
+  {
+    "code": "redis_readonly_subcommand",
+    "params": [
+      "name",
+      "sub"
+    ],
+    "template": "A read-only connection does not allow {name} {sub}"
+  },
+  {
+    "code": "restricted_command_too_long",
+    "params": [
+      "limit_kb"
+    ],
+    "template": "The command is too long for a restricted connection (limit {limit_kb} KB); split it into several commands"
+  },
+  {
+    "code": "connection_type_invalid",
+    "params": [],
+    "template": "The connection type is not valid"
+  },
+  {
+    "code": "restricted_multiline",
+    "params": [],
+    "template": "A restricted command must be written on one line"
+  },
+  {
+    "code": "restricted_history",
+    "params": [],
+    "template": "In a restricted command, ! may only be followed by a space, = or ( (csh treats anything else as history substitution, even inside quotes)"
+  },
+  {
+    "code": "restricted_single_quote_backslash",
+    "params": [],
+    "template": "Text inside single quotes must not end with a backslash (shells disagree on how to read it)"
+  },
+  {
+    "code": "restricted_backtick",
+    "params": [],
+    "template": "Backticks (command substitution) are not allowed in a restricted command"
+  },
+  {
+    "code": "restricted_escaped_quote",
+    "params": [],
+    "template": "Inside double quotes, \\\" cannot be used to escape a quote (csh does not read it that way); wrap the whole argument in single quotes instead"
+  },
+  {
+    "code": "restricted_dollar",
+    "params": [],
+    "template": "Inside double quotes, $ may only appear at the end of a regular expression; otherwise use single quotes ($ is not expanded inside single quotes)"
+  },
+  {
+    "code": "restricted_unquoted",
+    "params": [],
+    "template": "Outside quotes, a restricted command does not allow redirection, background &, $, backticks, parentheses, backslashes or #; put arguments with special characters, such as regular expressions, in single quotes (pipes, ;, && and || are allowed, and every stage must itself be allowed)"
+  },
+  {
+    "code": "restricted_empty_stage",
+    "params": [],
+    "template": "Each side of a pipe, ;, && or || must be a complete command"
+  },
+  {
+    "code": "command_not_allowed",
+    "params": [
+      "command"
+    ],
+    "template": "The command {command} is not in the allowlist of this connection"
+  },
+  {
+    "code": "mongo_not_object",
+    "params": [],
+    "template": "A MongoDB operation must be a JSON object"
+  },
+  {
+    "code": "mongo_unsupported",
+    "params": [],
+    "template": "This MongoDB operation is not supported"
+  },
+  {
+    "code": "mongo_readonly",
+    "params": [],
+    "template": "A read-only MongoDB connection does not allow writes"
+  },
+  {
+    "code": "mongo_collection",
+    "params": [],
+    "template": "The collection name is not valid or names a system collection"
+  },
+  {
+    "code": "mongo_unsafe",
+    "params": [],
+    "template": "MongoDB operations must not use system collections, invalid aggregation sources, aggregations that write output, or server-side JavaScript"
+  },
+  {
+    "code": "mongo_pipeline",
+    "params": [],
+    "template": "pipeline must be an array"
+  },
+  {
+    "code": "http_request_not_json",
+    "params": [],
+    "template": "The request must be a JSON string, such as {{\"method\":\"GET\",\"path\":\"/api/v1/status\"}}"
+  },
+  {
+    "code": "http_request_not_object",
+    "params": [],
+    "template": "The request must be a JSON object"
+  },
+  {
+    "code": "http_unknown_field",
+    "params": [
+      "key"
+    ],
+    "template": "Unknown field in the request: {key} (available: method, path, query, body, headers)"
+  },
+  {
+    "code": "http_method",
+    "params": [
+      "allowed"
+    ],
+    "template": "Unsupported HTTP method (available: {allowed})"
+  },
+  {
+    "code": "http_path",
+    "params": [],
+    "template": "path must start with / and must not contain a host name, query parameters (put them in query), % escapes or .."
+  },
+  {
+    "code": "http_query_value",
+    "params": [],
+    "template": "Values in query must be strings, numbers or booleans"
+  },
+  {
+    "code": "http_query_shape",
+    "params": [],
+    "template": "query must be an object, such as {{\"limit\":10}}"
+  },
+  {
+    "code": "http_header_forbidden",
+    "params": [
+      "name"
+    ],
+    "template": "The header {name} cannot be set: only Accept, Content-Type and Accept-Language can, and Warden adds the authentication header"
+  },
+  {
+    "code": "http_header_value",
+    "params": [],
+    "template": "Header values must be strings without line breaks"
+  },
+  {
+    "code": "http_headers_shape",
+    "params": [],
+    "template": "headers must be an object"
+  },
+  {
+    "code": "http_readonly_method",
+    "params": [],
+    "template": "A read-only connection allows only GET and HEAD requests"
+  },
+  {
+    "code": "http_readonly_body",
+    "params": [],
+    "template": "A request on a read-only connection must not have a body"
+  },
+  {
+    "code": "http_path_not_allowed",
+    "params": [
+      "path"
+    ],
+    "template": "This connection allows only specific paths (see allowedPaths from list_connections), and {path} is not one of them"
+  },
+  {
+    "code": "search_method",
+    "params": [],
+    "template": "Unsupported HTTP method"
+  },
+  {
+    "code": "search_path",
+    "params": [],
+    "template": "Only absolute paths within the service are allowed, not URLs, escaped paths or query parameters"
+  },
+  {
+    "code": "search_readonly",
+    "params": [],
+    "template": "A read-only search connection allows only searches, document reads and specific metadata endpoints"
+  },
+  {
+    "code": "search_document_path",
+    "params": [],
+    "template": "The document path is not valid"
+  },
+  {
+    "code": "search_size",
+    "params": [],
+    "template": "The search size must not exceed 2000"
+  },
+  {
+    "code": "view_flag_modifies",
+    "params": [
+      "entry",
+      "token"
+    ],
+    "template": "View-only mode does not allow {entry} with {token} (it may change the system); switch the connection to a custom allowlist if it is needed"
+  },
+  {
+    "code": "view_flag_unknown",
+    "params": [
+      "entry",
+      "token"
+    ],
+    "template": "View-only mode allows only the common viewing options of {entry}, and {token} is not one of them; switch the connection to a custom allowlist if it is needed"
+  },
+  {
+    "code": "view_glob",
+    "params": [
+      "entry",
+      "pattern"
+    ],
+    "template": "View-only mode does not allow wildcards in the arguments of {entry} ({pattern} may expand to several files); write the exact file name"
+  },
+  {
+    "code": "view_property_required",
+    "params": [
+      "entry"
+    ],
+    "template": "In view-only mode, {entry} must name the properties to show with -p (the full output includes the unit environment, which often holds passwords)"
+  },
+  {
+    "code": "view_unit_environment",
+    "params": [
+      "entry",
+      "word"
+    ],
+    "template": "View-only mode does not allow {entry} to read {word} (the unit environment often holds passwords)"
+  },
+  {
+    "code": "view_git_signature",
+    "params": [
+      "entry",
+      "format"
+    ],
+    "template": "View-only mode does not allow signature placeholders starting with %G in the format of {entry} ({format} would run gpg)"
+  },
+  {
+    "code": "view_ps_environment",
+    "params": [
+      "word"
+    ],
+    "template": "View-only mode does not allow ps with {word}: the e in it is read as \"show process environments\", which often hold passwords. To list all processes use only ps -ef, ps -eo <columns> or ps aux, without mixing styles"
+  },
+  {
+    "code": "jump_too_deep",
+    "params": [],
+    "template": "Jump hosts are nested more than 3 levels deep (possibly a loop)"
+  },
+  {
+    "code": "jump_missing",
+    "params": [],
+    "template": "The jump host does not exist"
+  },
+  {
+    "code": "jump_not_ssh",
+    "params": [],
+    "template": "A jump host must be a Linux (SSH) connection"
+  },
+  {
+    "code": "rules_table_function",
+    "params": [
+      "name"
+    ],
+    "template": "A connection with table or column restrictions does not allow the table function {name} (it names the table to read as a string, which the restrictions cannot check)"
+  },
+  {
+    "code": "rules_column_alias",
+    "params": [],
+    "template": "Columns of a table with column restrictions cannot be renamed in an alias; use the original column names"
+  },
+  {
+    "code": "rules_table_statement",
+    "params": [],
+    "template": "With a column-restricted table, the TABLE statement can only be used on its own; list the columns by name in subqueries, CTEs and UNIONs"
+  },
+  {
+    "code": "rules_expr_wildcard",
+    "params": [],
+    "template": "With a column-restricted table, .* cannot be applied to an expression; list the columns by name"
+  },
+  {
+    "code": "rules_wildcard_outer_only",
+    "params": [],
+    "template": "With a column-restricted table, * can only be used in the column list of the outermost query; list the columns by name in subqueries, CTEs, UNIONs and writes"
+  },
+  {
+    "code": "rules_wildcard_modifiers",
+    "params": [],
+    "template": "With a column-restricted table, * cannot take modifiers such as EXCEPT or REPLACE; list the columns by name"
+  },
+  {
+    "code": "rules_wildcard_in_expr",
+    "params": [],
+    "template": "With a column-restricted table, * cannot be used inside an expression; list the columns by name"
+  },
+  {
+    "code": "rules_whole_row",
+    "params": [
+      "name"
+    ],
+    "template": "{name} is a column-restricted table or its alias and cannot be referenced as a whole row; list the columns by name"
+  },
+  {
+    "code": "rules_column_pattern",
+    "params": [],
+    "template": "With a column-restricted table, columns cannot be selected by pattern; list the columns by name"
+  },
+  {
+    "code": "rules_wildcard_function",
+    "params": [],
+    "template": "With a column-restricted table, * can only be used in count(*), not passed to other functions"
+  },
+  {
+    "code": "rules_unicode_escape",
+    "params": [],
+    "template": "A connection with table or column restrictions does not accept names written with U& escapes"
+  },
+  {
+    "code": "rules_unrecognized",
+    "params": [
+      "detail"
+    ],
+    "template": "This connection has table or column restrictions and this SQL could not be read reliably, so it was refused: {detail}"
+  },
+  {
+    "code": "rules_confusable_name",
+    "params": [],
+    "template": "A connection with table or column restrictions does not accept names with diacritics or full-width letters (the database may treat them as plain letters)"
+  },
+  {
+    "code": "rules_table_denied",
+    "params": [
+      "table"
+    ],
+    "template": "This connection denies access to the table {table} (the name must not appear in the statement)"
+  },
+  {
+    "code": "rules_column_denied",
+    "params": [
+      "table",
+      "column"
+    ],
+    "template": "This connection denies reading the column {table}.{column} (the name must not appear in statements that involve {table}; other columns can be queried as usual)"
+  },
+  {
+    "code": "rules_word_denied",
+    "params": [
+      "word"
+    ],
+    "template": "A connection with table or column restrictions does not allow {word} (it can read data around the restrictions)"
+  },
+  {
+    "code": "rules_double_dash",
+    "params": [],
+    "template": "A connection with table or column restrictions requires a space after -- (a comment), or consecutive minus signs written as a - -b"
+  },
+  {
+    "code": "rules_unparsed",
+    "params": [
+      "detail"
+    ],
+    "template": "This connection has table or column restrictions and this SQL could not be parsed, so it was refused: {detail}"
+  },
+  {
+    "code": "rules_procedures",
+    "params": [],
+    "template": "A connection with table or column restrictions does not allow prepared statements, or calling or creating stored procedures, functions and triggers (the SQL inside them cannot be checked)"
+  },
+  {
+    "code": "rules_structure",
+    "params": [],
+    "template": "A table with column restrictions can only be queried or have rows inserted, updated and deleted; its structure cannot be changed and it cannot be used in a view or copied elsewhere"
+  },
+  {
+    "code": "rules_natural_join",
+    "params": [],
+    "template": "With a column-restricted table, NATURAL JOIN cannot be used (it compares denied columns implicitly); write the ON condition explicitly"
+  },
+  {
+    "code": "rules_into",
+    "params": [],
+    "template": "With a column-restricted table, a query cannot use INTO (writing to a variable, table or file)"
+  },
+  {
+    "code": "rules_order_by_ordinal",
+    "params": [],
+    "template": "With a column-restricted table, SELECT * cannot be ordered or grouped by column position (it may sort by a denied column); use column names"
+  },
+  {
+    "code": "vault_locked_unlock_in_app",
+    "params": [],
+    "template": "Warden is locked; unlock it with the master password in the Warden app"
+  },
+  {
+    "code": "vault_locked",
+    "params": [],
+    "template": "Warden is locked"
+  },
+  {
+    "code": "token_missing",
+    "params": [],
+    "template": "The access token is missing"
+  },
+  {
+    "code": "token_expired",
+    "params": [],
+    "template": "The token has expired; issue a new one in Warden"
+  },
+  {
+    "code": "token_disabled",
+    "params": [],
+    "template": "The token has been disabled by the administrator; re-enable it under AI Tokens in Warden"
+  },
+  {
+    "code": "token_invalid",
+    "params": [],
+    "template": "The token is not valid or has been revoked"
+  },
+  {
+    "code": "token_no_longer_valid",
+    "params": [],
+    "template": "The token is no longer valid"
+  },
+  {
+    "code": "token_no_longer_valid_retry",
+    "params": [],
+    "template": "The token is no longer valid; send the request again"
+  },
+  {
+    "code": "connection_not_found",
+    "params": [
+      "name"
+    ],
+    "template": "There is no connection named \"{name}\""
+  },
+  {
+    "code": "connection_out_of_scope",
+    "params": [
+      "name"
+    ],
+    "template": "The token is not allowed to access the connection \"{name}\""
+  },
+  {
+    "code": "connection_disabled",
+    "params": [
+      "name"
+    ],
+    "template": "The connection \"{name}\" has been disabled by the administrator"
+  },
+  {
+    "code": "jump_disabled",
+    "params": [
+      "name",
+      "jump"
+    ],
+    "template": "The jump host \"{jump}\" used by the connection \"{name}\" has been disabled by the administrator"
+  },
+  {
+    "code": "connection_type_mismatch",
+    "params": [],
+    "template": "The connection is of a different type than this tool expects"
+  },
+  {
+    "code": "limit_out_of_range",
+    "params": [],
+    "template": "limit must be an integer from 1 to 2000"
+  },
+  {
+    "code": "connection_unavailable",
+    "params": [],
+    "template": "The connection does not exist or the token is not allowed to access it"
+  },
+  {
+    "code": "describe_unsupported",
+    "params": [],
+    "template": "Structure discovery is not supported for this connection type yet; read the metadata with its query tool"
+  },
+  {
+    "code": "authorization_changed_recheck",
+    "params": [],
+    "template": "Authorization or approval settings changed, so it was not run; check the policy again"
+  },
+  {
+    "code": "audit_write_failed",
+    "params": [
+      "detail"
+    ],
+    "template": "Writing the audit record failed, so it was not run: {detail}"
+  },
+  {
+    "code": "grep_no_match",
+    "params": [],
+    "template": "No match found (grep exit code 1)"
+  },
+  {
+    "code": "exit_nonzero",
+    "params": [
+      "code"
+    ],
+    "template": "The command ran and exited with code {code}; its output was returned and it may have only partly succeeded"
+  },
+  {
+    "code": "result_truncated",
+    "params": [],
+    "template": "The result was truncated"
+  },
+  {
+    "code": "readonly_transaction_refused",
+    "params": [
+      "detail"
+    ],
+    "template": "Read-only connection: the write was refused by the read-only transaction of the database ({detail})"
+  },
+  {
+    "code": "vault_locked_ssh_cancelled",
+    "params": [],
+    "template": "Warden is locked, so SSH authentication was cancelled"
+  },
+  {
+    "code": "ssh_fingerprint_mismatch",
+    "params": [
+      "identity",
+      "saved",
+      "current"
+    ],
+    "template": "The SSH server fingerprint does not match ({identity}). No credentials were sent. Saved: {saved}; now: {current}. Verify the identity of the server before resetting trust."
+  },
+  {
+    "code": "token_busy",
+    "params": [
+      "limit"
+    ],
+    "template": "This token already has {limit} requests running; wait for them to finish and try again"
+  },
+  {
+    "code": "token_rate_limited",
+    "params": [
+      "limit"
+    ],
+    "template": "This token can run at most {limit} requests a minute; wait a minute and try again"
+  },
+  {
+    "code": "approval_resume_busy",
+    "params": [],
+    "template": "All execution slots are busy, so it was not run; ask for approval again shortly"
+  },
+  {
+    "code": "approval_allowed",
+    "params": [],
+    "template": "Approved by a person"
+  },
+  {
+    "code": "approval_denied",
+    "params": [],
+    "template": "Refused by a person, so it was not run"
+  },
+  {
+    "code": "approval_timed_out",
+    "params": [
+      "seconds"
+    ],
+    "template": "Nobody approved it within {seconds} seconds, so it was not run"
+  },
+  {
+    "code": "approval_reviewer_offline",
+    "params": [],
+    "template": "The Warden app went offline or was locked, so it was not run"
+  },
+  {
+    "code": "approval_cancelled",
+    "params": [],
+    "template": "The approval was cancelled, so it was not run"
+  },
+  {
+    "code": "approval_authorization_changed",
+    "params": [],
+    "template": "Authorization, the connection or approval settings changed, so it was not run"
+  },
+  {
+    "code": "approval_reviewer_needed",
+    "params": [],
+    "template": "Open and unlock Warden: writes need to be approved by a person"
+  },
+  {
+    "code": "approval_queue_full",
+    "params": [],
+    "template": "Too many requests are waiting for approval; handle the existing ones and try again"
+  },
+  {
+    "code": "approval_token_queue_full",
+    "params": [],
+    "template": "This token has too many requests waiting for approval; handle the existing ones and try again"
+  },
+  {
+    "code": "approval_gone",
+    "params": [],
+    "template": "The approval request no longer exists"
+  },
+  {
+    "code": "approval_settled",
+    "params": [],
+    "template": "The approval request has already been decided or has expired"
+  },
+  {
+    "code": "token_expiry_both",
+    "params": [],
+    "template": "Give the validity either as a number of days or as an expiry time, not both"
+  },
+  {
+    "code": "token_expiry_format",
+    "params": [],
+    "template": "The expiry time is not in a valid format"
+  },
+  {
+    "code": "token_expiry_range",
+    "params": [],
+    "template": "The expiry time must be in the future and no more than ten years away"
+  },
+  {
+    "code": "token_validity_invalid",
+    "params": [],
+    "template": "The token validity is not valid"
+  },
+  {
+    "code": "keychain_already_unlocked",
+    "params": [],
+    "template": "The vault is already unlocked, so the Keychain is not needed"
+  },
+  {
+    "code": "keychain_busy",
+    "params": [],
+    "template": "macOS is confirming the unlock; please wait"
+  },
+  {
+    "code": "keychain_rate_limited",
+    "params": [],
+    "template": "Too many Keychain unlock requests; try again shortly"
+  },
+  {
+    "code": "master_blocked",
+    "params": [],
+    "template": "Too many wrong master passwords; try again in 5 minutes"
+  },
+  {
+    "code": "master_wrong",
+    "params": [],
+    "template": "The master password is wrong"
+  },
+  {
+    "code": "http_settings_unsupported",
+    "params": [],
+    "template": "This connection type does not support HTTP API settings"
+  },
+  {
+    "code": "http_base_path",
+    "params": [],
+    "template": "The base path must start with / and must not contain query parameters, % escapes or .."
+  },
+  {
+    "code": "http_auth_header_name",
+    "params": [],
+    "template": "The authentication header name may contain only letters, digits, - and _, and must not be a header of the request itself such as Host or Content-Type"
+  },
+  {
+    "code": "http_auth_header_value",
+    "params": [],
+    "template": "The authentication header value must not contain line breaks"
+  },
+  {
+    "code": "http_allowed_paths_limit",
+    "params": [
+      "limit"
+    ],
+    "template": "At most {limit} allowed paths can be set"
+  },
+  {
+    "code": "http_allowed_path",
+    "params": [
+      "prefix"
+    ],
+    "template": "An allowed path must start with / and must not contain query parameters, % escapes or ..: {prefix}"
+  },
+  {
+    "code": "http_allowed_paths_shape",
+    "params": [],
+    "template": "The allowed paths are not in a valid format"
+  },
+  {
+    "code": "move_jump_needs_master",
+    "params": [],
+    "template": "Other connections use this one as a jump host; verify the master password before changing its address"
+  },
+  {
+    "code": "move_needs_credentials",
+    "params": [],
+    "template": "The address or jump host changed: enter the password or private key again, or verify the master password to keep using the saved credentials"
+  },
+  {
+    "code": "token_scope_shape",
+    "params": [],
+    "template": "The connection scope is not in a valid format"
+  },
+  {
+    "code": "token_modes_shape",
+    "params": [],
+    "template": "The connection permissions are not in a valid format"
+  },
+  {
+    "code": "token_modes_readonly_only",
+    "params": [],
+    "template": "A connection permission on a token can only be set to read-only"
+  },
+  {
+    "code": "private_key_format",
+    "params": [],
+    "template": "This is not a private key file (it should start with -----BEGIN)"
+  },
+  {
+    "code": "environment_invalid",
+    "params": [],
+    "template": "The environment tag is not valid"
+  },
+  {
+    "code": "mask_secrets_shape",
+    "params": [],
+    "template": "Masking of sensitive columns can only be on or off"
+  },
+  {
+    "code": "write_approval_shape",
+    "params": [],
+    "template": "Human approval for writes can only be on or off"
+  },
+  {
+    "code": "group_shape",
+    "params": [],
+    "template": "The group name is not in a valid format"
+  },
+  {
+    "code": "group_too_long",
+    "params": [
+      "limit"
+    ],
+    "template": "A group name can have at most {limit} characters and no line breaks"
+  },
+  {
+    "code": "timeout_range",
+    "params": [
+      "min",
+      "max"
+    ],
+    "template": "The query timeout must be a whole number of seconds from {min} to {max}"
+  },
+  {
+    "code": "sqlite_file_missing",
+    "params": [],
+    "template": "Choose an existing SQLite database file (absolute path)"
+  },
+  {
+    "code": "host_invalid",
+    "params": [],
+    "template": "Enter a host name or an IP address, not a URL"
+  },
+  {
+    "code": "jump_unsupported",
+    "params": [],
+    "template": "This connection type does not support an SSH jump host"
+  },
+  {
+    "code": "connection_missing",
+    "params": [],
+    "template": "The connection does not exist"
+  },
+  {
+    "code": "clear_secrets_shape",
+    "params": [],
+    "template": "The list of credential fields to clear is not in a valid format"
+  },
+  {
+    "code": "clear_secret_unknown",
+    "params": [
+      "name"
+    ],
+    "template": "The field {name} cannot be cleared"
+  },
+  {
+    "code": "allowlist_shape",
+    "params": [],
+    "template": "The command allowlist is not in a valid format"
+  },
+  {
+    "code": "ssh_policy_invalid",
+    "params": [],
+    "template": "The SSH command policy is not valid"
+  },
+  {
+    "code": "denied_paths_shape",
+    "params": [],
+    "template": "The denied paths are not in a valid format"
+  },
+  {
+    "code": "denied_paths_limit",
+    "params": [
+      "limit"
+    ],
+    "template": "At most {limit} denied paths can be set"
+  },
+  {
+    "code": "denied_path_relative",
+    "params": [],
+    "template": "A denied path must be absolute"
+  },
+  {
+    "code": "denied_path_root",
+    "params": [],
+    "template": "The whole root directory cannot be denied"
+  },
+  {
+    "code": "sudo_services_shape",
+    "params": [],
+    "template": "The sudo service list is not in a valid format"
+  },
+  {
+    "code": "config_paths_shape",
+    "params": [],
+    "template": "The allowed directories are not in a valid format"
+  },
+  {
+    "code": "allow_sudo_shape",
+    "params": [],
+    "template": "Allow sudo can only be on or off"
+  },
+  {
+    "code": "sudo_services_limit",
+    "params": [
+      "limit"
+    ],
+    "template": "At most {limit} sudo services can be set"
+  },
+  {
+    "code": "sudo_service_name",
+    "params": [
+      "name"
+    ],
+    "template": "The service name is not valid: {name} (only letters, digits and _ . @ : - are allowed)"
+  },
+  {
+    "code": "sudo_service_operation",
+    "params": [
+      "name",
+      "op",
+      "allowed"
+    ],
+    "template": "The action {op} of the service {name} is not supported; available: {allowed}"
+  },
+  {
+    "code": "sudo_service_no_operations",
+    "params": [
+      "name"
+    ],
+    "template": "The service {name} has no allowed actions"
+  },
+  {
+    "code": "sudo_service_duplicate",
+    "params": [
+      "name"
+    ],
+    "template": "The service {name} is listed more than once"
+  },
+  {
+    "code": "config_paths_limit",
+    "params": [
+      "limit"
+    ],
+    "template": "At most {limit} allowed directories can be set"
+  },
+  {
+    "code": "config_path_relative",
+    "params": [],
+    "template": "An allowed directory must be an absolute path"
+  },
+  {
+    "code": "config_path_root",
+    "params": [],
+    "template": "An allowed directory cannot be the root directory; leave the list empty when no limit is needed"
+  },
+  {
+    "code": "config_path_access",
+    "params": [
+      "path"
+    ],
+    "template": "The permission of the directory {path} must be read or read_write"
+  },
+  {
+    "code": "config_path_duplicate",
+    "params": [
+      "path"
+    ],
+    "template": "The directory {path} is listed more than once"
+  },
+  {
+    "code": "mac_asleep",
+    "params": [],
+    "template": "The Mac is asleep; wake it and unlock again"
+  },
+  {
+    "code": "keychain_shell_only",
+    "params": [],
+    "template": "Keychain unlock can only be used from the Warden app"
+  },
+  {
+    "code": "keychain_unsupported",
+    "params": [],
+    "template": "The Keychain is not supported in this environment"
+  },
+  {
+    "code": "unlock_request_stale",
+    "params": [],
+    "template": "The unlock request is no longer valid; try again"
+  },
+  {
+    "code": "session_required",
+    "params": [],
+    "template": "Enter the master password first"
+  },
+  {
+    "code": "token_unusable",
+    "params": [],
+    "template": "The token does not exist, has been revoked or has expired"
+  },
+  {
+    "code": "token_secret_invalid",
+    "params": [],
+    "template": "The token text is not valid; get the setup details again"
+  },
+  {
+    "code": "fingerprint_changed",
+    "params": [],
+    "template": "The fingerprint record has changed; look at it again"
+  },
+  {
+    "code": "fingerprint_missing",
+    "params": [],
+    "template": "The fingerprint record does not exist"
+  },
+  {
+    "code": "permission_changed",
+    "params": [],
+    "template": "The permission has changed; refresh and try again"
+  },
+  {
+    "code": "readonly_shape",
+    "params": [],
+    "template": "The read-only setting is not in a valid format"
+  },
+  {
+    "code": "ssh_permission_inconsistent",
+    "params": [],
+    "template": "The SSH permission settings contradict each other"
+  },
+  {
+    "code": "command_list_shape",
+    "params": [],
+    "template": "The command list is not in a valid format"
+  },
+  {
+    "code": "permission_not_changed",
+    "params": [],
+    "template": "The connection or the admin session changed, so the permission was not modified"
+  },
+  {
+    "code": "name_and_type_required",
+    "params": [],
+    "template": "A name and a type are required"
+  },
+  {
+    "code": "connection_name_taken",
+    "params": [],
+    "template": "A connection with this name already exists"
+  },
+  {
+    "code": "enabled_shape",
+    "params": [],
+    "template": "The enabled setting is not in a valid format"
+  },
+  {
+    "code": "connections_changed",
+    "params": [],
+    "template": "The connection list has changed; refresh and try again"
+  },
+  {
+    "code": "connection_used_as_jump",
+    "params": [
+      "users"
+    ],
+    "template": "Other connections still use it as a jump host: {users}"
+  },
+  {
+    "code": "session_gone_no_secret",
+    "params": [],
+    "template": "The admin session is no longer valid, so no credential was returned"
+  },
+  {
+    "code": "connection_changed_no_secret",
+    "params": [],
+    "template": "The connection has changed, so no credential was returned"
+  },
+  {
+    "code": "token_name_required",
+    "params": [],
+    "template": "Enter who this token is for, such as Claude Code"
+  },
+  {
+    "code": "token_missing_record",
+    "params": [],
+    "template": "The token does not exist"
+  },
+  {
+    "code": "token_revoked",
+    "params": [],
+    "template": "The token has been revoked"
+  },
+  {
+    "code": "token_expired_issue_new",
+    "params": [],
+    "template": "The token has expired; issue a new one"
+  },
+  {
+    "code": "token_secret_not_stored",
+    "params": [],
+    "template": "This token was issued before token text was stored, so it cannot be shown again; use the token you saved or issue a new one"
+  },
+  {
+    "code": "token_changed_no_secret",
+    "params": [],
+    "template": "The token has changed, so no credential was returned"
+  },
+  {
+    "code": "token_revoked_no_renew",
+    "params": [],
+    "template": "The token has been revoked and cannot be renewed"
+  },
+  {
+    "code": "token_revoked_no_toggle",
+    "params": [],
+    "template": "The token has been revoked and can no longer be enabled or disabled"
+  },
+  {
+    "code": "token_name_too_long",
+    "params": [
+      "limit"
+    ],
+    "template": "A token name can have at most {limit} characters"
+  },
+  {
+    "code": "export_path_relative",
+    "params": [],
+    "template": "The export path must be absolute"
+  },
+  {
+    "code": "export_format",
+    "params": [],
+    "template": "Export supports only .csv and .json"
+  },
+  {
+    "code": "task_ids_required",
+    "params": [],
+    "template": "tokenId and taskId are required"
+  },
+  {
+    "code": "changes_cursor_invalid",
+    "params": [],
+    "template": "The change cursor or the count is not valid"
+  },
+  {
+    "code": "read_position_invalid",
+    "params": [],
+    "template": "The read position is not valid"
+  },
+  {
+    "code": "approval_decision_invalid",
+    "params": [],
+    "template": "The approval decision is not valid"
+  },
+  {
+    "code": "master_unchanged",
+    "params": [],
+    "template": "The new master password must differ from the current one"
+  },
+  {
+    "code": "master_changed_keychain_stale",
+    "params": [
+      "detail"
+    ],
+    "template": "The master password was changed, but the Keychain could not be updated ({detail}). Unlock with the new master password, and save it to the Keychain again if you want."
+  },
+  {
+    "code": "service_embedded",
+    "params": [],
+    "template": "The gateway runs inside the Warden app and cannot be installed as a background service"
+  },
+  {
+    "code": "service_not_installed",
+    "params": [],
+    "template": "The gateway is not a background service; it stops when the app quits"
+  },
+  {
+    "code": "endpoint_missing",
+    "params": [],
+    "template": "This endpoint does not exist"
+  },
+  {
+    "code": "host_not_local",
+    "params": [],
+    "template": "Warden can only be reached through 127.0.0.1 or localhost"
+  },
+  {
+    "code": "cross_origin",
+    "params": [],
+    "template": "Cross-site access to Warden is not allowed"
+  },
+  {
+    "code": "content_type_json",
+    "params": [],
+    "template": "The request must use application/json"
+  },
+  {
+    "code": "request_unreadable",
+    "params": [],
+    "template": "The request could not be read"
+  },
+  {
+    "code": "request_too_large",
+    "params": [],
+    "template": "The request is larger than 1 MB"
+  },
+  {
+    "code": "json_malformed",
+    "params": [],
+    "template": "The JSON is malformed"
+  },
+  {
+    "code": "ai_capacity_full",
+    "params": [],
+    "template": "All AI request slots are busy; try again shortly"
+  },
+  {
+    "code": "gateway_already_running",
+    "params": [],
+    "template": "A gateway is already running on this data directory"
+  },
+  {
+    "code": "rules_unsupported",
+    "params": [],
+    "template": "This connection type does not support table or column restrictions"
+  },
+  {
+    "code": "rules_shape",
+    "params": [],
+    "template": "The table or column restrictions are not in a valid format"
+  },
+  {
+    "code": "rules_name_invalid",
+    "params": [
+      "name"
+    ],
+    "template": "The name is not valid: {name} (write the name itself, without a database name, quotes or spaces)"
+  },
+  {
+    "code": "rules_tables_limit",
+    "params": [
+      "limit"
+    ],
+    "template": "At most {limit} tables can be denied"
+  },
+  {
+    "code": "rules_table_duplicate",
+    "params": [
+      "table"
+    ],
+    "template": "The column restrictions for the table {table} are listed more than once"
+  },
+  {
+    "code": "rules_table_no_columns",
+    "params": [
+      "table"
+    ],
+    "template": "The table {table} has no columns to deny"
+  },
+  {
+    "code": "rules_columns_limit",
+    "params": [
+      "table",
+      "limit"
+    ],
+    "template": "At most {limit} columns can be denied on the table {table}"
+  },
+  {
+    "code": "rules_column_tables_limit",
+    "params": [
+      "limit"
+    ],
+    "template": "Column restrictions can cover at most {limit} tables"
+  },
+  {
+    "code": "settings_file_damaged",
+    "params": [],
+    "template": "settings.json is damaged or holds invalid settings, so approval for writes has been turned on; save valid settings in Settings to fix this"
+  },
+  {
+    "code": "settings_file_unreadable",
+    "params": [
+      "detail"
+    ],
+    "template": "settings.json could not be read ({detail}), so approval for writes has been turned on; save valid settings in Settings to fix this"
+  },
+  {
+    "code": "settings_file_overruled",
+    "params": [],
+    "template": "The approval-for-writes setting in settings.json differs from the one saved in the vault; the vault value was used"
+  },
+  {
+    "code": "retention_invalid",
+    "params": [],
+    "template": "The audit retention period is not valid"
+  },
+  {
+    "code": "auto_lock_invalid",
+    "params": [],
+    "template": "The auto-lock option is not valid"
+  },
+  {
+    "code": "vault_exists",
+    "params": [],
+    "template": "The vault already exists"
+  },
+  {
+    "code": "master_too_short",
+    "params": [],
+    "template": "The master password must have at least 8 characters"
+  },
+  {
+    "code": "vault_format_unsupported",
+    "params": [],
+    "template": "This vault format is not supported"
+  },
+  {
+    "code": "vault_salt_missing",
+    "params": [],
+    "template": "The vault has no salt"
+  },
+  {
+    "code": "vault_format_damaged",
+    "params": [],
+    "template": "The vault format is damaged"
+  },
+  {
+    "code": "vault_content_damaged",
+    "params": [],
+    "template": "The vault content is damaged"
+  },
+  {
+    "code": "handover_mode_invalid",
+    "params": [],
+    "template": "The run mode is not valid"
+  },
+  {
+    "code": "vault_already_unlocked",
+    "params": [],
+    "template": "The vault is already unlocked"
+  },
+  {
+    "code": "handover_expired",
+    "params": [],
+    "template": "The session handover has expired; unlock with the master password"
+  },
+  {
+    "code": "handover_mode_mismatch",
+    "params": [],
+    "template": "The session handover is for a different run mode"
+  },
+  {
+    "code": "handover_vault_changed",
+    "params": [],
+    "template": "The vault has changed; unlock it again"
+  },
+  {
+    "code": "handover_invalid",
+    "params": [],
+    "template": "The session handover is not valid"
+  },
+  {
+    "code": "keychain_failed",
+    "params": [
+      "status"
+    ],
+    "template": "The Keychain operation did not complete (macOS {status}); you can unlock with the master password"
+  },
+  {
+    "code": "audit_actor_invalid",
+    "params": [],
+    "template": "The event source is not valid"
+  },
+  {
+    "code": "audit_range_invalid",
+    "params": [],
+    "template": "The start time must be before the end time"
+  },
+  {
+    "code": "audit_operation_invalid",
+    "params": [],
+    "template": "The operation type is not valid"
+  },
+  {
+    "code": "audit_query_too_long",
+    "params": [
+      "limit"
+    ],
+    "template": "The search text can have at most {limit} characters"
+  },
+  {
+    "code": "audit_duration_invalid",
+    "params": [],
+    "template": "The duration threshold is not valid"
+  },
+  {
+    "code": "client_unsupported",
+    "params": [],
+    "template": "This AI tool is not supported yet"
+  },
+  {
+    "code": "client_config_not_file",
+    "params": [],
+    "template": "The configuration is not a regular file; set it up manually in the AI tool"
+  },
+  {
+    "code": "client_config_too_large",
+    "params": [],
+    "template": "The configuration file is too large; set it up manually"
+  },
+  {
+    "code": "client_config_json",
+    "params": [],
+    "template": "The configuration is not valid JSON; the file was left unchanged"
+  },
+  {
+    "code": "client_config_not_object",
+    "params": [],
+    "template": "The configuration must be a JSON object; the file was left unchanged"
+  },
+  {
+    "code": "client_config_toml",
+    "params": [],
+    "template": "The configuration is not valid TOML; the file was left unchanged"
+  },
+  {
+    "code": "client_config_structure_kept",
+    "params": [],
+    "template": "The MCP configuration has an unexpected structure; the file was left unchanged"
+  },
+  {
+    "code": "client_config_unreadable",
+    "params": [],
+    "template": "The configuration could not be read safely or is malformed; check the file and try again"
+  },
+  {
+    "code": "client_config_structure",
+    "params": [],
+    "template": "The MCP configuration has an unexpected structure"
+  },
+  {
+    "code": "client_config_path",
+    "params": [],
+    "template": "The configuration path is not valid"
+  },
+  {
+    "code": "client_config_changed",
+    "params": [],
+    "template": "Another program changed the configuration; detect it again before connecting"
+  },
+  {
+    "code": "client_config_exists",
+    "params": [],
+    "template": "A configuration named warden already exists; confirm replacing it and try again"
+  },
+  {
+    "code": "client_config_raced",
+    "params": [],
+    "template": "The configuration changed before it could be written, so it was not overwritten; detect it again"
+  },
+  {
+    "code": "client_backup_cleanup_failed",
+    "params": [],
+    "template": "The configuration was written, but cleaning up old backups failed; check the .warden-backup-* files in the configuration directory"
+  },
+  {
+    "code": "port_out_of_range",
+    "params": [],
+    "template": "The port must be between 1 and 65535"
+  },
+  {
+    "code": "connect_failed",
+    "params": [
+      "host",
+      "port",
+      "detail"
+    ],
+    "template": "Connecting to {host}:{port} failed: {detail}"
+  },
+  {
+    "code": "address_not_found",
+    "params": [
+      "host",
+      "port"
+    ],
+    "template": "Connecting to {host}:{port} failed: the address was not found"
+  },
+  {
+    "code": "name_unresolved",
+    "params": [
+      "detail",
+      "host"
+    ],
+    "template": "{detail}; the name {host} could not be resolved. Private names need the DNS pushed by the VPN: check that the VPN is connected, or enter an IP address instead"
+  },
+  {
+    "code": "private_unreachable",
+    "params": [
+      "detail",
+      "host"
+    ],
+    "template": "{detail}; {host} is a private address, so check that the VPN is connected"
+  },
+  {
+    "code": "remote_failure",
+    "params": [
+      "detail"
+    ],
+    "template": "{detail}"
+  },
+  {
+    "code": "ssh_no_host_key",
+    "params": [],
+    "template": "The SSH server did not provide a host key"
+  },
+  {
+    "code": "ssh_auth_failed",
+    "params": [],
+    "template": "SSH authentication failed"
+  },
+  {
+    "code": "jump_channel_used",
+    "params": [],
+    "template": "The jump channel has already been used"
+  },
+  {
+    "code": "jump_channel_unavailable",
+    "params": [],
+    "template": "The jump channel is not available"
+  },
+  {
+    "code": "jump_connect_failed",
+    "params": [
+      "name",
+      "detail"
+    ],
+    "template": "Connecting to the jump host \"{name}\" failed: {detail}"
+  },
+  {
+    "code": "ssh_login_ok",
+    "params": [],
+    "template": "Login succeeded (only the connection and authentication were checked)"
+  },
+  {
+    "code": "connection_ok",
+    "params": [],
+    "template": "Connected successfully"
+  },
+  {
+    "code": "http_reachable",
+    "params": [
+      "status"
+    ],
+    "template": "Reachable; the root path returned HTTP {status}"
+  },
+  {
+    "code": "http_reachable_refused",
+    "params": [
+      "status"
+    ],
+    "template": "Reachable; the root path returned HTTP {status}, so the service refused this request: check the name and value of the authentication header"
+  },
+  {
+    "code": "ssh_fingerprint_recorded",
+    "params": [
+      "fingerprints"
+    ],
+    "template": "First connection: the server fingerprint was recorded: {fingerprints}. Compare it with the fingerprint from the server administrator; it can be managed later under Settings › SSH server fingerprints"
+  },
+  {
+    "code": "mysql_tls_via_jump",
+    "params": [],
+    "template": "MySQL / MariaDB with TLS cannot go through an SSH jump host yet: the driver cannot verify the server certificate inside the tunnel. Connect directly, or turn TLS off and make sure the network between the jump host and the target is trusted"
+  },
+  {
+    "code": "query_timed_out",
+    "params": [],
+    "template": "The query ran longer than the timeout of the connection and was stopped; narrow the query"
+  },
+  {
+    "code": "result_too_large",
+    "params": [],
+    "template": "The result is larger than 16 MB; narrow the query"
+  },
+  {
+    "code": "sudo_password_missing",
+    "params": [],
+    "template": "This connection has no saved login password, so sudo cannot be verified; enter the password in the connection, or set up passwordless sudo on the server"
+  },
+  {
+    "code": "command_timed_out",
+    "params": [
+      "seconds"
+    ],
+    "template": "The command timed out ({seconds} seconds)"
+  },
+  {
+    "code": "redis_tls_failed",
+    "params": [
+      "detail"
+    ],
+    "template": "The Redis TLS handshake failed: {detail}"
+  },
+  {
+    "code": "redis_reply_too_deep",
+    "params": [],
+    "template": "The Redis reply is nested too deeply"
+  },
+  {
+    "code": "redis_reply_too_large",
+    "params": [],
+    "template": "The Redis reply is larger than 16 MB"
+  },
+  {
+    "code": "redis_disconnected",
+    "params": [],
+    "template": "The Redis connection was closed or the reply is not valid"
+  },
+  {
+    "code": "redis_reply_malformed",
+    "params": [],
+    "template": "The Redis reply is malformed"
+  },
+  {
+    "code": "redis_array_too_large",
+    "params": [],
+    "template": "The Redis array is too large"
+  },
+  {
+    "code": "operation_timed_out",
+    "params": [
+      "system"
+    ],
+    "template": "The {system} operation timed out"
+  },
+  {
+    "code": "readonly_transaction_committed",
+    "params": [],
+    "template": "This statement committed the protective transaction of the read-only connection, so changes in it may have taken effect; check the data and run single queries only"
+  },
+  {
+    "code": "sqlite_readonly",
+    "params": [],
+    "template": "A read-only SQLite connection does not allow writes"
+  },
+  {
+    "code": "windows_jump_https_needs_name",
+    "params": [],
+    "template": "On Windows, HTTPS through a jump host needs the host entered as a name, not an IP address"
+  },
+  {
+    "code": "jump_channel_address",
+    "params": [],
+    "template": "The jump channel address is not valid"
+  },
+  {
+    "code": "http_client_init",
+    "params": [
+      "detail"
+    ],
+    "template": "The HTTP client could not be initialized: {detail}"
+  },
+  {
+    "code": "request_path_invalid",
+    "params": [],
+    "template": "The request path is not valid"
+  },
+  {
+    "code": "remote_http_status",
+    "params": [
+      "status"
+    ],
+    "template": "The remote service returned HTTP {status}"
+  },
+  {
+    "code": "clickhouse_no_rows",
+    "params": [],
+    "template": "ClickHouse did not return JSON data rows"
+  },
+  {
+    "code": "response_not_text",
+    "params": [
+      "status"
+    ],
+    "template": "The response is not text (HTTP {status}), and binary content cannot be returned"
+  },
+  {
+    "code": "mongo_param_not_object",
+    "params": [],
+    "template": "A MongoDB parameter must be a JSON object"
+  },
+  {
+    "code": "gateway_interrupted",
+    "params": [],
+    "template": "The gateway stopped midway, so the result is unknown: check whether it ran on the remote side before retrying"
+  },
+  {
+    "code": "approval_cancelled_by_restart",
+    "params": [],
+    "template": "The gateway restarted, so the approval was cancelled and it was not run"
+  },
+  {
+    "code": "event_ssh_fingerprint_recorded",
+    "params": [
+      "identity",
+      "fingerprint"
+    ],
+    "template": "Recorded the SSH fingerprint on first connection: {identity} {fingerprint}"
+  },
+  {
+    "code": "event_mcp_installed",
+    "params": [
+      "client"
+    ],
+    "template": "Set up global MCP for {client}"
+  },
+  {
+    "code": "event_ssh_trust_removed",
+    "params": [],
+    "template": "Removed trust in an SSH fingerprint after verifying the master password"
+  },
+  {
+    "code": "event_permissions_changed",
+    "params": [
+      "before",
+      "after"
+    ],
+    "template": "Changed the connection permission: {before} → {after}"
+  },
+  {
+    "code": "event_connection_enabled",
+    "params": [],
+    "template": "Re-enabled the connection"
+  },
+  {
+    "code": "event_connection_disabled",
+    "params": [],
+    "template": "Disabled the connection: the AI cannot access it for now"
+  },
+  {
+    "code": "event_secret_viewed",
+    "params": [],
+    "template": "Viewed a saved password"
+  },
+  {
+    "code": "event_token_setup_viewed",
+    "params": [],
+    "template": "Viewed the setup details of a token"
+  },
+  {
+    "code": "event_token_renewed_until",
+    "params": [
+      "name",
+      "date"
+    ],
+    "template": "Renewed the token \"{name}\" until {date}"
+  },
+  {
+    "code": "event_token_renewed_forever",
+    "params": [
+      "name"
+    ],
+    "template": "Renewed the token \"{name}\" with no expiry"
+  },
+  {
+    "code": "event_token_enabled",
+    "params": [
+      "name"
+    ],
+    "template": "Re-enabled the token \"{name}\""
+  },
+  {
+    "code": "event_token_disabled",
+    "params": [
+      "name"
+    ],
+    "template": "Disabled the token \"{name}\": that AI cannot access anything for now"
+  },
+  {
+    "code": "event_token_renamed",
+    "params": [
+      "previous",
+      "name"
+    ],
+    "template": "Renamed the token \"{previous}\" to \"{name}\""
+  },
+  {
+    "code": "event_audit_exported",
+    "params": [
+      "count",
+      "path"
+    ],
+    "template": "Exported {count} audit records to {path}"
+  },
+  {
+    "code": "event_master_changed",
+    "params": [],
+    "template": "Changed the master password"
+  },
+  {
+    "code": "event_auto_locked_sleep",
+    "params": [],
+    "template": "Locked automatically: the Mac went to sleep"
+  },
+  {
+    "code": "event_auto_locked_screen",
+    "params": [],
+    "template": "Locked automatically: the Mac screen was locked"
+  },
+  {
+    "code": "event_connection_moved",
+    "params": [],
+    "template": "Changed the address or jump host and kept the saved credentials"
+  },
+  {
+    "code": "event_connection_created_readonly",
+    "params": [],
+    "template": "Added a connection (read-only)"
+  },
+  {
+    "code": "event_connection_created_writable",
+    "params": [],
+    "template": "Added a connection (writable)"
+  },
+  {
+    "code": "event_rules_changed",
+    "params": [
+      "fields"
+    ],
+    "template": "Changed the access rules: {fields}"
+  },
+  {
+    "code": "event_connection_deleted",
+    "params": [],
+    "template": "Deleted the connection"
+  },
+  {
+    "code": "event_token_issued_some",
+    "params": [
+      "name",
+      "count"
+    ],
+    "template": "Issued the token \"{name}\" for {count} connections"
+  },
+  {
+    "code": "event_token_issued_all",
+    "params": [
+      "name"
+    ],
+    "template": "Issued the token \"{name}\" for all connections, including future ones"
+  },
+  {
+    "code": "event_token_revoked",
+    "params": [
+      "name"
+    ],
+    "template": "Revoked the token \"{name}\""
+  },
+  {
+    "code": "event_token_scope_some",
+    "params": [
+      "name",
+      "count"
+    ],
+    "template": "Changed the scope of the token \"{name}\" to {count} connections"
+  },
+  {
+    "code": "event_token_scope_all",
+    "params": [
+      "name"
+    ],
+    "template": "Changed the scope of the token \"{name}\" to all connections, including future ones"
+  },
+  {
+    "code": "event_write_approval_on",
+    "params": [],
+    "template": "Approval for writes: turned on"
+  },
+  {
+    "code": "event_write_approval_off",
+    "params": [],
+    "template": "Approval for writes: turned off"
+  },
+  {
+    "code": "event_auto_lock_changed",
+    "params": [
+      "from",
+      "to"
+    ],
+    "template": "Auto-lock: {from} → {to}"
+  },
+  {
+    "code": "event_mcp_handshake",
+    "params": [],
+    "template": "MCP handshake"
+  },
+  {
+    "code": "event_tools_listed",
+    "params": [],
+    "template": "Listed the available tools"
+  },
+  {
+    "code": "event_connections_listed",
+    "params": [],
+    "template": "Listed the authorized connections"
+  },
+  {
+    "code": "service_macos_only",
+    "params": [],
+    "template": "Only macOS (launchd) is supported for now"
+  },
+  {
+    "code": "service_port_in_use",
+    "params": [
+      "port"
+    ],
+    "template": "Port {port} is already in use; quit the Warden app or the manually started gateway first"
+  },
+  {
+    "code": "service_port_still_in_use",
+    "params": [
+      "port"
+    ],
+    "template": "The old background service was removed, but port {port} is still in use"
+  },
+  {
+    "code": "service_missing",
+    "params": [],
+    "template": "The background service is not installed yet"
+  },
+  {
+    "code": "service_action_unknown",
+    "params": [],
+    "template": "Unknown service action"
+  },
+  {
+    "code": "sleep_monitor_failed",
+    "params": [
+      "status"
+    ],
+    "template": "Could not watch for Mac sleep events ({status})"
+  }
+]

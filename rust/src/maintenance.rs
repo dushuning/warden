@@ -25,7 +25,7 @@ pub fn watch_power(callback: impl Fn(bool) + Send + Sync + 'static) -> Result<()
         let result = unsafe { warden_start_power_monitor(dispatch, context.cast()) };
         if result != 0 {
             drop(unsafe { Box::from_raw(context) });
-            anyhow::bail!("无法监听 Mac 睡眠事件（{result}）");
+            anyhow::bail!(crate::reasons::sleep_monitor_failed(result));
         }
     }
     #[cfg(not(target_os = "macos"))]

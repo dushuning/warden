@@ -73,21 +73,21 @@ pub fn connection_port(c: &Value) -> u16 {
 }
 pub fn types() -> Value {
     json!(KINDS.iter().map(|kind| {
-        let (label, category, category_label) = match *kind {
-            "mysql" => ("MySQL", "database", "数据库"),
-            "mariadb" => ("MariaDB", "database", "数据库"),
-            "postgres" => ("PostgreSQL", "database", "数据库"),
-            "sqlserver" => ("SQL Server", "database", "数据库"),
-            "sqlite" => ("SQLite", "database", "本机数据库"),
-            "mongodb" => ("MongoDB", "database", "文档数据库"),
-            "redis" => ("Redis", "cache", "缓存 / 消息"),
-            "clickhouse" => ("ClickHouse", "database", "分析数据库"),
-            "elasticsearch" => ("Elasticsearch", "search", "搜索引擎"),
-            "opensearch" => ("OpenSearch", "search", "搜索引擎"),
-            HTTP_API => ("HTTP 接口", "api", "接口"),
-            _ => ("Linux（SSH）", "server", "服务器"),
+        let (label, category, group, group_label) = match *kind {
+            "mysql" => ("MySQL", "database", "database", "Database"),
+            "mariadb" => ("MariaDB", "database", "database", "Database"),
+            "postgres" => ("PostgreSQL", "database", "database", "Database"),
+            "sqlserver" => ("SQL Server", "database", "database", "Database"),
+            "sqlite" => ("SQLite", "database", "local_database", "Local database"),
+            "mongodb" => ("MongoDB", "database", "document_database", "Document database"),
+            "redis" => ("Redis", "cache", "cache", "Cache / messaging"),
+            "clickhouse" => ("ClickHouse", "database", "analytics_database", "Analytics database"),
+            "elasticsearch" => ("Elasticsearch", "search", "search", "Search engine"),
+            "opensearch" => ("OpenSearch", "search", "search", "Search engine"),
+            HTTP_API => ("HTTP API", "api", "api", "API"),
+            _ => ("Linux (SSH)", "server", "server", "Server"),
         };
-        let mut item = json!({"value":kind,"label":label,"category":category,"categoryLabel":category_label,"defaultPort":default_port(kind),"supportsJump":!["sqlite","mongodb"].contains(kind)});
+        let mut item = json!({"value":kind,"label":label,"category":category,"group":group,"categoryLabel":group_label,"defaultPort":default_port(kind),"supportsJump":!["sqlite","mongodb"].contains(kind)});
         if *kind == "ssh" { item["defaultCommands"] = json!(crate::policy::DEFAULT_READ_COMMANDS); }
         item
     }).collect::<Vec<_>>())

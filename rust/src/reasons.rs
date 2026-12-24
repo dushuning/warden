@@ -39,6 +39,14 @@ pub fn of(error: &anyhow::Error) -> Option<&Reason> {
     error.chain().find_map(|cause| cause.downcast_ref())
 }
 
+/// The reason to report for any error: the one it carries, or its text passed on as a value when
+/// it came from a driver, a library or the operating system and is not ours to translate.
+pub fn from_error(error: &anyhow::Error) -> Reason {
+    of(error)
+        .cloned()
+        .unwrap_or_else(|| remote_failure(format!("{error:#}")))
+}
+
 /// One catalogue line, exported so the interface can prove it has a translation for every code
 /// and that the translation only uses parameters the gateway actually sends.
 pub struct Entry {
@@ -120,6 +128,7 @@ include!("reasons/catalog.rs");
 #[cfg(test)]
 mod tests {
     use super::*;
+    const EXPORTED_CATALOG: &str = "app/src/lib/reasons/catalog.json";
 
     #[test]
     fn a_reason_carries_its_code_parameters_and_english() {
@@ -134,6 +143,29 @@ mod tests {
         let error = anyhow::Error::from(multiple_statements()).context("while checking");
         assert_eq!(of(&error).map(|r| r.code), Some("multiple_statements"));
         assert!(of(&anyhow::anyhow!("driver said no")).is_none());
+    }
+
+    /// The interface keeps a copy of the catalogue to check its translations against. The copy is
+    /// a file in the repository so that the interface tests need no Rust toolchain; this test
+    /// fails when the two differ. Set `WARDEN_WRITE_CATALOG=1` to rewrite the copy.
+    #[test]
+    fn the_exported_catalogue_is_current() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(EXPORTED_CATALOG);
+        let entries: Vec<_> = CATALOG
+            .iter()
+            .map(|entry| {
+                serde_json::json!({"code":entry.code,"params":entry.params,"template":entry.template})
+            })
+            .collect();
+        let current = serde_json::to_string_pretty(&entries).unwrap() + "\n";
+        if std::env::var_os("WARDEN_WRITE_CATALOG").is_some() {
+            std::fs::write(&path, &current).unwrap();
+        }
+        let exported = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            exported == current,
+            "{EXPORTED_CATALOG} is out of date; run the tests once with WARDEN_WRITE_CATALOG=1"
+        );
     }
 
     #[test]

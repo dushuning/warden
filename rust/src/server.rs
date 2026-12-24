@@ -130,36 +130,15 @@ impl std::fmt::Display for ApiError {
     }
 }
 impl std::error::Error for ApiError {}
-/// What a failing site reports: a declared reason, or plain text at the sites that have not been
-/// given one yet.
-trait Said {
-    fn said(self) -> (String, Option<reasons::Reason>);
-}
-impl Said for reasons::Reason {
-    fn said(self) -> (String, Option<reasons::Reason>) {
-        (self.message.clone(), Some(self))
-    }
-}
-impl Said for String {
-    fn said(self) -> (String, Option<reasons::Reason>) {
-        (self, None)
-    }
-}
-impl Said for &str {
-    fn said(self) -> (String, Option<reasons::Reason>) {
-        (self.to_string(), None)
-    }
-}
 impl ApiError {
-    fn new(status: u16, code: &'static str, said: impl Said) -> Self {
-        let (message, reason) = said.said();
+    fn new(status: u16, code: &'static str, reason: reasons::Reason) -> Self {
         Self {
             status,
             code,
-            message,
+            message: reason.message.clone(),
             retry_after: None,
             hint: None,
-            reason,
+            reason: Some(reason),
         }
     }
     fn retry_after(mut self, seconds: u64) -> Self {
@@ -187,11 +166,11 @@ fn default_code(status: u16) -> &'static str {
         _ => "error",
     }
 }
-fn error<T>(status: u16, message: impl Said) -> Result<T> {
-    coded(status, default_code(status), message)
+fn error<T>(status: u16, reason: reasons::Reason) -> Result<T> {
+    coded(status, default_code(status), reason)
 }
-fn coded<T>(status: u16, code: &'static str, message: impl Said) -> Result<T> {
-    Err(ApiError::new(status, code, message).into())
+fn coded<T>(status: u16, code: &'static str, reason: reasons::Reason) -> Result<T> {
+    Err(ApiError::new(status, code, reason).into())
 }
 fn status(e: &anyhow::Error) -> u16 {
     e.downcast_ref::<ApiError>()
@@ -228,8 +207,8 @@ fn hint(e: &anyhow::Error) -> Option<&str> {
     e.downcast_ref::<ApiError>().and_then(|e| e.hint.as_deref())
 }
 /// An error that also tells the AI how to proceed.
-fn hinted<T>(status: u16, code: &'static str, message: impl Said, hint: &str) -> Result<T> {
-    Err(ApiError::new(status, code, message).hint(hint).into())
+fn hinted<T>(status: u16, code: &'static str, reason: reasons::Reason, hint: &str) -> Result<T> {
+    Err(ApiError::new(status, code, reason).hint(hint).into())
 }
 fn retry_after(e: &anyhow::Error) -> Option<u64> {
     e.downcast_ref::<ApiError>().and_then(|e| e.retry_after)
@@ -665,7 +644,7 @@ fn confirm_move(s: &mut State, body: &Value) -> Result<bool> {
         return coded(403, MASTER_REQUIRED_CODE, reason);
     }
     if let Err(e) = master(s, password, false) {
-        return coded(403, MASTER_REJECTED_CODE, format!("{e:#}"));
+        return coded(403, MASTER_REJECTED_CODE, reasons::from_error(&e));
     }
     Ok(true)
 }
@@ -1480,10 +1459,8 @@ fn execute(
                     let audit = s.audit.clone();
                     drop(s);
                     audit.record(&event).map_err(audit_unavailable)?;
-                    let mut refusal = match reasons::of(&e) {
-                        Some(reason) => ApiError::new(403, "approval_unavailable", reason.clone()),
-                        None => ApiError::new(403, "approval_unavailable", e.to_string()),
-                    };
+                    let mut refusal =
+                        ApiError::new(403, "approval_unavailable", reasons::from_error(&e));
                     if let Some(forced) = forced {
                         refusal = refusal.hint(forced.message);
                     }
@@ -1756,11 +1733,7 @@ fn authorize(
     // The advice is only worth composing for a refusal; most requests pass.
     let denied = |effective: &Value, e: anyhow::Error| {
         let hint = policy::denial_hint(effective, content);
-        match reasons::of(&e) {
-            Some(reason) => ApiError::new(403, "policy_denied", reason.clone()),
-            None => ApiError::new(403, "policy_denied", e.to_string()),
-        }
-        .hint(hint)
+        ApiError::new(403, "policy_denied", reasons::from_error(&e)).hint(hint)
     };
     policy::check(c, content).map_err(|e| denied(&effective, e))?;
     effective["_rowLimit"] = json!(row_limit);

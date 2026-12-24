@@ -1,4 +1,5 @@
 //! Keep launchd separate from the UI so closing a window never silently changes the selected lifecycle.
+use crate::reasons;
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -73,9 +74,9 @@ pub fn supported() -> bool {
     cfg!(target_os = "macos")
 }
 pub fn install(dir: &Path, port: u16, handover: bool) -> Result<Value> {
-    ensure!(supported(), "目前只支持 macOS（launchd）");
+    ensure!(supported(), reasons::service_macos_only());
     if !handover && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-        bail!("端口 {port} 已被占用，请先退出 Warden App 或手动网关");
+        bail!(reasons::service_port_in_use(port));
     }
     if loaded(port) {
         ctl(&["bootout", &target(port)])?;
@@ -131,7 +132,7 @@ pub fn retire(port: u16) -> Result<bool> {
     while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
         ensure!(
             std::time::Instant::now() < deadline,
-            "旧的后台服务已卸载，但端口 {port} 仍被占用"
+            reasons::service_port_still_in_use(port)
         );
         thread::sleep(RETIRE_POLL);
     }
@@ -153,7 +154,7 @@ pub fn control(action: &str, port: u16) -> Result<Value> {
             }
         }
         "start" => {
-            ensure!(plist(port).exists(), "还没安装后台服务");
+            ensure!(plist(port).exists(), reasons::service_missing());
             if loaded(port) {
                 ctl(&["kickstart", &target(port)])?;
             } else {
@@ -180,7 +181,7 @@ pub fn control(action: &str, port: u16) -> Result<Value> {
                 json!({"installed":plist(port).exists(),"loaded":output.is_some(),"pid":pid,"dev":false,"plist":plist(port)}),
             );
         }
-        _ => bail!("未知服务操作"),
+        _ => bail!(reasons::service_action_unknown()),
     }
     Ok(json!({"ok":true}))
 }
