@@ -70,9 +70,9 @@ const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const LOG_KEEP: usize = 2;
 const MAX_TOKEN_DAYS: u64 = 3650;
 /// 任务规则随 MCP 握手下发：Claude Code 等会把服务器 instructions 放进上下文，比只靠参数描述可靠。
-const MCP_INSTRUCTIONS: &str = "工具返回 policy_denied、out_of_scope 等拒绝时，表示权限限制而不是命令写错：请阅读返回的 hint，换一种允许的方式继续（例如拆成多条命令、改用查询语句或允许的命令），或向用户说明需要调整权限；不要原样重试。每次调用 Warden 工具都请带上 task_id 和 task。按用户要达成的目标归组，而不是按操作步骤或文本相似度。task_id 由你生成（如 t_ 加随机后缀），同一目标下的连接发现、跨连接或跨工具查询、诊断、修改、失败重试、方案调整和结果验证都沿用同一个 id，不因换连接、换工具、进入下一阶段或用户继续追问而换 id。只有用户提出可独立交付的新目标，或已结束后另行发起一项独立工作时才新建；不同目标即使使用相同连接或相似 SQL 也不要共用 id。并行处理不同目标时分别保留各自 id，恢复处理原目标时复用其 id。归属不明确时先结合用户上下文判断，不能仅凭时间间隔或措辞变化拆分，也不要把整个对话窗口一律归为一个需求。task 用一句话概括用户目标（60 字内），例如“排查订单重复原因”，不要写成“查询 orders 表”；理解变化时只更新 task，沿用 task_id，审计会显示最新描述。例如为排查订单重复依次查 MySQL、Redis、SSH 日志，再修复和验证，均属同一需求；另行统计本月销售额则应新建 id。这两个字段是 AI 自述，仅用于审计归组，不是客户端会话 id，不影响权限或审批。";
-const TASK_ID_DESCRIPTION: &str = "按用户目标生成的任务 id（如 t_ 加随机后缀）。同一目标下的查询、跨工具/连接、诊断、修改、重试、方案调整、验证和继续追问均复用；独立的新目标才新建。并行目标分别保留 id，恢复原目标时复用。不能仅按时间或文字相似度归组，也不要整个会话共用一个 id。只用于审计，不影响权限或审批。";
-const TASK_TITLE_DESCRIPTION: &str = "一句话概括用户要达成的整体目标（60 字内），例如“排查订单重复原因”，而不是“查询 orders 表”等单步操作。每次调用都带；理解变化时可更新标题，但保留同一目标的 task_id。只用于审计归类，不代表已完成，也不影响权限。";
+const MCP_INSTRUCTIONS: &str = "When a tool returns a refusal such as policy_denied or out_of_scope, it is a permission limit and not a mistake in the command: read the returned hint and continue in a way that is allowed (for example split it into several commands, or use a query or an allowed command instead), or tell the user that the permission needs adjusting; do not retry it unchanged. Pass task_id and task with every Warden tool call. Group calls by the goal the user wants to reach, not by step or by how similar the text is. You generate task_id (for example t_ plus a random suffix). Everything under one goal keeps the same id: discovering connections, queries across connections or tools, diagnosis, changes, retries after a failure, changes of approach and verifying the result. Do not change the id because you switch connection or tool, move to the next phase, or the user asks a follow-up. Start a new id only when the user raises a new goal that could be delivered on its own, or starts separate work after the previous one has finished; different goals must not share an id even when they use the same connection or similar SQL. When working on several goals in parallel, keep an id for each and reuse it when you return to that goal. When it is unclear, decide from the context of the conversation; do not split on a time gap or a change of wording alone, and do not treat a whole conversation as one task. task is one sentence that sums up the goal of the user (within 60 characters), in the language the user is writing in, for example \"Find out why orders are duplicated\" and not \"Query the orders table\"; when your understanding changes, update task and keep task_id, and the audit log shows the latest wording. For example, checking MySQL, Redis and SSH logs to find out why orders are duplicated, then fixing and verifying it, is all one task; totalling the sales of this month separately needs a new id. Both fields are your own description, used only to group the audit log. They are not a client session id and do not affect permissions or approval.";
+const TASK_ID_DESCRIPTION: &str = "A task id you generate for the goal of the user (for example t_ plus a random suffix). Reuse it for everything under the same goal: queries, other tools or connections, diagnosis, changes, retries, changes of approach, verification and follow-up questions; start a new one only for a separate new goal. Keep an id per goal when working in parallel and reuse it when you return. Do not group by time or text similarity alone, and do not use one id for a whole conversation. Used only for the audit log; it does not affect permissions or approval.";
+const TASK_TITLE_DESCRIPTION: &str = "One sentence that sums up the overall goal of the user (within 60 characters), in the language the user is writing in, for example \"Find out why orders are duplicated\" and not a single step such as \"Query the orders table\". Pass it with every call; update the title when your understanding changes, but keep the task_id of the same goal. Used only to group the audit log; it does not mean the work is done and does not affect permissions.";
 struct State {
     // Monotonic service lifetime survives UI reconnects and ignores wall-clock changes.
     started_at: Instant,
@@ -822,9 +822,9 @@ fn list(s: &State, t: &Value) -> Result<Value> {
             value[crate::sql_rules::DENIED_TABLES] = json!(tables);
             value[crate::sql_rules::DENIED_COLUMNS] = json!(columns);
             value["accessRuleUsage"] = json!(if effective["readonly"] == true {
-                "deniedTables 中的表不能出现在语句里；deniedColumns 中的列不能在涉及该表的语句里出现。其余列照常查询；最外层 SELECT * 可用，被禁的列返回 ******。"
+                "Tables in deniedTables must not appear in a statement; columns in deniedColumns must not appear in statements that involve their table. Other columns can be queried as usual; SELECT * works in the outermost query, where denied columns come back as ******."
             } else {
-                "deniedTables 中的表不能出现在语句里；deniedColumns 中的列不能在涉及该表的语句里出现，带列限制的表也不能改结构或复制到别处。其余列照常查询；最外层 SELECT * 可用，被禁的列返回 ******。"
+                "Tables in deniedTables must not appear in a statement; columns in deniedColumns must not appear in statements that involve their table, and a table with column restrictions cannot have its structure changed or be copied elsewhere. Other columns can be queried as usual; SELECT * works in the outermost query, where denied columns come back as ******."
             });
         }
         if c["type"] == "ssh" {
@@ -835,17 +835,17 @@ fn list(s: &State, t: &Value) -> Result<Value> {
                 let inspect_only = effective["readonly"] == true;
                 value["sudoServices"] = json!(grants);
                 value["sudoUsage"] = json!(if inspect_only {
-                    "仅接受 sudo systemctl <操作> <服务>，当前为只读权限，只能使用查看类操作"
+                    "Only sudo systemctl <action> <service> is accepted, and with the current read-only permission only actions that view state can be used"
                 } else {
-                    "仅接受 sudo systemctl <操作> <服务>（或 sudo systemctl daemon-reload），不能附加选项、多个服务或其他命令"
+                    "Only sudo systemctl <action> <service> (or sudo systemctl daemon-reload) is accepted, with no options, extra services or other commands"
                 });
             }
             if policy::sudo_allowed(c) {
                 value["sudo"] = json!(true);
                 value["sudoUsage"] = json!(if effective["readonly"] == true || effective["sshPolicy"] == "allowlist" {
-                    "可以在允许的命令前加 sudo 以 root 身份执行（如 sudo tail -n 100 /var/log/messages）；只接受「sudo <命令>」，不能带 -u、-i 等选项，管道或 ;、&& 串联的每一段可各自加 sudo。不能用它读取账号密码、sudo 规则或私钥文件。"
+                    "An allowed command can be prefixed with sudo to run as root (for example sudo tail -n 100 /var/log/messages). Only \"sudo <command>\" is accepted, without options such as -u or -i; each stage of a pipe, ; or && chain can take its own sudo. It cannot be used to read account passwords, sudo rules or private keys."
                 } else {
-                    "可以使用 sudo 以 root 身份执行命令。"
+                    "sudo can be used to run commands as root."
                 });
             }
             if let Some(paths) = c["configPaths"].as_array().filter(|p| !p.is_empty()) {
@@ -2852,47 +2852,51 @@ fn with_task_properties(mut properties: Value) -> Value {
 }
 fn tools() -> Value {
     let mut tools = vec![
-        json!({"name":"check_policy","description":"预检查：判断某条 SQL 或命令在指定连接上会被放行还是拒绝，并给出原因码；allowed 仅表示策略允许，requiresApproval 表示执行时是否需要人工确认。不执行、不计入限速、不记审计。拿不准是否允许时先用它，避免反复被拒。","inputSchema":{"type":"object","properties":with_task_properties(json!({"connection":{"type":"string","description":"连接名"},"sql":{"type":"string","description":"要检查的 SQL（SQL 类连接）"},"command":{"type":"string","description":"要检查的命令或 JSON（Redis、SSH、MongoDB、搜索引擎）"}})),"required":["connection"]},"annotations":{"readOnlyHint":true}}),
-        json!({"name":"describe_connection","description":"只读结构发现：MySQL/MariaDB、PostgreSQL、SQLite、ClickHouse 返回表与列定义，MongoDB 返回集合名；默认最多 200 项，truncated 时请用对应查询工具按表筛选。不读取业务行，不支持 SSH、Redis 或搜索引擎。MySQL 需配置默认数据库。受当前令牌权限、限速和审计约束。","inputSchema":{"type":"object","properties":with_task_properties(json!({"connection":{"type":"string"}})),"required":["connection"]},"annotations":{"readOnlyHint":true}}),
-        json!({"name":"list_connections","description":"列出当前令牌有权访问的连接及只读权限，不含凭据。先列出连接，再使用对应类型工具。","inputSchema":{"type":"object","properties":with_task_properties(json!({}))},"annotations":{"readOnlyHint":true}}),
+        json!({"name":"check_policy","description":"Dry run: tells whether a SQL statement or command would be allowed or refused on the given connection, with a reason code. allowed only means the policy permits it; requiresApproval says whether running it would need approval by a person. Nothing is executed, counted against rate limits or audited. Use it first when unsure, to avoid repeated refusals.","inputSchema":{"type":"object","properties":with_task_properties(json!({"connection":{"type":"string","description":"Connection name"},"sql":{"type":"string","description":"The SQL to check (SQL connections)"},"command":{"type":"string","description":"The command or JSON to check (Redis, SSH, MongoDB, search engines)"}})),"required":["connection"]},"annotations":{"readOnlyHint":true}}),
+        json!({"name":"describe_connection","description":"Read-only structure discovery: MySQL/MariaDB, PostgreSQL, SQLite and ClickHouse return table and column definitions, and MongoDB returns collection names. At most 200 items by default; when truncated is set, use the query tool of that type to filter by table. It reads no data rows and does not support SSH, Redis or search engines. MySQL needs a default database configured. Subject to the permission of the token, rate limits and auditing.","inputSchema":{"type":"object","properties":with_task_properties(json!({"connection":{"type":"string"}})),"required":["connection"]},"annotations":{"readOnlyHint":true}}),
+        json!({"name":"list_connections","description":"Lists the connections this token may access and whether each is read-only, without credentials. List the connections first, then use the tool for the type of each.","inputSchema":{"type":"object","properties":with_task_properties(json!({}))},"annotations":{"readOnlyHint":true}}),
     ];
     for kind in crate::catalog::KINDS {
         let field = crate::catalog::command_field(kind);
         let description = match *kind {
             "mongodb" => {
-                "MongoDB 结构化 JSON 字符串。operation: ping/listCollections/find/aggregate/count/insertOne/updateMany/deleteMany；collection 为集合名，filter/projection/sort/document/update 为对象，pipeline 为数组，limit 默认 100、最大 2000。禁止 $out/$merge 和服务端 JavaScript，写操作需要读写连接。"
+                "A structured MongoDB request as a JSON string. operation: ping/listCollections/find/aggregate/count/insertOne/updateMany/deleteMany; collection is the collection name; filter/projection/sort/document/update are objects; pipeline is an array; limit defaults to 100 and is at most 2000. $out/$merge and server-side JavaScript are not allowed, and writes need a read-write connection."
             }
             "http" => {
-                "向一个 HTTP 接口发请求。写成 JSON 字符串：{\"method\":\"GET\",\"path\":\"/api/v1/status\",\"query\":{\"limit\":10}}，可选 body（JSON 或字符串）和 headers（只能设 Accept、Content-Type、Accept-Language）。只写路径，不写主机名：地址和鉴权头由 Warden 按连接的设置添加，你拿不到也不需要鉴权信息。查询参数放进 query，不要拼在 path 里。只读连接只允许 GET 和 HEAD；连接限定了路径时见 list_connections 的 allowedPaths，路径接在 basePath 之后。不跟随重定向（3xx 会原样返回 Location）。返回 status、headers 和 body。"
+                "Sends a request to an HTTP API. Write it as a JSON string: {\"method\":\"GET\",\"path\":\"/api/v1/status\",\"query\":{\"limit\":10}}, with optional body (JSON or a string) and headers (only Accept, Content-Type and Accept-Language can be set). Give the path only, not the host: Warden adds the address and the authentication header from the settings of the connection, so you neither get nor need the credentials. Put query parameters in query, not in path. A read-only connection allows only GET and HEAD; when the connection limits paths, see allowedPaths from list_connections, and the path is appended to basePath. Redirects are not followed (a 3xx comes back as it is, with Location). Returns status, headers and body."
             }
             "elasticsearch" | "opensearch" => {
-                "搜索引擎 JSON 请求字符串，如 {\"method\":\"POST\",\"path\":\"/my-index/_search\",\"body\":{\"query\":{\"match_all\":{}},\"size\":20}}。只读仅允许查询和指定元数据接口，不允许外部 URL 或路径查询参数。"
+                "A search engine request as a JSON string, such as {\"method\":\"POST\",\"path\":\"/my-index/_search\",\"body\":{\"query\":{\"match_all\":{}},\"size\":20}}. A read-only connection allows only searches and specific metadata endpoints. External URLs and query parameters in the path are not allowed."
             }
             "ssh" => {
-                "执行 SSH 命令，受连接的命令权限限制：受限连接能用哪些命令、命令怎么写，见 list_connections 的 allowedCommands 和 commandSyntax。超时按连接设置（默认 60 秒，见 list_connections 的 timeoutSecs）。"
+                "Runs a command over SSH, within the command permission of the connection: for which commands a restricted connection allows and how to write them, see allowedCommands and commandSyntax from list_connections. The timeout follows the connection (60 seconds by default, see timeoutSecs from list_connections)."
             }
-            "redis" => "执行 redis-cli 格式命令，只读连接仅允许查询；使用 SCAN 替代 KEYS。",
+            "redis" => {
+                "Runs a command in redis-cli format. A read-only connection allows only reads; use SCAN instead of KEYS."
+            }
             "sqlserver" => {
-                "在 SQL Server 执行单条 T-SQL。只读连接只允许 SELECT / WITH 查询，并放在一个总会回滚的事务里执行；不允许 EXEC、SELECT INTO、OPENROWSET 等。没有 LIMIT：限制行数用 SELECT TOP (200) …；默认返回最多 200 行，可用 limit 参数提高到 2000 行。权限拒绝后不要重复原请求，应改为查询或请用户调整授权。全部操作经过令牌授权并审计。"
+                "Runs one T-SQL statement on SQL Server. A read-only connection allows only SELECT / WITH queries and runs them in a transaction that is always rolled back; EXEC, SELECT INTO, OPENROWSET and the like are not allowed. There is no LIMIT: use SELECT TOP (200) … to limit rows. At most 200 rows are returned by default, and the limit parameter can raise that to 2000. After a permission refusal do not repeat the request; rewrite it as a query or ask the user to adjust the permission. Every operation is authorized by the token and audited."
             }
             "sqlite" => {
-                "在管理员选择的本机 SQLite 文件执行单条 SQL。只读连接禁止写入，所有连接均禁止 ATTACH、扩展与文件函数。"
+                "Runs one SQL statement on the local SQLite file chosen by the administrator. A read-only connection does not allow writes, and no connection allows ATTACH, extensions or file functions."
             }
             _ => {
-                "执行单条 SQL，只读连接使用数据库只读保护。默认返回最多 200 行，可用 limit 参数提高到 2000 行；建议主动使用 LIMIT 200 并只选择需要的列；响应截断不会减少数据库执行工作。禁止只读 CTE 写入和 EXPLAIN ANALYZE。权限拒绝后不要重复原请求，应改为查询或请用户调整授权。全部操作经过令牌授权并审计。"
+                "Runs one SQL statement; a read-only connection uses the read-only protection of the database. At most 200 rows are returned by default, and the limit parameter can raise that to 2000. Prefer to write LIMIT 200 yourself and select only the columns you need: truncating the response does not reduce the work the database does. On a read-only connection, CTEs that write and EXPLAIN ANALYZE are not allowed. After a permission refusal do not repeat the request; rewrite it as a query or ask the user to adjust the permission. Every operation is authorized by the token and audited."
             }
         };
-        let mut properties = json!({"connection":{"type":"string","description":"连接名，先用 list_connections 确认"}});
+        let mut properties = json!({"connection":{"type":"string","description":"Connection name; confirm it with list_connections first"}});
         if *kind != "ssh" {
-            properties["limit"] = json!({"type":"integer","minimum":1,"maximum":2000,"default":200,"description":"返回结果项数上限；配合 SQL LIMIT 或搜索 size 减少数据库工作量。"});
+            properties["limit"] = json!({"type":"integer","minimum":1,"maximum":2000,"default":200,"description":"Upper limit on the number of items returned; combine it with SQL LIMIT or the search size to reduce the work the database does."});
         }
         let field_description = match *kind {
-            "mongodb" => "MongoDB 操作 JSON 字符串",
-            "elasticsearch" | "opensearch" => "包含 method、path 和可选 body 的 JSON 字符串",
-            "http" => "包含 method、path 和可选 query、body、headers 的 JSON 字符串",
-            "ssh" => "要执行的命令",
-            "redis" => "redis-cli 格式命令",
-            _ => "一条 SQL 语句",
+            "mongodb" => "A MongoDB operation as a JSON string",
+            "elasticsearch" | "opensearch" => {
+                "A JSON string with method, path and an optional body"
+            }
+            "http" => "A JSON string with method, path and optional query, body and headers",
+            "ssh" => "The command to run",
+            "redis" => "A command in redis-cli format",
+            _ => "One SQL statement",
         };
         properties[field] = json!({"type":"string","description":field_description});
         tools.push(json!({"name":crate::catalog::tool_name(kind),"description":format!("{description} {}", crate::approvals::AI_GUIDANCE),"inputSchema":{"type":"object","properties":with_task_properties(properties),"required":["connection",field]}}));
@@ -2940,13 +2944,13 @@ const CONNECTIONS_RESOURCE: &str = "warden://connections";
 fn resources(shared: &Shared, token: &Value) -> Result<Vec<Value>> {
     let visible = list(&shared.lock().unwrap(), token)?;
     let mut items = vec![
-        json!({"uri":CONNECTIONS_RESOURCE,"name":"连接清单","description":"当前令牌可访问的连接及其权限","mimeType":"application/json"}),
+        json!({"uri":CONNECTIONS_RESOURCE,"name":"Connections","description":"The connections this token may access, with their permissions","mimeType":"application/json"}),
     ];
     for c in visible.as_array().unwrap() {
         let mut uri = url::Url::parse(CONNECTIONS_RESOURCE).unwrap();
         uri.path_segments_mut().unwrap().push(text(c, "name"));
         let description = if text(c, "description").is_empty() {
-            format!("{} 连接", text(c, "type"))
+            format!("{} connection", text(c, "type"))
         } else {
             text(c, "description").to_string()
         };
@@ -4098,7 +4102,7 @@ mod narrowed_grants {
         let sql = tools.iter().find(|v| v["name"] == "mysql_query").unwrap();
         assert_eq!(
             sql["inputSchema"]["properties"]["sql"]["description"],
-            "一条 SQL 语句"
+            "One SQL statement"
         );
         assert_eq!(sql["inputSchema"]["properties"]["limit"]["default"], 200);
         for tool in tools {
