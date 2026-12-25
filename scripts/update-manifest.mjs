@@ -1,4 +1,4 @@
-// 发布时生成应用内升级要用的两样东西：每个升级包的签名（.sig），和版本清单 latest.json。
+// 发布时给每个升级包签名，并生成应用内升级要用的版本清单 latest.json（签名就写在清单里）。
 // 已安装的 Warden 定期去取 latest.json，看到更新的版本号就提示升级；下载的升级包必须和清单里的
 // 签名对得上才会安装。签名里绑定了版本号，旧版本的包不能冒充新版本。
 // 用法：node scripts/update-manifest.mjs <放安装包的目录> <版本号>
@@ -56,8 +56,12 @@ for (const [target, fileName] of PLATFORMS) {
         stdio: ['ignore', 'ignore', 'inherit'],
         env: { ...process.env, [KEY_PASSWORD_VARIABLE]: process.env[KEY_PASSWORD_VARIABLE] ?? '' },
     });
+    // 签名工具把结果写在旁边的 .sig 文件里。读进清单后就删掉：应用只看清单，这个目录里剩下的文件会全部传到发布页。
+    const signatureFile = `${file}.sig`;
+    const signature = fs.readFileSync(signatureFile, 'utf8').trim();
+    fs.rmSync(signatureFile);
     platforms[target] = {
-        signature: fs.readFileSync(`${file}.sig`, 'utf8').trim(),
+        signature,
         url: `https://github.com/${REPOSITORY}/releases/download/v${version}/${encodeURIComponent(name)}`,
     };
 }

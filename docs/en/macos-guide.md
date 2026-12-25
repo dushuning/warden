@@ -54,7 +54,7 @@ Warden is a local access gateway for AI: it keeps the credentials of 12 connecti
 ## Installing and starting
 
 1. For Apple Silicon Macs (M series), macOS 14 or later.
-2. DMG: double-click to open it, drag **Warden.app to Applications**, eject the disk image when copying is done, and open Warden from Applications. ZIP: after unzipping, move **Warden.app to Applications**, then open it. Do not run it from inside the archive or from a temporary download preview location.
+2. DMG: double-click to open it, drag **Warden.app to Applications**, eject the disk image when copying is done, and open Warden from Applications. Do not run it from inside the disk image.
 3. This test build has no Apple Developer ID signature or notarisation. If the system blocks it on first open, first confirm that the file was downloaded from this project's Releases page, then allow it to open in "System Settings → Privacy & Security".
 4. Set the master password on first launch (at least 8 characters). The native gateway ships with the app, and no development tools need to be installed. Saving the master password to the macOS Keychain is ticked by default; afterwards, click "Unlock with Keychain" and confirm your identity as macOS prompts, or keep entering the master password. Still keep the master password safe: the Keychain record does not move with a backup of the vault.
 

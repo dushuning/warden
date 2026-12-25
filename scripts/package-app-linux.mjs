@@ -34,11 +34,8 @@ function ensureSlim(cliBytes, fullBytes) {
 }
 
 const run = (command, args, cwd = ROOT) => execFileSync(command, args, { cwd, stdio: 'inherit' });
-const checksum = (file) => {
-    const sha256 = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-    fs.writeFileSync(`${file}.sha256`, `${sha256}  ${path.basename(file)}\n`);
-    return sha256;
-};
+// 只算出来记进打包日志，不另写 .sha256 文件：发布页上 GitHub 自己会在每个文件旁边显示 SHA-256，再传一份是重复的。
+const checksum = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('此构建脚本需要 x64 Linux');
 for (const file of [PACKAGE, GATEWAY_ARCHIVE]) if (fs.existsSync(file)) throw new Error(`安装包已存在，请先移到 dist/archive 或提高版本号：${file}`);

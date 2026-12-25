@@ -1,4 +1,4 @@
-// macOS 试用包：ZIP 和 DMG 各一份。不读取任何用户的保险箱或 SSH 文件。
+// macOS 安装包：一份 DMG（另有应用内升级用的压缩包和独立网关）。不读取任何用户的保险箱或 SSH 文件。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -17,7 +17,6 @@ const GATEWAY = 'warden-gateway';
 const MINIMUM_MACOS = '14.0';
 const RELEASE = `Warden-${metadata.version}-macos-arm64`;
 const OUTPUT = path.join(ROOT, 'dist');
-const ARCHIVE = path.join(OUTPUT, `${RELEASE}.zip`);
 const IMAGE = path.join(OUTPUT, `${RELEASE}.dmg`);
 // 应用内升级下载的就是这个：只含 Warden.app 的压缩包。它的签名和版本清单在发布时另外生成
 // （scripts/update-manifest.mjs），打包这一步不碰签名钥匙。
@@ -36,14 +35,11 @@ function ensureSlim(cliBytes, fullBytes) {
 
 const run = (command, args, cwd = ROOT) => execFileSync(command, args, { cwd, stdio: 'inherit' });
 const sign = (target) => run('/usr/bin/codesign', ['--force', '--sign', '-', target]);
-const checksum = (file) => {
-    const sha256 = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-    fs.writeFileSync(`${file}.sha256`, `${sha256}  ${path.basename(file)}\n`);
-    return sha256;
-};
+// 只算出来记进打包日志，不另写 .sha256 文件：发布页上 GitHub 自己会在每个文件旁边显示 SHA-256，再传一份是重复的。
+const checksum = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('此构建脚本需要 Apple Silicon Mac');
-for (const file of [ARCHIVE, IMAGE, UPDATE_ARCHIVE, STANDALONE_ARCHIVE]) if (fs.existsSync(file)) throw new Error(`安装包已存在，请先移到 dist/archive 或提高版本号：${file}`);
+for (const file of [IMAGE, UPDATE_ARCHIVE, STANDALONE_ARCHIVE]) if (fs.existsSync(file)) throw new Error(`安装包已存在，请先移到 dist/archive 或提高版本号：${file}`);
 const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-package-'));
 
 try {
@@ -84,21 +80,17 @@ try {
     fs.chmodSync(standalone, 0o755);
     sign(standalone);
     execFileSync('/usr/bin/tar', ['-czf', STANDALONE_ARCHIVE, '-C', staging, GATEWAY], { stdio: 'inherit', env: { ...process.env, COPYFILE_DISABLE: '1' } });
-    checksum(STANDALONE_ARCHIVE);
-    run('/usr/bin/ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', releaseDir, ARCHIVE]);
-    const archiveSha = checksum(ARCHIVE);
 
     // 升级包里也是同一个已签名的 App。COPYFILE_DISABLE 让 tar 不往包里写 ._ 开头的资源分支文件，
     // 否则解出来的应用包里多出没签名的文件，签名校验会失败。
     execFileSync('/usr/bin/tar', ['-czf', UPDATE_ARCHIVE, '-C', releaseDir, `${PRODUCT_NAME}.app`], { stdio: 'inherit', env: { ...process.env, COPYFILE_DISABLE: '1' } });
-    checksum(UPDATE_ARCHIVE);
 
     // 磁盘镜像里是同一个已签名的 App，外加拖放安装用的「应用程序」链接。
     fs.symlinkSync('/Applications', path.join(releaseDir, 'Applications'));
     run('/usr/bin/hdiutil', ['create', '-volname', `Warden ${metadata.version}`, '-srcfolder', releaseDir, '-fs', 'HFS+', '-format', 'UDZO', IMAGE]);
     run('/usr/bin/hdiutil', ['verify', IMAGE]);
-    const imageSha = checksum(IMAGE);
-    console.log(JSON.stringify({ event: 'package_complete', version: metadata.version, archive: ARCHIVE, archiveSha256: archiveSha, image: IMAGE, imageSha256: imageSha, appBytes: fs.statSync(path.join(contents, 'MacOS', 'warden-app')).size }));
+    console.log(JSON.stringify({ event: 'package_complete', version: metadata.version, image: IMAGE, imageSha256: checksum(IMAGE),
+        updateArchive: UPDATE_ARCHIVE, updateArchiveSha256: checksum(UPDATE_ARCHIVE), standaloneArchive: STANDALONE_ARCHIVE, standaloneArchiveSha256: checksum(STANDALONE_ARCHIVE), appBytes: fs.statSync(path.join(contents, 'MacOS', 'warden-app')).size }));
 } finally {
     fs.rmSync(staging, { recursive: true, force: true });
 }

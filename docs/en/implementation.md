@@ -73,7 +73,7 @@ Run all three commands from the repository root; output goes to `dist/`. All of 
 
 | Platform | Command | Also needs | Output |
 |---|---|---|---|
-| macOS (Apple Silicon, 14 or later) | `npm run package:app:macos` | Xcode Command Line Tools | A ZIP and a DMG containing Warden.app and the usage notes |
+| macOS (Apple Silicon, 14 or later) | `npm run package:app:macos` | Xcode Command Line Tools | A DMG containing Warden.app and the usage notes |
 | Windows 10 / 11 (x64) | `npm run package:app:windows` | Rust's MSVC toolchain, NASM and Strawberry Perl (to build OpenSSL from source); Inno Setup 6 for the installer | An installer and an archive |
 | Linux (x64, experimental) | `npm run package:app:linux` | The system libraries Tauri depends on; package names are on the `apt-get install` line of the linux job in `release.yml` | A `.deb` of the app |
 

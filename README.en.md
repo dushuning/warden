@@ -100,7 +100,7 @@ Installers are on the [Releases](https://github.com/dushuning/warden/releases) p
 | Windows 10 / 11 (x64) | `-setup.exe` |
 | Linux (x64) | `.deb` (Debian / Ubuntu family). **Experimental**: the interface has not been verified on a real Linux desktop |
 
-The installers are not signed. The macOS build is not notarized by Apple and the Windows build has no code signature, so the system blocks the first launch and you have to allow it manually. Each file has a `.sha256` next to it for verification.
+The installers are not signed. The macOS build is not notarized by Apple and the Windows build has no code signature, so the system blocks the first launch and you have to allow it manually. The release page shows the SHA-256 of each file, which you can use to verify a download.
 
 Once installed, Warden tells you when a new version is available. On macOS and Windows you can update from inside the app (on Linux it only tells you, and you download and install it yourself). The download is checked against its signature before anything is installed. Automatic checks can be turned off in Settings. This starts with 1.2.0; from 1.1.0 you need to update by hand once.
 

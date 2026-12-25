@@ -26,16 +26,14 @@ jobs:
       - run: npm ci
       - run: npm ci
         working-directory: app
-      # 脚本内部会先跑类型检查和界面测试，再构建、签名（本地 ad-hoc 签名，没有公证）、出 ZIP 和 DMG。
+      # 脚本内部会先跑类型检查和界面测试，再构建、签名（本地 ad-hoc 签名，没有公证）、出 DMG、升级包和独立网关。
       - run: npm run package:app:macos
       - uses: actions/upload-artifact@v4
         with:
           name: macos
           path: |
-            dist/*.zip
             dist/*.dmg
             dist/*.tar.gz
-            dist/*.sha256
           if-no-files-found: error
   windows:
     runs-on: windows-latest
@@ -64,7 +62,6 @@ jobs:
           path: |
             dist/*.zip
             dist/*.exe
-            dist/*.sha256
           if-no-files-found: error
   # 实验性：Linux 上能编译、网关的测试能过，但桌面界面没有在真实的 Linux 桌面上验证过。
   # 这个任务失败不影响另外两个平台出包。

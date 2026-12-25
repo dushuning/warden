@@ -67,11 +67,8 @@ const powershellEnv = (extra) => {
 };
 const powershell = (script, env = {}) => execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
     { encoding: 'utf8', env: powershellEnv(env), maxBuffer: MAX_CAPTURE_BYTES });
-const checksum = (file) => {
-    const sha256 = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-    fs.writeFileSync(`${file}.sha256`, `${sha256}  ${path.basename(file)}\n`);
-    return sha256;
-};
+// 只算出来记进打包日志，不另写 .sha256 文件：发布页上 GitHub 自己会在每个文件旁边显示 SHA-256，再传一份是重复的。
+const checksum = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 /** Inno Setup 的命令行编译器：先看环境变量 ISCC，再看它登记的安装位置，最后看 PATH。找不到返回 null。 */
 function findInnoSetup() {
@@ -154,8 +151,8 @@ try {
         { WARDEN_ZIP_SOURCE: releaseDir, WARDEN_ZIP_TARGET: ARCHIVE });
     powershell('Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:WARDEN_ZIP_SOURCE, $env:WARDEN_ZIP_TARGET, [System.IO.Compression.CompressionLevel]::Optimal, $true)',
         { WARDEN_ZIP_SOURCE: standaloneDir, WARDEN_ZIP_TARGET: STANDALONE_ARCHIVE });
-    checksum(STANDALONE_ARCHIVE);
     const result = { event: 'package_complete', version: metadata.version, archive: ARCHIVE, archiveSha256: checksum(ARCHIVE),
+        standaloneArchive: STANDALONE_ARCHIVE, standaloneArchiveSha256: checksum(STANDALONE_ARCHIVE),
         appBytes: fs.statSync(path.join(app, APP_EXE)).size, gatewayBytes: fs.statSync(path.join(app, GATEWAY_EXE)).size };
     if (!iscc) {
         // 压缩包已经可用；没装 Inno Setup 时说清楚少了什么，而不是悄悄只出一半。

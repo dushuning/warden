@@ -56,7 +56,7 @@ npm test                        # 组件与逻辑测试（假网关，不起真�
 npm run dev                     # 开发运行（隔离环境）
 npm run test:smoke              # 真实网关冒烟：进程内网关 + 界面用的转发函数（占用 7799）
 npx tauri build --bundles app   # 开发用的包（名字是 Warden Next，与已安装的正式版并存）
-npm run package:app:macos       # 在仓库根运行：正式试用包（Warden.app 的 ZIP 和 DMG，输出到 dist/）
+npm run package:app:macos       # 在仓库根运行：正式安装包（Warden.app 的 DMG，另有升级包和独立网关，输出到 dist/）
 npm run package:app:windows     # 在仓库根运行（Windows）：单文件安装程序和压缩包，输出到 dist/；需要 Inno Setup 6
 npm run package:app:linux       # 在仓库根运行（x64 Linux）：实验性的 deb 和命令行网关压缩包，输出到 dist/
 cargo clippy --locked -p warden-app --all-targets -- -D warnings   # 界面壳（在仓库根运行）
