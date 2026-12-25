@@ -11,19 +11,19 @@ Warden 是装在你自己电脑上的一个网关程序。数据库和服务器�
 **[下载安装包](https://github.com/dushuning/warden/releases/latest)** · [开始使用](#开始使用) · [它防什么，不防什么](#它防什么不防什么)
 
 <p align="center">
-  <img src="docs/screenshots/connections.png" width="820" alt="连接列表：每条连接的地址、环境标记、权限、可访问的令牌数和最近使用时间" />
+  <img src="docs/screenshots/connections.webp" width="820" alt="连接列表：每条连接的地址、环境标记、权限、可访问的令牌数和最近使用时间" />
   <br />
   <sub>连接：每条连接单独设权限，新建的默认只读</sub>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/approval.png" width="820" alt="写操作确认弹窗：显示哪个令牌要在哪条连接上执行什么命令，30 秒内由人点允许或拒绝" />
+  <img src="docs/screenshots/approval.webp" width="820" alt="写操作确认弹窗：显示哪个令牌要在哪条连接上执行什么命令，30 秒内由人点允许或拒绝" />
   <br />
   <sub>写操作确认：AI 要改东西时先问你，30 秒内没人点就拒绝</sub>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/audit.png" width="820" alt="审计：AI 执行过的每条语句按任务归组，包括被拒绝的写操作" />
+  <img src="docs/screenshots/audit.webp" width="820" alt="审计：AI 执行过的每条语句按任务归组，包括被拒绝的写操作" />
   <br />
   <sub>审计：每次访问都有记录，包括被拒绝的；同一件事里跨连接的操作归在一组</sub>
 </p>

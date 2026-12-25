@@ -13,19 +13,19 @@ It works with Claude Code, Cursor, Codex and VS Code, and runs on macOS and Wind
 **[Download](https://github.com/dushuning/warden/releases/latest)** · [Getting started](#getting-started) · [What it protects against, and what it does not](#what-it-protects-against-and-what-it-does-not)
 
 <p align="center">
-  <img src="docs/screenshots/connections.png" width="820" alt="Connection list: address, environment tag, permission, number of tokens with access and last use for each connection" />
+  <img src="docs/screenshots/connections.webp" width="820" alt="Connection list: address, environment tag, permission, number of tokens with access and last use for each connection" />
   <br />
   <sub>Connections: each one has its own permission, and new ones are read-only by default</sub>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/approval.png" width="820" alt="Write approval dialog: which token wants to run which command on which connection, with 30 seconds for a person to allow or refuse" />
+  <img src="docs/screenshots/approval.webp" width="820" alt="Write approval dialog: which token wants to run which command on which connection, with 30 seconds for a person to allow or refuse" />
   <br />
   <sub>Write approval: the AI asks before it changes anything, and the request is refused if nobody answers within 30 seconds</sub>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/audit.png" width="820" alt="Audit log: every statement the AI ran, grouped by task, including refused writes" />
+  <img src="docs/screenshots/audit.webp" width="820" alt="Audit log: every statement the AI ran, grouped by task, including refused writes" />
   <br />
   <sub>Audit: every access is recorded, including refused ones, and work on one task across several connections is grouped together</sub>
 </p>
