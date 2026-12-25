@@ -161,7 +161,11 @@ mod tests {
         if std::env::var_os("WARDEN_WRITE_CATALOG").is_some() {
             std::fs::write(&path, &current).unwrap();
         }
-        let exported = std::fs::read_to_string(&path).unwrap_or_default();
+        // Git on Windows may check the file out with CRLF line endings; that is not a difference
+        // in content.
+        let exported = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
         assert!(
             exported == current,
             "{EXPORTED_CATALOG} is out of date; run the tests once with WARDEN_WRITE_CATALOG=1"
