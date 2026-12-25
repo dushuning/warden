@@ -29,6 +29,12 @@ export const LANGUAGE_CHOICE: LanguageChoice = savedChoice();
 export const LANGUAGE: Language =
   LANGUAGE_CHOICE === "system" ? systemLanguage() : LANGUAGE_CHOICE;
 
+/**
+ * 同一个意思，英文比中文占的宽度多得多（“全部环境”四个字，“All environments”十六个字符）。
+ * 固定宽度的控件按语言各给一个值，集中从这里取，组件里不各自判断语言。
+ */
+export const byLanguage = <T,>(zh: T, en: T): T => (LANGUAGE === "en" ? en : zh);
+
 /** 让辅助技术和浏览器的断字、字体回退按正确的语言处理。 */
 export function applyDocumentLanguage() {
   document.documentElement.lang = LANGUAGE === "zh" ? "zh-CN" : "en";

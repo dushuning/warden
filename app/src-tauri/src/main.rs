@@ -25,6 +25,7 @@ fn main() {
             gateway::admin_request,
             shell::bring_to_front,
             shell::system_beep,
+            shell::set_menu_language,
             autostart::autostart_status,
             autostart::autostart_set
         ])

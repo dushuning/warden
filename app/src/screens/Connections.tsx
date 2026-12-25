@@ -1,4 +1,5 @@
 // 连接页：列表、筛选和行操作。状态在 connections/model.ts，弹窗在 connections/ 下各自的文件里。
+import { byLanguage } from "../lib/language";
 import { Text, View } from "../ui/View";
 import { type Connection, type Environment, isGuardedEnvironment } from "../lib/api";
 import { connectionMessages as m, shellMessages as sm, uiMessages as ui } from "../lib/messages";
@@ -49,6 +50,9 @@ const NAME_CLASS = "max-w-[60%] shrink-0 text-[14px] font-semibold line-clamp-1"
 const ACCESS_NOTE_CLASS = "min-w-0 text-xs text-muted-foreground line-clamp-1";
 // 标题栏里有搜索框、两个筛选和“新增连接”：按窗口最窄（760）时仍能排在一行来定各自的宽度
 const SEARCH_WIDTH_CLASS = "w-[176px]";
+// 两个筛选框要放得下各自的占位文字（“全部权限 / All permissions”“全部环境 / All environments”）。
+const PERMISSION_FILTER_WIDTH_CLASS = byLanguage("w-32", "w-36");
+const ENVIRONMENT_FILTER_WIDTH_CLASS = byLanguage("w-24", "w-40");
 
 export function Connections() {
   const model = createConnectionsModel();
@@ -301,7 +305,7 @@ export function Connections() {
             value={permission()}
             onChange={(value) => permission.set(value)}
             placeholder={m.all}
-            widthClass="w-32"
+            widthClass={PERMISSION_FILTER_WIDTH_CLASS}
           />
           <Select
             items={[
@@ -311,7 +315,7 @@ export function Connections() {
             value={environmentFilter()}
             onChange={(value) => environmentFilter.set(value)}
             placeholder={m.allEnvironments}
-            widthClass="w-24"
+            widthClass={ENVIRONMENT_FILTER_WIDTH_CLASS}
           />
         </>
       }

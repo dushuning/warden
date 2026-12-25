@@ -223,10 +223,10 @@ export const auditMessages = {
   ai: "All AI",
   admin: "Admin actions",
   allEvents: "All events",
-  unread: (count: number) => `${count} unread denied`,
+  unread: (count: number) => plural(count, "unread denial"),
   markRead: "Mark as read",
   showDenied: "Denied only",
-  deniedBadge: (count: number) => `${count} unread denied`,
+  deniedBadge: (count: number) => plural(count, "unread denial"),
 
   retry: "Retry",
   search: "Search SQL, commands or errors",
@@ -320,7 +320,7 @@ export const connectionMessages = {
     "One per line. The list may include commands that write. The permission change is confirmed before saving.",
   permissionSaving: "Saving permission…",
 
-  search: "Search name, address or type",
+  search: "Search connections",
   chooseFile: "Choose file…",
   readonlyHints: {
     mysql:
@@ -699,7 +699,8 @@ export const connectionMessages = {
 
 export const tokenMessages = {
   revokedTitle: "Revoked",
-  revokedHint: (count: number) => `${count}, no longer able to access any connection`,
+  revokedHint: (count: number) =>
+    `${plural(count, "token")}, no longer able to access any connection`,
   expiryLabel: "Expires",
   durationMinutes: "Minutes valid",
   durationHint: "A whole number of minutes; 60 is one hour, 1440 is one day.",
@@ -1207,7 +1208,7 @@ export const reviewMessages = {
 
 export const shellMessages = {
   appName: "Warden",
-  tagline: "Local AI access gateway",
+  tagline: "Local AI gateway",
   nav: {
     connections: "Connections",
     tokens: "AI Tokens",

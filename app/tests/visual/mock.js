@@ -18,20 +18,21 @@
     { ...base, id: "c6", name: "跳板机", type: "ssh", host: "10.0.0.2", port: 22, username: "ops", hasPassword: false, hasPrivateKey: true, readonly: true, sshPolicy: "readonly" },
     { ...base, id: "c7", name: "本地开发库", type: "mysql", host: "127.0.0.1", port: 3306, username: "root", database: "demo", readonly: false, environment: "development" },
   ];
-  const type = (value, label, category, categoryLabel, extra = {}) => ({ value, label, category, categoryLabel, ...extra });
+  // 和网关一样：名字和分类名是英文，另给分类代码，界面按代码显示成当前语言。
+  const type = (value, label, category, group, categoryLabel, extra = {}) => ({ value, label, category, group, categoryLabel, ...extra });
   const types = [
-    type("mysql", "MySQL", "database", "数据库", { defaultPort: 3306, supportsJump: true }),
-    type("mariadb", "MariaDB", "database", "数据库", { defaultPort: 3306, supportsJump: true }),
-    type("postgres", "PostgreSQL", "database", "数据库", { defaultPort: 5432, supportsJump: true }),
-    type("sqlserver", "SQL Server", "database", "数据库", { defaultPort: 1433, supportsJump: true }),
-    type("sqlite", "SQLite", "database", "数据库"),
-    type("mongodb", "MongoDB", "database", "数据库", { defaultPort: 27017 }),
-    type("redis", "Redis", "cache", "缓存 / 消息", { defaultPort: 6379, supportsJump: true }),
-    type("clickhouse", "ClickHouse", "database", "数据库", { defaultPort: 8123, supportsJump: true }),
-    type("elasticsearch", "Elasticsearch", "search", "搜索", { defaultPort: 9200, supportsJump: true }),
-    type("opensearch", "OpenSearch", "search", "搜索", { defaultPort: 9200, supportsJump: true }),
-    type("http", "HTTP 接口", "api", "接口", { defaultPort: 443, supportsJump: true }),
-    type("ssh", "Linux（SSH）", "server", "服务器", { defaultPort: 22, supportsJump: true, defaultCommands: ["ls", "cat", "grep", "tail", "df", "ps"] }),
+    type("mysql", "MySQL", "database", "database", "Database", { defaultPort: 3306, supportsJump: true }),
+    type("mariadb", "MariaDB", "database", "database", "Database", { defaultPort: 3306, supportsJump: true }),
+    type("postgres", "PostgreSQL", "database", "database", "Database", { defaultPort: 5432, supportsJump: true }),
+    type("sqlserver", "SQL Server", "database", "database", "Database", { defaultPort: 1433, supportsJump: true }),
+    type("sqlite", "SQLite", "database", "local_database", "Local database"),
+    type("mongodb", "MongoDB", "database", "document_database", "Document database", { defaultPort: 27017 }),
+    type("redis", "Redis", "cache", "cache", "Cache / messaging", { defaultPort: 6379, supportsJump: true }),
+    type("clickhouse", "ClickHouse", "database", "analytics_database", "Analytics database", { defaultPort: 8123, supportsJump: true }),
+    type("elasticsearch", "Elasticsearch", "search", "search", "Search engine", { defaultPort: 9200, supportsJump: true }),
+    type("opensearch", "OpenSearch", "search", "search", "Search engine", { defaultPort: 9200, supportsJump: true }),
+    type("http", "HTTP API", "api", "api", "API", { defaultPort: 443, supportsJump: true }),
+    type("ssh", "Linux (SSH)", "server", "server", "Server", { defaultPort: 22, supportsJump: true, defaultCommands: ["ls", "cat", "grep", "tail", "df", "ps"] }),
   ];
   const tokens = [
     { id: "t1", name: "Cursor · 业务开发", prefix: "wd_demo", hasSecret: true, createdAt: now, connections: ["c1", "c2", "c3", "c6"] },
@@ -43,7 +44,7 @@
   const investigation = { taskId: "t_a", taskTitle: "排查订单重复原因" };
   const report = { taskId: "t_b", taskTitle: "统计上周退款金额", client: "Claude Code", tokenId: "t2", environment: null };
   const audit = [
-    record(6, "10:41:52", { ...investigation, content: "DELETE FROM orders WHERE id = 88213", status: "denied", rows: null, message: "只读连接不允许写操作", operation: "write", duration_ms: 2 }),
+    record(6, "10:41:52", { ...investigation, content: "DELETE FROM orders WHERE id = 88213", status: "denied", rows: null, reason: "readonly_statements", params: {}, message: "A read-only connection allows only SELECT, SHOW, DESCRIBE, EXPLAIN and WITH", operation: "write", duration_ms: 2 }),
     record(5, "10:41:20", { ...investigation, content: "SELECT id, user_id, created_at FROM orders WHERE order_no = 'A1222-0931'", rows: 2, duration_ms: 41 }),
     record(4, "10:40:47", { ...investigation, content: "GET order:lock:A1222-0931", connection: "订单缓存", rows: null, rows_kind: "none", duration_ms: 6 }),
     record(3, "10:39:58", { ...investigation, content: 'grep -c "duplicate submit" /var/log/order/app.log', connection: "应用服务器", action: "exec", rows: null, rows_kind: "none", duration_ms: 236 }),

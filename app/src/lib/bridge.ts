@@ -26,6 +26,10 @@ export const openGatewayLog = () => invoke<void>("open_gateway_log");
 /** 把窗口带到前面（隐藏在托盘里时也会重新显示）：有写操作等待审批时用。 */
 export const bringToFront = () => invoke<void>("bring_to_front");
 
+/** 托盘菜单在 Rust 侧，页面定下语言后告诉它换成同一种。 */
+export const setMenuLanguage = (language: string) =>
+  invoke<void>("set_menu_language", { language });
+
 /** 系统提示音；不带任何内容。 */
 export const beep = () => invoke<void>("system_beep");
 

@@ -13,9 +13,25 @@ const MENU_QUIT_ID: &str = "quit";
 const MENU_LOCK_ID: &str = "lock";
 // 托盘菜单由系统在页面之外绘制，文字只能放在这一侧。
 const TRAY_TOOLTIP: &str = "Warden";
-const MENU_OPEN_LABEL: &str = "打开 Warden";
-const MENU_QUIT_LABEL: &str = "退出 Warden";
-const MENU_LOCK_LABEL: &str = "锁定";
+/// 托盘菜单的文字：打开、锁定、退出。界面的语言是页面定的（用户可以不跟随系统），
+/// 所以页面加载后会告诉这里用哪一种；在那之前先用中文，和以前的版本一样。
+struct MenuLabels {
+    open: &'static str,
+    lock: &'static str,
+    quit: &'static str,
+}
+const MENU_LABELS_ZH: MenuLabels = MenuLabels {
+    open: "打开 Warden",
+    lock: "锁定",
+    quit: "退出 Warden",
+};
+const MENU_LABELS_EN: MenuLabels = MenuLabels {
+    open: "Open Warden",
+    lock: "Lock",
+    quit: "Quit Warden",
+};
+/// 页面用这个值表示英文界面；其他值一律按中文。
+const LANGUAGE_ENGLISH: &str = "en";
 const EXIT_OK: i32 = 0;
 const ERR_BEEP: &str = "beep_failed";
 /// 托盘图标单独编进程序，不借用默认窗口图标（那个只有 32 像素，高分屏上发虚）。
@@ -150,15 +166,35 @@ fn set_dock_icon(app: &AppHandle, visible: bool) {
     let _ = (app, visible);
 }
 
-pub fn install_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, MENU_OPEN_ID, MENU_OPEN_LABEL, true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, MENU_QUIT_ID, MENU_QUIT_LABEL, true, None::<&str>)?;
+fn tray_menu(app: &AppHandle, labels: &MenuLabels) -> tauri::Result<Menu<tauri::Wry>> {
+    let open = MenuItem::with_id(app, MENU_OPEN_ID, labels.open, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, MENU_QUIT_ID, labels.quit, true, None::<&str>)?;
     // 锁定放在托盘里：人要离开的时候，不用先把窗口叫出来再去点侧栏。
-    let lock = MenuItem::with_id(app, MENU_LOCK_ID, MENU_LOCK_LABEL, true, None::<&str>)?;
-    let menu = Menu::with_items(
+    let lock = MenuItem::with_id(app, MENU_LOCK_ID, labels.lock, true, None::<&str>)?;
+    Menu::with_items(
         app,
         &[&open, &lock, &PredefinedMenuItem::separator(app)?, &quit],
-    )?;
+    )
+}
+
+/// 页面定下语言后调用：把托盘菜单换成同一种语言。菜单项的 id 不变，点击后的行为不变。
+#[tauri::command]
+pub fn set_menu_language(app: AppHandle, language: String) -> Result<(), String> {
+    let labels = if language == LANGUAGE_ENGLISH {
+        &MENU_LABELS_EN
+    } else {
+        &MENU_LABELS_ZH
+    };
+    let menu = tray_menu(&app, labels).map_err(|e| e.to_string())?;
+    match app.tray_by_id(TRAY_ID) {
+        Some(tray) => tray.set_menu(Some(menu)).map_err(|e| e.to_string()),
+        // 托盘没装上（极少数桌面环境）时没有菜单可换，不算错误。
+        None => Ok(()),
+    }
+}
+
+pub fn install_tray(app: &AppHandle) -> tauri::Result<()> {
+    let menu = tray_menu(app, &MENU_LABELS_ZH)?;
     let tray = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip(TRAY_TOOLTIP)
         .menu(&menu)
