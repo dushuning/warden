@@ -1,5 +1,7 @@
 # 安全问题报告
 
+**中文** | [English](SECURITY.en.md)
+
 Warden 是保管凭据的工具，安全问题请不要在公开的 issue 里描述细节。
 
 ## 怎么报告

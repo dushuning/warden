@@ -1,5 +1,7 @@
 # Warden 1.1.0 · Windows 试用说明
 
+**中文** | [English](en/windows-guide.md)
+
 Warden 是本机 AI 访问网关：替 AI 保管 MySQL、PostgreSQL、Redis、MongoDB、Elasticsearch、Linux（SSH）等 12 种连接的凭据，使用令牌限制 AI 可访问的连接，并记录访问。
 
 功能与 macOS 版一致的部分不再重复，下面先列出不同之处。

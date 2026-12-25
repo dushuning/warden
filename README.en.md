@@ -87,7 +87,7 @@ Please read this section before using Warden.
 - **The token is stored in plain text in the AI tool's config file.** If it leaks, the damage is limited to what that token is allowed to do, but it is not zero.
 - **The server fingerprint recorded on the first SSH connection does not prove the server's identity.** Verify it through a trusted channel.
 
-Permission details for each connection type are in [Connection types](docs/连接类型说明.md) (Chinese). To report a security issue, see [SECURITY.md](SECURITY.md) (Chinese).
+Permission details for each connection type are in [Connection types](docs/en/connection-types.md). To report a security issue, see [SECURITY.en.md](SECURITY.en.md).
 
 ## Install
 
@@ -116,7 +116,7 @@ A few things to know:
 - Warden is locked after every restart, and all AI requests are refused until you unlock it.
 - Data lives in `~/.warden` (`%USERPROFILE%\.warden` on Windows). Connections and tokens are encrypted in `vault.json`, and audit records are in `audit.db`. To back up, quit Warden and copy this directory.
 
-More detailed steps and feature notes (Chinese): [macOS](docs/macOS%20试用说明.md) · [Windows](docs/Windows%20试用说明.md).
+More detailed steps and feature notes: [macOS](docs/en/macos-guide.md) · [Windows](docs/en/windows-guide.md).
 
 ## Connecting an AI tool
 
@@ -155,7 +155,7 @@ npm run dev                 # desktop app (Tauri + SolidJS) in an isolated envir
 
 The gateway can also run in the foreground without the app: `npm start` (or `target/release/warden-gateway serve [port]`, default 7788). Set the `WARDEN_HOME` environment variable to change the data directory.
 
-Test entry points are in [Testing](docs/测试说明.md) (Chinese). Code structure, the vault format, and how each AI tool's configuration is written are covered in [Implementation notes](docs/实现说明.md) (Chinese).
+Test entry points are in [Testing](docs/en/testing.md). Code structure, the vault format, and how each AI tool's configuration is written are covered in [Implementation notes](docs/en/implementation.md).
 
 ## Packaging
 
