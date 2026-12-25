@@ -1,4 +1,4 @@
-# Warden 1.2.0 · Windows 试用说明
+# Warden 1.2.1 · Windows 试用说明
 
 **中文** | [English](en/windows-guide.md)
 

@@ -1,4 +1,4 @@
-# Warden 1.2.0 · macOS 试用说明
+# Warden 1.2.1 · macOS 试用说明
 
 **中文** | [English](en/macos-guide.md)
 

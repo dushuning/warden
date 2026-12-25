@@ -1,6 +1,10 @@
 # 变更记录
 
-## 未发布
+## 1.2.1
+
+安装包体积减半（macOS 的安装包从 26 MB 降到约 14 MB），升级下载更快。功能没有变化。
+
+Installers are about half the size (the macOS one went from 26 MB to about 14 MB), so updates download faster. No change in features.
 
 ### 安装包体积减半
 
