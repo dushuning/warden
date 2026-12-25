@@ -28,13 +28,17 @@ const [directory, version] = process.argv.slice(2);
 if (!directory || !version) throw new Error('用法：node scripts/update-manifest.mjs <放安装包的目录> <版本号>');
 if (!process.env[KEY_VARIABLE]) throw new Error(`没有设置 ${KEY_VARIABLE}：升级包不签名就不能发布`);
 
-/** 变更记录里这个版本的一节，作为升级弹窗里显示的更新说明；没有这一节就留空。 */
+/**
+ * 升级弹窗里显示的更新说明：变更记录里这个版本一节开头的摘要（第一个小标题之前的几句话）；没有这一节就留空。
+ * 小标题之后是做法、实现和验证，写给开发者看，篇幅长，弹窗又不渲染 Markdown，所以不放进去；想看的人去发布页。
+ */
 function releaseNotes() {
     const lines = fs.readFileSync(path.join(ROOT, 'CHANGELOG.md'), 'utf8').split('\n');
     const start = lines.findIndex((line) => line.trim() === `## ${version}`);
     if (start < 0) return '';
     const rest = lines.slice(start + 1);
-    const end = rest.findIndex((line) => line.startsWith('## '));
+    // 下一个版本（##）和本版本的第一个小标题（###）都以 ## 开头，哪个先出现就在哪里截断。
+    const end = rest.findIndex((line) => line.startsWith('##'));
     return (end < 0 ? rest : rest.slice(0, end)).join('\n').trim();
 }
 
