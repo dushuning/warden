@@ -49,6 +49,9 @@ const EXPORT_COLUMNS: &[&str] = &[
     "approved_at",
     "outcome",
     "environment",
+    // The code behind `message`: the exported sentence is English, and a reader filtering or
+    // counting by cause should not have to match its wording. Empty for older rows.
+    "reason",
 ];
 /// 列迁移清单：旧库按名字补列，顺序即历史顺序。
 const ADDED_COLUMNS: &[(&str, &str)] = &[

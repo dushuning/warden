@@ -18,6 +18,7 @@
 #endif
 
 [Setup]
+ShowLanguageDialog=no
 ; 升级时靠这个标识认出旧版本，定下来之后不能改。NSH 版和新界面用同一个：新版安装程序原地替换旧版。
 AppId={{6F4C0B6E-3B0E-4E0C-9C55-7B1E6A2D9C41}
 AppName=Warden
@@ -46,11 +47,16 @@ CloseApplications=yes
 RestartApplications=no
 
 [Languages]
+; 按系统的显示语言自动选：中文系统用中文，其余用英文（排在第一个的是找不到匹配时的后备）。
+; 不弹语言选择框：安装程序只有几步，多问一句没有必要。
+Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 
 [CustomMessages]
-WebView2Installing=正在安装 Microsoft Edge WebView2 运行库（需要联网）…
-WebView2Failed=Warden 的界面需要 Microsoft Edge WebView2 运行库，但这台电脑上没有，自动安装也没有成功（多半是没有联网）。%n%nWarden 已经装好。请联网后重新运行本安装程序，或从微软官网下载安装「WebView2 运行库（常青版）」，然后从开始菜单打开 Warden。
+english.WebView2Installing=Installing the Microsoft Edge WebView2 Runtime (needs an internet connection)…
+english.WebView2Failed=The Warden interface needs the Microsoft Edge WebView2 Runtime. This computer does not have it, and installing it automatically did not work (most likely there is no internet connection).%n%nWarden itself is installed. Connect to the internet and run this installer again, or download and install the "WebView2 Runtime (Evergreen)" from the Microsoft website, then open Warden from the Start menu.
+chinesesimplified.WebView2Installing=正在安装 Microsoft Edge WebView2 运行库（需要联网）…
+chinesesimplified.WebView2Failed=Warden 的界面需要 Microsoft Edge WebView2 运行库，但这台电脑上没有，自动安装也没有成功（多半是没有联网）。%n%nWarden 已经装好。请联网后重新运行本安装程序，或从微软官网下载安装「WebView2 运行库（常青版）」，然后从开始菜单打开 Warden。
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
