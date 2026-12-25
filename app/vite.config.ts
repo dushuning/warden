@@ -13,7 +13,7 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     include: ["tests/**/*.test.{ts,tsx}"],
-    setupFiles: ["tests/setup.ts"],
+    setupFiles: ["tests/language.setup.ts", "tests/setup.ts"],
     // 组件测试要走 Solid 的浏览器构建，而不是服务端渲染那一份。
     server: { deps: { inline: [/solid-js/, /@solidjs\/testing-library/] } },
   },

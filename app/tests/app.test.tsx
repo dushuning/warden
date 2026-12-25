@@ -28,7 +28,8 @@ test("端口被占：显示能照着做的说明，重试后进入锁屏", async
 
 test("数据目录被另一个网关占用：给出对应说明", async () => {
   gateway.reset();
-  gateway.info.failure = "该数据目录已有 Rust 网关运行";
+  gateway.info.failure = "A gateway is already running on this data directory";
+  gateway.info.failureCode = "gateway_already_running";
   render(() => <App />);
   expect(await screen.findByText(/这个数据目录已有另一个网关在使用/)).toBeTruthy();
 });

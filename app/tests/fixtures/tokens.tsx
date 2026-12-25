@@ -91,7 +91,12 @@ export const tokensFixture: Fixture = ({ params, setFetch }) => {
       configured: false,
       revision: "bad",
       configPath: "/fixture/Code/User/mcp.json",
-      error: "配置无法安全读取或格式有误，请检查文件后重试",
+      error: {
+        code: "client_config_unreadable",
+        params: {},
+        message:
+          "The configuration could not be read safely or is malformed; check the file and try again",
+      },
     },
   ];
   setFetch(async (url, init) => {

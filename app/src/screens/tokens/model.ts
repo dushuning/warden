@@ -51,7 +51,7 @@ export function scopeLabel(scope: TokenScope | undefined): {
     .map((id) => connections().find((c) => c.id === id)?.name)
     .filter((n): n is string => !!n);
   return names.length
-    ? { text: names.join("、"), empty: false }
+    ? { text: names.join(ui.listSeparator), empty: false }
     : { text: m.noScope, empty: true };
 }
 

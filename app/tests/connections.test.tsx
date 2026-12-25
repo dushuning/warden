@@ -749,11 +749,27 @@ test("登录测试带回 sudoers 规则时可以打开查看：说明怎么装�
   let withRules = false;
   gateway.handler = (call: Call) =>
     call.path.endsWith("/connections/test")
-      ? ok({ message: "登录成功", capabilities: withRules ? { sudoers } : {} })
+      ? ok({
+          // 网关给的是原因和数据，不是拼好的句子
+          message: {
+            code: "ssh_login_ok",
+            params: {},
+            message: "Login succeeded (only the connection and authentication were checked)",
+          },
+          capabilities: {
+            account: "deploy",
+            groups: ["deploy", "adm"],
+            readsSystemLogs: true,
+            sudo: "password",
+            ...(withRules ? { sudoers } : {}),
+          },
+        })
       : undefined;
   pressLabel("编辑 SSH fixture");
   pressText("测试登录");
-  await waitForText(/登录成功/);
+  await waitForText(/登录成功（只验证了连接和身份认证）/);
+  // 账号、组和 sudo 能不能用，由界面按数据组织成句子
+  await waitForText(/账号 deploy（组：deploy、adm）；sudo 可用（保存的密码已通过验证）/);
   expect(hasText("sudoers 规则…")).toBe(false);
   withRules = true;
   pressText("测试登录");

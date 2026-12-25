@@ -17,7 +17,7 @@ const HTTP_NOT_FOUND = 404;
 
 export const gateway = {
   calls: [] as Call[],
-  info: { port: 7799, failure: null as string | null },
+  info: { port: 7799, failure: null as string | null, failureCode: null as string | null },
   retries: 0,
   status: {} as Status,
   handler: undefined as Handler | undefined,
@@ -27,7 +27,7 @@ export const gateway = {
   /** 恢复到“已初始化、已锁定、没有钥匙串”的保险箱。 */
   reset(overrides: Partial<Status> = {}) {
     this.calls = [];
-    this.info = { port: 7799, failure: null };
+    this.info = { port: 7799, failure: null, failureCode: null };
     this.retries = 0;
     this.handler = undefined;
     this.autostart = { supported: true, enabled: false };

@@ -220,7 +220,7 @@ export function WorkReviewDialog(props: {
               </Text>
               {/* 只有一组时总计与该组完全相同，不重复 */}
               {r.groups.length > 1 ? <ResultLines counts={r.totals} /> : null}
-              <Text class="text-xs text-muted-foreground">{`${m.created}：${formatTime(r.generatedAt)}`}</Text>
+              <Text class="text-xs text-muted-foreground">{`${m.created}${ui.colon}${formatTime(r.generatedAt)}`}</Text>
             </View>
             {!r.groups.length ? <Text class={MUTED}>{m.empty}</Text> : null}
             {r.groups.map((g) => {
@@ -246,7 +246,7 @@ export function WorkReviewDialog(props: {
                         ) : null}
                       </View>
                       <Text class="text-xs text-muted-foreground">{`${formatTime(g.first)} — ${formatTime(g.last)}`}</Text>
-                      <Text class="text-xs text-muted-foreground">{`${m.connections}：${g.connections.join("、")}`}</Text>
+                      <Text class="text-xs text-muted-foreground">{`${m.connections}${ui.colon}${g.connections.join(ui.listSeparator)}`}</Text>
                       <ResultLines counts={g} />
                     </View>
                   </FormRow>

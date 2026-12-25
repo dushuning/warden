@@ -6,6 +6,8 @@ export interface GatewayInfo {
   port: number;
   /** 网关线程已经退出时的原因（端口被占、数据目录已有网关在运行等）。 */
   failure: string | null;
+  /** 网关自己报的原因代码；系统层面的失败（端口被占）没有。 */
+  failureCode?: string | null;
 }
 
 export interface AdminResponse<T> {

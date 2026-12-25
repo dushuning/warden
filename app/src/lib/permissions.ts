@@ -130,7 +130,7 @@ export function accessLineText(line: AccessLine): string {
   // 受保护环境（生产、准生产）在名字后标出来；名字本身已经带了同样的后缀就不重复
   const suffix =
     line.connection.environment === "staging" ? ui.stagingSuffix : ui.productionSuffix;
-  const base = `${line.connection.name}${line.production && !line.connection.name.endsWith(suffix) ? suffix : ""}：${ACCESS_LABEL[line.level]}`;
+  const base = `${line.connection.name}${line.production && !line.connection.name.endsWith(suffix) ? suffix : ""}${ui.colon}${ACCESS_LABEL[line.level]}`;
   // sudo 授权在命令模式之外额外放行，签发令牌时必须看得见；只读时只剩查看类操作，要按实际生效的说
   const VIEW_OPS = ["status", "is-active", "is-enabled", "show"];
   const services = line.connection.sudoServices ?? [];

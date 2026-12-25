@@ -1,7 +1,9 @@
-// 管理接口的调用封装：JSON、会话头、错误统一成中文 Error。
+// 管理接口的调用封装：JSON、会话头、错误统一成当前语言的 Error。
+// 网关返回的“原因”（代码 + 参数 + 英文）也在这一层换成当前语言的文字，页面拿到的都是可以直接显示的字符串。
 // 会话只放内存：App 关了就得重新输主密码，和网关"重启即锁定"的设计一致。
 import { adminRequest } from "./bridge";
-import { requestMessages as rm } from "./messages";
+import { connectionMessages as cm, requestMessages as rm, uiMessages as ui } from "./messages";
+import { actorName, reasonOf, reasonText, type Reason } from "./reasons";
 
 export const SESSION_HEADER = "X-Warden-Session";
 const HTTP_OK_MIN = 200;
@@ -39,11 +41,21 @@ export class ApiError extends Error {
     message: string,
     readonly status: number,
     readonly kind: "http" | "network" | "timeout" = "http",
-    /** 网关给的错误代号；界面要按错误种类走不同流程时用它，不解析中文。 */
+    /** 网关给的错误代号；界面要按错误种类走不同流程时用它，不解析文字。 */
     readonly code?: string,
+    /** 具体原因的代码（比 code 细）；文字已经按它换成当前语言，这里留着给测试和日志用。 */
+    readonly reason?: string,
   ) {
     super(message);
   }
+}
+
+/** 网关报错时的内容：error 是英文句子，reason 和 params 用来显示成当前语言。 */
+interface GatewayError {
+  error?: string;
+  code?: string;
+  reason?: string;
+  params?: Record<string, unknown>;
 }
 
 export async function api<T>(
@@ -63,10 +75,10 @@ export async function api<T>(
     }, timeoutMs ?? requestTimeout(path));
   });
   let res: { status: number; ok: boolean };
-  let data: { error?: string; code?: string } & T;
+  let data: GatewayError & T;
   try {
     const response = await Promise.race([
-      adminRequest<{ error?: string; code?: string } & T>(method, path, body, session),
+      adminRequest<GatewayError & T>(method, path, body, session),
       deadline,
     ]);
     res = {
@@ -99,7 +111,13 @@ export async function api<T>(
       session = null;
       onAuthLost?.();
     }
-    throw new ApiError(data.error || `HTTP ${res.status}`, res.status, "http", data.code);
+    throw new ApiError(
+      reasonText(data.reason, data.params, data.error) || `HTTP ${res.status}`,
+      res.status,
+      "http",
+      data.code,
+      data.reason,
+    );
   }
   return data;
 }
@@ -124,7 +142,46 @@ export interface SudoersRules {
 export interface TestResult {
   message: string;
   /** 只有 Linux 连接的登录测试返回 */
-  capabilities?: { sudoers?: SudoersRules };
+  capabilities?: LoginCapabilities;
+}
+/** 登录测试探到的情况：网关只给数据，句子由界面组织（见 testSummary）。 */
+export interface LoginCapabilities {
+  account?: string;
+  groups?: string[];
+  readsSystemLogs?: boolean;
+  /** 只有连接打开了“允许使用 sudo”才会探测 */
+  sudo?: "passwordless" | "password" | "needs_password" | "rejected";
+  sudoers?: SudoersRules;
+}
+interface RawTestResult {
+  message: Reason;
+  /** 测试之外顺带发生的事，比如首次连接时记下了服务器指纹 */
+  notes?: Reason[];
+  capabilities?: LoginCapabilities;
+}
+/** T 在网关原样返回时的形状：其中 K 这些字段是原因，页面用的时候已经换成文字。 */
+type Worded<T, K extends keyof T> = Omit<T, K> & { [P in K]?: Reason | null };
+/** 把结果里的一个原因字段换成当前语言的文字；没有就是 undefined。 */
+function worded<T, K extends keyof T>(raw: Worded<T, K>, key: K): T {
+  return { ...raw, [key]: reasonOf(raw[key]) || undefined } as unknown as T;
+}
+/** 把测试结果组织成一段话：结论、登录账号能做什么、顺带的提醒。 */
+function testSummary(raw: RawTestResult): TestResult {
+  const parts = [reasonOf(raw.message)];
+  const c = raw.capabilities;
+  if (c?.account) {
+    const login = [cm.loginAccount(c.account, c.groups ?? [])];
+    if (c.sudo) login.push(cm.loginSudo[c.sudo] ?? c.sudo);
+    else if (c.readsSystemLogs === false) login.push(cm.loginNoLogs);
+    parts.push(login.join(cm.loginSeparator));
+  }
+  for (const note of raw.notes ?? []) parts.push(reasonOf(note));
+  return { message: parts.join(ui.sentenceEnd), capabilities: c };
+}
+interface SessionResult {
+  session: string;
+  /** 解锁成功，但顺带的一步没做成（比如没能存进钥匙串） */
+  warning?: string;
 }
 export interface Status {
   requireWriteApproval: boolean;
@@ -386,6 +443,8 @@ export interface AuditItem {
   outcome?: "no_match" | "exit_nonzero" | null;
   approvedAt?: string | null;
   message?: string | null;
+  /** message 的原因代码：要按“是哪一类原因”做判断时用它，不去匹配文字。旧记录没有。 */
+  reason?: string | null;
   tokenId?: string | null;
   /** AI 自述的任务：只用于审计归类，id 仅在同一令牌内有意义 */
   taskId?: string | null;
@@ -394,6 +453,28 @@ export interface AuditItem {
   taskCurrentTitle?: string | null;
   /** 变更序号：新增或结果写回都会递增 */
   rev?: number | null;
+}
+
+/** 网关原样返回的审计记录：结果说明和事件描述各带一份代码和参数。 */
+interface RawAuditItem extends AuditItem {
+  /** 结果说明（message）的参数；加这一列之前的旧记录没有 */
+  params?: Record<string, unknown> | null;
+  /** 管理员或网关做了什么（content）的代码和参数；AI 提交的语句没有 */
+  summary?: { code: string; params?: Record<string, unknown> | null } | null;
+}
+/**
+ * 换成当前语言：结果说明、管理事件的描述、操作者的名字。AI 提交的 SQL 和命令原样保留。
+ * 旧记录没有代码，显示的是写入时的文字。
+ */
+function auditItem(raw: RawAuditItem): AuditItem {
+  const { params, summary, ...item } = raw;
+  const { reason } = item;
+  return {
+    ...item,
+    client: actorName(item.client, item.tokenId),
+    content: summary ? reasonText(summary.code, summary.params, item.content) : item.content,
+    message: item.message == null ? item.message : reasonText(reason, params, item.message),
+  };
 }
 
 export interface ReviewCounts {
@@ -483,19 +564,23 @@ export const admin = {
   status: () =>
     api<Status>("GET", "/api/admin/status", undefined, STATUS_TIMEOUT_MS),
   async setup(password: string, remember = false) {
-    const r = await api<{ session: string; warning?: string }>(
-      "POST",
-      "/api/admin/setup",
-      { password, remember },
+    const r = worded(
+      await api<Worded<SessionResult, "warning">>("POST", "/api/admin/setup", {
+        password,
+        remember,
+      }),
+      "warning",
     );
     session = r.session;
     return r;
   },
   async unlock(password: string, remember = false) {
-    const r = await api<{ session: string; warning?: string }>(
-      "POST",
-      "/api/admin/unlock",
-      { password, remember },
+    const r = worded(
+      await api<Worded<SessionResult, "warning">>("POST", "/api/admin/unlock", {
+        password,
+        remember,
+      }),
+      "warning",
     );
     session = r.session;
     return r;
@@ -513,7 +598,15 @@ export const admin = {
     await api("POST", "/api/admin/lock");
     session = null;
   },
-  types: () => api<TypeInfo[]>("GET", "/api/admin/types"),
+  // 类型名和分类名按代码换成界面的叫法；网关给的英文是没有对应叫法时的后备。
+  types: async () =>
+    (await api<(TypeInfo & { group?: string })[]>("GET", "/api/admin/types")).map(
+      (t): TypeInfo => ({
+        ...t,
+        label: cm.typeLabels[t.value] ?? t.label,
+        categoryLabel: cm.typeGroupLabels[t.group ?? ""] ?? t.categoryLabel,
+      }),
+    ),
   connections: () => api<Connection[]>("GET", "/api/admin/connections"),
   setConnectionPermissions: (
     c: Connection,
@@ -544,8 +637,8 @@ export const admin = {
     api("POST", "/api/admin/connections/order", { ids }),
   deleteConnection: (id: string) =>
     api("DELETE", `/api/admin/connections/${id}`),
-  testConnection: (id: string) =>
-    api<TestResult>("POST", `/api/admin/connections/${id}/test`),
+  testConnection: async (id: string) =>
+    testSummary(await api<RawTestResult>("POST", `/api/admin/connections/${id}/test`)),
   /** ~/.ssh 里已有的私钥文件 */
   sshHostKeys: () => api<SshHostKeys>("GET", "/api/admin/ssh-hostkeys"),
   forgetSshHost: (identity: string, fingerprint: string, password: string) =>
@@ -564,16 +657,26 @@ export const admin = {
       { password },
     ),
   /** 按表单内容测试，保存前就能测 */
-  testConnectionDraft: (c: ConnectionInput) =>
-    api<TestResult>("POST", "/api/admin/connections/test", c),
-  aiClients: () => api<AiClient[]>("GET", "/api/admin/ai-clients"),
-  installAiClient: (client: AiClient, token: IssuedToken, replace: boolean) =>
-    api<AiInstallResult>("POST", `/api/admin/ai-clients/${client.id}/install`, {
-      tokenId: token.id,
-      token: token.hasSecret ? undefined : token.token,
-      revision: client.revision,
-      replace,
-    }),
+  testConnectionDraft: async (c: ConnectionInput) =>
+    testSummary(await api<RawTestResult>("POST", "/api/admin/connections/test", c)),
+  aiClients: async () =>
+    (await api<Worded<AiClient, "error">[]>("GET", "/api/admin/ai-clients")).map(
+      (client): AiClient => ({ ...client, error: reasonOf(client.error) || undefined }),
+    ),
+  installAiClient: async (client: AiClient, token: IssuedToken, replace: boolean) =>
+    worded(
+      await api<Worded<AiInstallResult, "backupCleanupWarning">>(
+        "POST",
+        `/api/admin/ai-clients/${client.id}/install`,
+        {
+          tokenId: token.id,
+          token: token.hasSecret ? undefined : token.token,
+          revision: client.revision,
+          replace,
+        },
+      ),
+      "backupCleanupWarning",
+    ),
   tokenActivity: () =>
     api<Record<string, TokenActivity>>("GET", "/api/admin/token-activity"),
   connectionActivity: () =>
@@ -609,15 +712,22 @@ export const admin = {
   approvals: () => api<ApprovalRequest[]>("GET", "/api/admin/approvals"),
   decideApproval: (id: string, allow: boolean) =>
     api("POST", `/api/admin/approvals/${encodeURIComponent(id)}`, { allow }),
-  settings: () => api<GatewaySettings>("GET", "/api/admin/settings"),
-  saveSettings: (patch: Partial<GatewaySettings>) =>
-    api<GatewaySettings>("POST", "/api/admin/settings", patch),
+  settings: async () =>
+    worded(await api<Worded<GatewaySettings, "warning">>("GET", "/api/admin/settings"), "warning"),
+  saveSettings: async (patch: Partial<GatewaySettings>) =>
+    worded(
+      await api<Worded<GatewaySettings, "warning">>("POST", "/api/admin/settings", patch),
+      "warning",
+    ),
   /** 修改主密码；已存入钥匙串的由网关同步更新，失败时返回 warning */
-  changeMasterPassword: (password: string, newPassword: string) =>
-    api<{ ok: boolean; warning?: string }>(
-      "POST",
-      "/api/admin/master-password",
-      { password, newPassword },
+  changeMasterPassword: async (password: string, newPassword: string) =>
+    worded(
+      await api<Worded<{ ok: boolean; warning?: string }, "warning">>(
+        "POST",
+        "/api/admin/master-password",
+        { password, newPassword },
+      ),
+      "warning",
     ),
   setTokenScope: (
     id: string,
@@ -645,13 +755,17 @@ export const admin = {
       "GET",
       `/api/admin/audit-denials?after=${after}`,
     ),
-  audit(q: AuditQuery) {
+  async audit(q: AuditQuery) {
     const params = new URLSearchParams();
     for (const [k, v] of Object.entries(q))
       if (v !== undefined && v !== "") params.set(k, String(v));
-    return api<AuditPage>("GET", `/api/admin/audit?${params}`);
+    const page = await api<{ total: number; items: RawAuditItem[] }>(
+      "GET",
+      `/api/admin/audit?${params}`,
+    );
+    return { total: page.total, items: page.items.map(auditItem) } satisfies AuditPage;
   },
-  workReview(q: {
+  async workReview(q: {
     since: string;
     until: string;
     tokenId?: string;
@@ -659,7 +773,11 @@ export const admin = {
   }) {
     const params = new URLSearchParams();
     for (const [k, v] of Object.entries(q)) if (v) params.set(k, v);
-    return api<WorkReview>("GET", `/api/admin/audit-review?${params}`);
+    const review = await api<WorkReview>("GET", `/api/admin/audit-review?${params}`);
+    return {
+      ...review,
+      groups: review.groups.map((g) => ({ ...g, client: actorName(g.client, g.tokenId) })),
+    } satisfies WorkReview;
   },
   /** 整个任务的汇总（页面只看得到 50 条，任务可能跨页） */
   auditTask: (tokenId: string, taskId: string) =>

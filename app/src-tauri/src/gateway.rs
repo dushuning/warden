@@ -40,11 +40,18 @@ const FILE_OPENER: &str = "explorer.exe";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 const FILE_OPENER: &str = "xdg-open";
 
+/// 网关没起来的原因：text 是英文原文（写日志、兜底显示），code 是网关自己报的原因代码
+/// （有的话），界面按代码换成能照着做的说明，不去匹配文字。
+#[derive(Clone)]
+struct Failure {
+    text: String,
+    code: Option<&'static str>,
+}
 pub struct Gateway {
     port: u16,
     dir: PathBuf,
     /// 网关线程退出的原因；界面据此显示“启动失败”而不是一直等待。
-    failure: Arc<Mutex<Option<String>>>,
+    failure: Arc<Mutex<Option<Failure>>>,
     client: reqwest::Client,
     /// 这次运行临时生成、只在内存里的随机值：网关只认带着它的请求是“界面发来的”。
     /// 钥匙串解锁靠它挡住本机别的进程——那条接口会把管理会话交给调用方。不落盘、不进日志。
@@ -95,22 +102,31 @@ impl Gateway {
                     shell_key,
                 };
                 // serve 只在出错（端口被占、数据目录已有网关）或工作线程全部结束时返回。
-                let reason = match warden_core::server::serve(dir, port, host) {
-                    Ok(()) => "gateway workers stopped".to_string(),
-                    Err(e) => format!("{e:#}"),
+                let stopped = match warden_core::server::serve(dir, port, host) {
+                    Ok(()) => Failure {
+                        text: "gateway workers stopped".to_string(),
+                        code: None,
+                    },
+                    Err(e) => Failure {
+                        text: format!("{e:#}"),
+                        code: warden_core::reasons::of(&e).map(|reason| reason.code),
+                    },
                 };
-                warden_core::log("embedded_gateway_stopped", &reason);
-                *lock(&failure) = Some(reason);
+                warden_core::log("embedded_gateway_stopped", &stopped.text);
+                *lock(&failure) = Some(stopped);
             });
         if let Err(e) = spawned {
             warden_core::log("embedded_gateway_spawn_failed", &e.to_string());
-            *lock(&self.failure) = Some(e.to_string());
+            *lock(&self.failure) = Some(Failure {
+                text: e.to_string(),
+                code: None,
+            });
         }
     }
 }
 
 /// 网关线程崩溃不该连带界面：锁被毒化时仍然取出里面的值。
-fn lock(failure: &Mutex<Option<String>>) -> std::sync::MutexGuard<'_, Option<String>> {
+fn lock(failure: &Mutex<Option<Failure>>) -> std::sync::MutexGuard<'_, Option<Failure>> {
     failure.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -133,6 +149,8 @@ fn bundled_cli() -> Option<PathBuf> {
 pub struct GatewayInfo {
     port: u16,
     failure: Option<String>,
+    /// 网关自己报的原因代码；系统层面的失败（端口被占）没有。
+    failure_code: Option<&'static str>,
 }
 
 const LOCK_PATH: &str = "/api/admin/lock";
@@ -166,9 +184,11 @@ impl Gateway {
 /// 界面启动时先问一次：网关在哪个端口、有没有起来。
 #[tauri::command]
 pub fn gateway_info(gateway: State<'_, Gateway>) -> GatewayInfo {
+    let failure = lock(&gateway.failure).clone();
     GatewayInfo {
         port: gateway.port,
-        failure: lock(&gateway.failure).clone(),
+        failure: failure.as_ref().map(|failure| failure.text.clone()),
+        failure_code: failure.and_then(|failure| failure.code),
     }
 }
 

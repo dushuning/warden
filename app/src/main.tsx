@@ -1,6 +1,7 @@
 import { render } from "solid-js/web";
 import { App } from "./App";
 import { loadAppearance } from "./lib/appearance";
+import { applyDocumentLanguage } from "./lib/language";
 import { IS_MAC } from "./lib/platform";
 import "./styles.css";
 
@@ -8,6 +9,7 @@ import "./styles.css";
 if (IS_MAC) document.documentElement.dataset.platform = "mac";
 
 // 配色要在第一帧之前定好，否则深色模式下会先闪一下白底。
+applyDocumentLanguage();
 loadAppearance();
 
 // 页面空白处的右键菜单是浏览器的（重新载入、检查元素），原生软件里没有；

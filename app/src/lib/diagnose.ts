@@ -11,9 +11,16 @@ const RECENT_FAILURES = 5;
 // 直接用侧栏的那份：自己列一份时漏了 app，现在网关都随界面运行，报告里会露出英文的 app
 const SERVICE_LABEL: Record<string, string> = sm.serviceLabel;
 const STATUS_LABEL: Record<string, string> = { denied: am.resultLabels.denied, error: am.resultLabels.error, unknown: am.resultLabels.unknown, pending: am.resultLabels.pending };
-// Warden 自己在错误里追加的提示片段，据此分类而不是照抄驱动原文
-const NETWORK_HINT = /请确认 VPN 已连接/;
-const SIZE_HINT = /结果超过 16 MB/;
+// 失败按网关给的原因代码分类，而不是照抄驱动原文。
+const NETWORK_CODES: readonly string[] = ["private_unreachable", "name_unresolved"];
+const SIZE_CODES: readonly string[] = ["result_too_large", "redis_reply_too_large"];
+// 加原因代码之前写入的旧记录只有当时的中文句子，只能继续按措辞认；新记录不走这里。
+const LEGACY_NETWORK_HINT = /请确认 VPN 已连接/;
+const LEGACY_SIZE_HINT = /结果超过 16 MB/;
+const unreachable = (a: AuditItem) =>
+  a.reason ? NETWORK_CODES.includes(a.reason) : LEGACY_NETWORK_HINT.test(a.message ?? "");
+const tooLarge = (a: AuditItem) =>
+  a.reason ? SIZE_CODES.includes(a.reason) : LEGACY_SIZE_HINT.test(a.message ?? "");
 
 export type DiagnosisVerdict = "ok" | "problem" | "incomplete";
 
@@ -28,8 +35,20 @@ export interface Diagnosis {
 /** 隐去用户名目录，报告发给别人时少泄露一点本机信息 */
 const tidyPath = (path: string) => path.replace(/^\/Users\/[^/]+/, "~");
 
-// 拒绝原因按 Warden 自己的措辞分类；分类词里没有任何来自请求的内容
-const DENIAL_CATEGORIES: [RegExp, string][] = [
+// 拒绝原因按代码分类；分类词里没有任何来自请求的内容。
+// 只读类的原因很多（每种连接各有一组），它们的代码里都带 readonly；命令类的以这三种开头。
+const READONLY_CODE = /readonly/;
+const COMMAND_CODE = /^(command_not_allowed|view_|restricted_)/;
+const DENIAL_CODES: [(code: string) => boolean, string][] = [
+  [(code) => code === "token_busy" || code === "token_rate_limited", m.categories.rateLimited],
+  [(code) => code === "connection_out_of_scope", m.categories.outOfScope],
+  [(code) => code === "connection_not_found", m.categories.connectionMissing],
+  [(code) => code === "connection_type_mismatch", m.categories.typeMismatch],
+  [(code) => READONLY_CODE.test(code), m.categories.readonlyDenied],
+  [(code) => COMMAND_CODE.test(code), m.categories.commandDenied],
+];
+// 旧记录（没有代码）按当时的中文措辞认，见上面的说明。
+const LEGACY_DENIAL_CATEGORIES: [RegExp, string][] = [
   [/每分钟最多|请求执行中/, m.categories.rateLimited],
   [/令牌无权访问/, m.categories.outOfScope],
   [/没有名为/, m.categories.connectionMissing],
@@ -37,16 +56,22 @@ const DENIAL_CATEGORIES: [RegExp, string][] = [
   [/只读连接|只读事务/, m.categories.readonlyDenied],
   [/允许名单|默认查看模式|受限命令/, m.categories.commandDenied],
 ];
+function denialCategory(a: AuditItem): string {
+  const { reason } = a;
+  const found = reason
+    ? DENIAL_CODES.find(([matches]) => matches(reason))
+    : LEGACY_DENIAL_CATEGORIES.find(([pattern]) => pattern.test(a.message ?? ""));
+  return found?.[1] ?? m.categories.policyDenied;
+}
 /** 失败记录只保留分类，原文留在审计页 */
 function describeFailure(a: AuditItem): string {
   const when = formatTime(a.ts).slice(5, 16);
   const where = a.connection || "-";
-  const message = a.message ?? "";
   const category =
     a.status === "error"
-      ? NETWORK_HINT.test(message) ? m.categories.unreachable : SIZE_HINT.test(message) ? m.categories.tooLarge : m.categories.remoteError
+      ? unreachable(a) ? m.categories.unreachable : tooLarge(a) ? m.categories.tooLarge : m.categories.remoteError
       : a.status === "denied"
-        ? (DENIAL_CATEGORIES.find(([pattern]) => pattern.test(message))?.[1] ?? m.categories.policyDenied)
+        ? denialCategory(a)
         : m.categories.unknownResult;
   return `  ${when} ${STATUS_LABEL[a.status] ?? a.status} ${where} · ${category}`;
 }
@@ -75,8 +100,8 @@ export async function diagnose(token: Token, status: Status | null, baseUrl: str
     ...(recent.length ? recent.map(describeFailure) : [m.failuresNone]),
     ...(incomplete.length ? [m.incompleteLine(incomplete)] : []),
   ];
-  const networkErrors = recent.some((a) => a.status === "error" && NETWORK_HINT.test(a.message ?? ""));
-  const otherErrors = recent.some((a) => a.status === "error" && !NETWORK_HINT.test(a.message ?? ""));
+  const networkErrors = recent.some((a) => a.status === "error" && unreachable(a));
+  const otherErrors = recent.some((a) => a.status === "error" && !unreachable(a));
   const unknownResults = recent.some((a) => a.status === "unknown");
   const denials = recent.some((a) => a.status === "denied");
   let verdict: DiagnosisVerdict = "problem";

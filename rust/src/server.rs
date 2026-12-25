@@ -385,7 +385,7 @@ fn remember_master(s: &State, body: &Value, result: &mut Value) {
             .and_then(|account| crate::keychain::save(&account, text(body, "password")))
     {
         crate::log("keychain_save_failed", &e.to_string());
-        result["warning"] = json!(e.to_string());
+        result["warning"] = json!(reasons::from_error(&e));
     }
 }
 /// The stored Instant is a deadline, not the start of a second blocking interval.

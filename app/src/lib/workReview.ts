@@ -1,6 +1,6 @@
 // Calendar boundaries and plain Markdown stay shared between report generation and verification.
 import type { WorkReview, ReviewCounts, ReviewGroup } from "./api";
-import { reviewMessages as m } from "./messages";
+import { reviewMessages as m, uiMessages as ui } from "./messages";
 import { formatTime } from "./format";
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -83,7 +83,7 @@ export function reviewMarkdown(
     `# ${m.title}`,
     `${scope.start} — ${scope.end}`,
     `${inline(scope.token)} · ${inline(scope.connection)}`,
-    `${m.created}：${formatTime(r.generatedAt)}`,
+    `${m.created}${ui.colon}${formatTime(r.generatedAt)}`,
     m.scope,
     m.totals(r.taskCount, r.totals.count),
     ...resultText(r.totals),
@@ -92,7 +92,7 @@ export function reviewMarkdown(
       `\n## ${inline(reviewGroupTitle(g))}`,
       `${inline(g.client)} · ${m.operations(g.count)}`,
       `${formatTime(g.first)} — ${formatTime(g.last)}`,
-      `${m.connections}：${g.connections.map(inline).join("、")}`,
+      `${m.connections}${ui.colon}${g.connections.map(inline).join(ui.listSeparator)}`,
       ...resultText(g),
     ]),
   ].join("\n\n");

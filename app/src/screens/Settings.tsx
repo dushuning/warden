@@ -18,6 +18,7 @@ import {
   type SshHostKeys,
 } from "../lib/api";
 import { appearance, setAppearance, type Appearance } from "../lib/appearance";
+import { LANGUAGE_CHOICE, setLanguageChoice, type LanguageChoice } from "../lib/language";
 import { BASE } from "../lib/gateway";
 import {
   refreshStatus,
@@ -49,6 +50,11 @@ const APPEARANCE_ITEMS: { value: Appearance; title: string }[] = [
   { value: "system", title: st.appearanceSystem },
   { value: "light", title: st.appearanceLight },
   { value: "dark", title: st.appearanceDark },
+];
+const LANGUAGE_ITEMS = [
+  { value: "system", title: st.languageSystem },
+  { value: "zh", title: st.languageZh },
+  { value: "en", title: st.languageEn },
 ];
 // 装服务要等 launchd 起新进程（旧进程退出后 2 秒内重试）；卸服务后 App 自己拉起，很快
 // 与网关 vault 的校验一致
@@ -274,6 +280,17 @@ export function Settings() {
             value={appearance()}
             onChange={(v) => v && setAppearance(v as Appearance)}
             placeholder={st.appearanceRow}
+            widthClass="flex-1"
+            required
+          />
+        </FormRow>
+        <FormRow label={st.languageRow}>
+          <Select
+            plain
+            items={LANGUAGE_ITEMS}
+            value={LANGUAGE_CHOICE}
+            onChange={(v) => v && setLanguageChoice(v as LanguageChoice)}
+            placeholder={st.languageRow}
             widthClass="flex-1"
             required
           />

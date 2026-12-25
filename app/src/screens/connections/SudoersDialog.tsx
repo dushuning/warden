@@ -58,12 +58,12 @@ export function SudoersDialog(props: { model: ConnectionsModel }) {
             ))}
             {rules.missing.length ? (
               <Text class={`text-xs leading-5 ${WARNING_TEXT}`}>
-                {m.sudoersMissing(rules.missing.join("、"))}
+                {m.sudoersMissing(rules.missing.join(ui.listSeparator))}
               </Text>
             ) : null}
             {rules.skipped.length ? (
               <Text class={`text-xs leading-5 ${WARNING_TEXT}`}>
-                {m.sudoersSkipped(rules.skipped.join("、"))}
+                {m.sudoersSkipped(rules.skipped.join(ui.listSeparator))}
               </Text>
             ) : null}
           </>

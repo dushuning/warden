@@ -30,17 +30,18 @@ const BANNER_MIN_TOP = 12;
 // 网关冷启动通常在 1 秒内；给 10 秒是为慢机器留余量。
 const READY_POLL_MS = 250;
 const READY_POLL_MAX = 40;
-// 网关线程报出的原因是系统错误原文，这里认出两种常见情况，换成能照着做的说明。
+// 两种常见的启动失败换成能照着做的说明。端口被占是系统报的，只有错误原文可认；
+// 数据目录已有网关在运行是网关自己报的，按原因代码认。
 const PORT_BUSY_MARKERS = ["Address already in use", "os error 48", "os error 10048"];
-const DATA_DIR_BUSY_MARKER = "该数据目录已有";
+const DATA_DIR_BUSY_CODE = "gateway_already_running";
 
 type Phase = "starting" | "ready" | "error";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function describeFailure(reason: string, port: number): string {
+function describeFailure(reason: string, code: string | null | undefined, port: number): string {
   if (PORT_BUSY_MARKERS.some((marker) => reason.includes(marker))) return sm.portBusy(port);
-  if (reason.includes(DATA_DIR_BUSY_MARKER)) return sm.dataDirBusy;
+  if (code === DATA_DIR_BUSY_CODE) return sm.dataDirBusy;
   return sm.startFailed(reason);
 }
 
@@ -61,7 +62,7 @@ export function App() {
     const info = await gatewayInfo();
     gatewayPort.set(info.port);
     setGatewayPort(info.port);
-    return info.failure ? describeFailure(info.failure, info.port) : null;
+    return info.failure ? describeFailure(info.failure, info.failureCode, info.port) : null;
   }
 
   async function start() {
