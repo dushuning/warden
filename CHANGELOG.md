@@ -13,7 +13,7 @@ Installers are about half the size (the macOS one went from 26 MB to about 14 MB
   - 安装包里原来有两份网关：界面程序里一份，旁边的命令行程序 `warden-gateway` 里又一份。现在安装包里的命令行程序是只向正在运行的网关发请求的精简版（1.3 MB，原来 22 MB），文件名和用法不变，已经配好的 AI 工具不用改。
   - release 构建改用整体优化（fat LTO、单个编译单元），完整的网关从 22 MB 降到 15 MB，界面程序从 29 MB 降到 20 MB。
 - 行为变化：安装包里的 `warden-gateway` 不再有 `serve` 和 `service` 两条命令，运行它们会提示去下载独立网关。要不带界面运行网关的，用单独发布的“独立网关”压缩包（三个平台都有，原来只有 Linux 有）。
-- 实现：`Cargo.toml` 的 `standalone` 特性（默认开）决定命令行程序带不带网关本体；三个打包脚本用 `--no-default-features` 另编一份放进安装包，并检查它不超过 5 MB。
+- 实现：`Cargo.toml` 的 `standalone` 特性（默认开）决定命令行程序带不带网关本体；三个打包脚本用 `--no-default-features` 另编一份放进安装包，并检查它不到完整版的一半大。Linux 上精简版约 7 MB（它还带着静态链接的 OpenSSL），以后可以再缩。
 - 验证：本机实际打了一次 macOS 的包，解开核对了精简版能用、应用签名有效、独立网关是完整版；两种编法都过了 clippy，网关单测 137 项通过。Windows 和 Linux 的打包脚本没有在各自的系统上跑过。
 
 ## 1.2.0

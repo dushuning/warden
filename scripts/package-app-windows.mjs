@@ -28,8 +28,12 @@ const STANDALONE_ARCHIVE = path.join(OUTPUT, `${STANDALONE}.zip`);
 // 进程里，再放一份完整的就是同样的十几 MB 放两遍。完整的那个单独打成“独立网关”压缩包，给不装界面的人。
 // 两次构建用同一个输出目录、同一个文件名，所以每次构建完要立刻把结果拿走。
 const CLI_BUILD = ['build', '--release', '--locked', '--bin', 'warden-gateway', '--no-default-features'];
-// 精简版约 1 MB。超过这个数说明放进安装包的是完整版（特性没生效，或拿错了文件），宁可打包失败。
-const CLI_MAX_BYTES = 5 * 1024 * 1024;
+// 精简版应该比完整版小得多（macOS 上 1 MB 对 15 MB；Linux 上它还带着静态链接的 OpenSSL，约 7 MB）。
+// 不到完整版的一半才算数：否则说明放进安装包的是完整版（特性没生效，或拿错了文件），宁可打包失败。
+const CLI_MAX_SHARE = 0.5;
+function ensureSlim(cliBytes, fullBytes) {
+    if (cliBytes > fullBytes * CLI_MAX_SHARE) throw new Error(`安装包里的命令行程序有 ${cliBytes} 字节，完整版是 ${fullBytes} 字节：它不是精简版`);
+}
 const INSTALLER_SCRIPT = path.join(ROOT, 'scripts', 'windows-installer', 'warden.iss');
 const SETUP_ICON = path.join(APP_DIR, 'src-tauri', 'icons', 'icon.ico');
 const TAURI_CLI = path.join(APP_DIR, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
@@ -133,8 +137,7 @@ try {
     fs.copyFileSync(path.join(ROOT, 'target', 'release', SHELL_EXE), path.join(app, APP_EXE));
     run('cargo', CLI_BUILD);
     fs.copyFileSync(path.join(ROOT, 'target', 'release', GATEWAY_EXE), path.join(app, GATEWAY_EXE));
-    const cliBytes = fs.statSync(path.join(app, GATEWAY_EXE)).size;
-    if (cliBytes > CLI_MAX_BYTES) throw new Error(`安装包里的命令行程序有 ${cliBytes} 字节，不是精简版`);
+    ensureSlim(fs.statSync(path.join(app, GATEWAY_EXE)).size, fs.statSync(path.join(standaloneDir, GATEWAY_EXE)).size);
     for (const name of VC_RUNTIME) fs.copyFileSync(path.join(SYSTEM_DIR, name), path.join(app, name));
     run('node', ['scripts/third-party-licenses.mjs', path.join(app, 'licenses')]);
     for (const [source, name] of [['Windows 试用说明.md', '试用说明.md'], ['连接类型说明.md', '连接类型说明.md']])

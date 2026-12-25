@@ -27,8 +27,12 @@ const STANDALONE_ARCHIVE = path.join(OUTPUT, `${GATEWAY}-${metadata.version}-mac
 // 进程里，再放一份完整的就是同样的十几 MB 放两遍。完整的那个单独打成“独立网关”压缩包，给不装界面的人。
 // 两次构建用同一个输出目录、同一个文件名，所以每次构建完要立刻把结果拿走。
 const CLI_BUILD = ['build', '--release', '--locked', '--bin', 'warden-gateway', '--no-default-features'];
-// 精简版约 1 MB。超过这个数说明放进安装包的是完整版（特性没生效，或拿错了文件），宁可打包失败。
-const CLI_MAX_BYTES = 5 * 1024 * 1024;
+// 精简版应该比完整版小得多（macOS 上 1 MB 对 15 MB；Linux 上它还带着静态链接的 OpenSSL，约 7 MB）。
+// 不到完整版的一半才算数：否则说明放进安装包的是完整版（特性没生效，或拿错了文件），宁可打包失败。
+const CLI_MAX_SHARE = 0.5;
+function ensureSlim(cliBytes, fullBytes) {
+    if (cliBytes > fullBytes * CLI_MAX_SHARE) throw new Error(`安装包里的命令行程序有 ${cliBytes} 字节，完整版是 ${fullBytes} 字节：它不是精简版`);
+}
 
 const run = (command, args, cwd = ROOT) => execFileSync(command, args, { cwd, stdio: 'inherit' });
 const sign = (target) => run('/usr/bin/codesign', ['--force', '--sign', '-', target]);
@@ -59,7 +63,7 @@ try {
     const cli = path.join(contents, 'MacOS', GATEWAY);
     run('cargo', CLI_BUILD);
     fs.copyFileSync(path.join(ROOT, 'target', 'release', GATEWAY), cli);
-    if (fs.statSync(cli).size > CLI_MAX_BYTES) throw new Error(`安装包里的命令行程序有 ${fs.statSync(cli).size} 字节，不是精简版`);
+    ensureSlim(fs.statSync(cli).size, fs.statSync(standalone).size);
     fs.chmodSync(cli, 0o755);
     run('node', ['scripts/third-party-licenses.mjs', path.join(contents, 'Resources', 'licenses')]);
     // 先签里面的程序，再签整个包；顺序反了外层签名会失效。

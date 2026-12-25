@@ -26,8 +26,12 @@ const GATEWAY_ARCHIVE = path.join(OUTPUT, `${GATEWAY}-${metadata.version}-linux-
 // 进程里，再放一份完整的就是同样的十几 MB 放两遍。完整的那个单独打成“独立网关”压缩包，给不装界面的人。
 // 两次构建用同一个输出目录、同一个文件名，所以每次构建完要立刻把结果拿走。
 const CLI_BUILD = ['build', '--release', '--locked', '--bin', 'warden-gateway', '--no-default-features'];
-// 精简版约 1 MB。超过这个数说明放进安装包的是完整版（特性没生效，或拿错了文件），宁可打包失败。
-const CLI_MAX_BYTES = 5 * 1024 * 1024;
+// 精简版应该比完整版小得多（macOS 上 1 MB 对 15 MB；Linux 上它还带着静态链接的 OpenSSL，约 7 MB）。
+// 不到完整版的一半才算数：否则说明放进安装包的是完整版（特性没生效，或拿错了文件），宁可打包失败。
+const CLI_MAX_SHARE = 0.5;
+function ensureSlim(cliBytes, fullBytes) {
+    if (cliBytes > fullBytes * CLI_MAX_SHARE) throw new Error(`安装包里的命令行程序有 ${cliBytes} 字节，完整版是 ${fullBytes} 字节：它不是精简版`);
+}
 
 const run = (command, args, cwd = ROOT) => execFileSync(command, args, { cwd, stdio: 'inherit' });
 const checksum = (file) => {
@@ -43,14 +47,14 @@ run('cargo', ['build', '--release', '--locked']);
 // 完整的网关先打成独立的压缩包；下面的精简版构建会覆盖同一个文件。
 fs.mkdirSync(OUTPUT, { recursive: true });
 run('tar', ['-C', RELEASE_DIR, '-czf', GATEWAY_ARCHIVE, GATEWAY]);
+const fullBytes = fs.statSync(path.join(RELEASE_DIR, GATEWAY)).size;
 run('npm', ['run', 'check'], APP_DIR);
 run('npm', ['test'], APP_DIR);
 // 先清掉以前打出来的 deb：下面按“目录里唯一的 deb”取结果，留着旧版本的文件会取错。
 fs.rmSync(DEB_DIR, { recursive: true, force: true });
 // deb 里装进 /usr/bin 的是精简版；它在 tauri build 之前构建，打包时拿到的就是它。
 run('cargo', CLI_BUILD);
-const cliBytes = fs.statSync(path.join(RELEASE_DIR, GATEWAY)).size;
-if (cliBytes > CLI_MAX_BYTES) throw new Error(`安装包里的命令行程序有 ${cliBytes} 字节，不是精简版`);
+ensureSlim(fs.statSync(path.join(RELEASE_DIR, GATEWAY)).size, fullBytes);
 // 只出 deb，不出 AppImage：AppImage 要把 WebKitGTK 和 GTK 整套带上，一个文件 90 MB（deb 是 23 MB），不值得多维护一个包。
 run('npx', ['tauri', 'build', '--bundles', 'deb', '--config', JSON.stringify({
     productName: PRODUCT_NAME, identifier: IDENTIFIER,
