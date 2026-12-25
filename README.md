@@ -121,9 +121,9 @@ AI 工具通过 MCP（AI 工具调用外部功能的通用协议）接入；不�
 
 ## 接入 AI
 
-推荐在 App「AI 令牌」签发后选择 Claude Code、Cursor、Codex 或 VS Code，点击「一键全局接入」。程序检测常见安装与配置位置，并写入当前用户全局配置。已有同名 Warden 配置会先确认更新，其他服务保留，原文件另存备份。
+推荐用上面第 3 步的「一键全局接入」：它只改 Warden 自己那一项，其他配置保留，原文件另存备份。
 
-手动备用（Claude Code）：
+手动接入（Claude Code）：
 
 ```bash
 claude mcp add --scope user --transport http warden http://127.0.0.1:7788/mcp --header "Authorization: Bearer <令牌>"
@@ -154,34 +154,16 @@ cd app && npm install
 npm run dev                 # 桌面界面（Tauri + SolidJS），在隔离环境里运行：端口 7799、临时数据目录
 ```
 
-网关也可以不带界面前台运行：`npm start`（或 `target/release/warden-gateway serve [端口]`，默认 7788）。不想自己编译的话，Releases 页面有各平台的“独立网关”压缩包（`warden-gateway-<版本>-…`）；安装包里那个同名程序是精简版，不含 `serve`。数据目录可用环境变量 `WARDEN_HOME` 改。
+网关也可以不带界面运行：`npm start`（默认端口 7788，数据目录用环境变量 `WARDEN_HOME` 改）。不想自己编译，可以下载 Releases 页面的“独立网关”压缩包。
 
-测试入口见 [测试说明](docs/测试说明.md)；代码结构、保险箱格式、各 AI 工具配置的写法等实现细节见 [实现说明](docs/实现说明.md)。
+测试入口见 [测试说明](docs/测试说明.md)；代码结构、保险箱格式、打包环境等细节见 [实现说明](docs/实现说明.md)。
 
 ## 打包
 
-推送 `v` 开头的标签时，GitHub Actions 会在三个平台上各打一份包，传到草稿发布里（见 `.github/workflows/release.yml`）。下面是在本机打包的方式。
-
-**macOS（Apple Silicon）**
+推送 `v` 开头的标签时，GitHub Actions 会在三个平台上各打一份包，传到草稿发布里。在本机打包：
 
 ```bash
-npm run package:app:macos
+npm run package:app:macos     # 或 package:app:windows、package:app:linux
 ```
 
-需要 Apple Silicon macOS、Xcode Command Line Tools、Rust 工具链及 Node 22.13+。输出在 `dist/`：ZIP 和 DMG 各一份，内含 Warden.app（界面程序和命令行网关）与试用说明。要求 macOS 14+。使用本地 ad-hoc 签名，**没有 Developer ID 签名和 Apple 公证**，首次打开会被系统拦截。构建仅复制代码和依赖，不会复制 `~/.warden` 或 SSH 私钥。
-
-**Windows（x64）**
-
-```bash
-npm run package:app:windows
-```
-
-需要 x64 Windows 10/11、Rust（MSVC 工具链）、Node 22.13+、NASM、Strawberry Perl（从源码编 OpenSSL 用）；生成安装程序还需要 Inno Setup 6。安装程序只为当前用户安装、不需要管理员权限，卸载时保留数据目录。**没有代码签名**，首次运行要在 SmartScreen 里点“仍要运行”。
-
-**Linux（x64，实验性）**
-
-```bash
-npm run package:app:linux
-```
-
-需要 x64 Linux、Rust 工具链、Node 22.13+，以及 Tauri 依赖的系统库（Debian / Ubuntu 上的包名见 `.github/workflows/release.yml` 里 linux 任务的 `apt-get install` 一行）。输出在 `dist/`：界面程序的 `.deb` 和单独的命令行网关压缩包。界面没有在真实的 Linux 桌面上验证过。
+输出在 `dist/`。各平台需要的环境见 [实现说明](docs/实现说明.md#打包)。

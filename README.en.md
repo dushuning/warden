@@ -123,9 +123,9 @@ More detailed steps and feature notes: [macOS](docs/en/macos-guide.md) · [Windo
 
 ## Connecting an AI tool
 
-The recommended way is the one-click setup described above. Warden detects common install and config locations and writes to the current user's global configuration. If a Warden entry already exists, it asks before updating. Other servers in the file are kept, and the original file is saved as a backup.
+The recommended way is the one-click setup in step 3 above: it changes only Warden's own entry, keeps everything else, and saves the original file as a backup.
 
-Manual alternative (Claude Code):
+Manual setup (Claude Code):
 
 ```bash
 claude mcp add --scope user --transport http warden http://127.0.0.1:7788/mcp --header "Authorization: Bearer <token>"
@@ -156,34 +156,16 @@ cd app && npm install
 npm run dev                 # desktop app (Tauri + SolidJS) in an isolated environment: port 7799 and a temporary data directory
 ```
 
-The gateway can also run in the foreground without the app: `npm start` (or `target/release/warden-gateway serve [port]`, default 7788). If you would rather not build it, the Releases page has a "standalone gateway" archive for each platform (`warden-gateway-<version>-…`); the program of the same name inside the installers is a client only and has no `serve`. Set the `WARDEN_HOME` environment variable to change the data directory.
+The gateway can also run without the app: `npm start` (default port 7788; set the `WARDEN_HOME` environment variable to change the data directory). If you would rather not build it, download the "standalone gateway" archive from the Releases page.
 
-Test entry points are in [Testing](docs/en/testing.md). Code structure, the vault format, and how each AI tool's configuration is written are covered in [Implementation notes](docs/en/implementation.md).
+Test entry points are in [Testing](docs/en/testing.md). Code structure, the vault format and packaging requirements are covered in [Implementation notes](docs/en/implementation.md).
 
 ## Packaging
 
-Pushing a tag that starts with `v` makes GitHub Actions build packages on all three platforms and upload them to a draft release (see `.github/workflows/release.yml`). To package locally:
-
-**macOS (Apple Silicon)**
+Pushing a tag that starts with `v` makes GitHub Actions build packages on all three platforms and upload them to a draft release. To package locally:
 
 ```bash
-npm run package:app:macos
+npm run package:app:macos     # or package:app:windows, package:app:linux
 ```
 
-Requires Apple Silicon macOS, Xcode Command Line Tools, a Rust toolchain and Node 22.13+. Output goes to `dist/`: a ZIP and a DMG, each containing Warden.app (the app and the command-line gateway) and the usage notes. Requires macOS 14+. The build uses a local ad-hoc signature, with **no Developer ID signature and no Apple notarization**, so the system blocks the first launch. The build copies only code and dependencies, never `~/.warden` or SSH private keys.
-
-**Windows (x64)**
-
-```bash
-npm run package:app:windows
-```
-
-Requires x64 Windows 10/11, Rust (MSVC toolchain), Node 22.13+, NASM and Strawberry Perl (to build OpenSSL from source). Building the installer also needs Inno Setup 6. The installer installs for the current user only, needs no administrator rights, and keeps the data directory on uninstall. There is **no code signature**, so on first run you have to choose "Run anyway" in SmartScreen.
-
-**Linux (x64, experimental)**
-
-```bash
-npm run package:app:linux
-```
-
-Requires x64 Linux, a Rust toolchain, Node 22.13+, and the system libraries Tauri depends on (for Debian / Ubuntu package names, see the `apt-get install` line of the linux job in `.github/workflows/release.yml`). Output goes to `dist/`: a `.deb` of the app and a separate archive of the command-line gateway. The interface has not been verified on a real Linux desktop.
+Output goes to `dist/`. What each platform needs is in [Implementation notes](docs/en/implementation.md#packaging).

@@ -66,3 +66,17 @@ There are 12 connection types in total: MySQL, MariaDB, PostgreSQL, SQLite, SQL 
 Except for SQLite and MongoDB, connections of the network types can all be reached through SSH jump hosts of up to three hops. When TLS is on, the certificate and host name are verified, and no switch to skip verification is provided. Using a read-only / least-privilege account on the server is recommended: Warden's statement policy is not a sandbox for database user-defined functions, external plugins or server privileges.
 
 The call formats and examples are in [Connection types](connection-types.md). Regression: `cargo test --locked`, `node scripts/test-extra-connectors.mjs`, `node scripts/test-rust-backend.mjs`. The scripts use a temporary vault, a 7799 gateway and local protocol mock services, and do not touch real credentials; the versions, certificates and account policies of the various real deployments have not been verified one by one.
+
+## Packaging
+
+Run all three commands from the repository root; output goes to `dist/`. All of them need a Rust toolchain and Node 22.13+. The build copies only code and dependencies, never `~/.warden` or SSH private keys. For a release, `.github/workflows/release.yml` runs the same scripts on the three platforms.
+
+| Platform | Command | Also needs | Output |
+|---|---|---|---|
+| macOS (Apple Silicon, 14 or later) | `npm run package:app:macos` | Xcode Command Line Tools | A ZIP and a DMG containing Warden.app and the usage notes |
+| Windows 10 / 11 (x64) | `npm run package:app:windows` | Rust's MSVC toolchain, NASM and Strawberry Perl (to build OpenSSL from source); Inno Setup 6 for the installer | An installer and an archive |
+| Linux (x64, experimental) | `npm run package:app:linux` | The system libraries Tauri depends on; package names are on the `apt-get install` line of the linux job in `release.yml` | A `.deb` of the app |
+
+Each platform also gets a "standalone gateway" archive (`warden-gateway-<version>-…`) with the full command-line gateway, including `serve` and `service`. The program of the same name inside the installers is a client only: it sends requests to the running Warden.
+
+Signing: macOS uses a local ad-hoc signature, with no Developer ID signature and no Apple notarization; Windows has no code signature. Both are blocked by the system on first launch. The Windows installer installs for the current user only, needs no administrator rights, and keeps the data directory on uninstall. The Linux interface has not been verified on a real Linux desktop.
