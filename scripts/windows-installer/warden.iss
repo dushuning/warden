@@ -106,21 +106,6 @@ const
   // 运行库被卸载后这个值可能留成全零
   WebView2NoVersion = '0.0.0.0';
 
-// 带 /RELAUNCH 的静默安装：应用内升级。非静默安装由上一条 [Run] 负责打开，这里不重复。
-function RelaunchAfterSilentInstall: Boolean;
-var
-  Index: Integer;
-begin
-  Result := False;
-  if not WizardSilent then
-    Exit;
-  if WebView2Missing then
-    Exit;
-  for Index := 1 to ParamCount do
-    if CompareText(ParamStr(Index), '/RELAUNCH') = 0 then
-      Result := True;
-end;
-
 procedure StopProcess(const Image: String);
 var
   ResultCode: Integer;
@@ -154,6 +139,21 @@ function WebView2Missing: Boolean;
 begin
   Result := not (WebView2Registered(HKLM32, 'SOFTWARE\' + WebView2ClientKey)
     or WebView2Registered(HKCU, 'Software\' + WebView2ClientKey));
+end;
+
+// 带 /RELAUNCH 的静默安装：应用内升级。非静默安装由上一条 [Run] 负责打开，这里不重复。
+function RelaunchAfterSilentInstall: Boolean;
+var
+  Index: Integer;
+begin
+  Result := False;
+  if not WizardSilent then
+    Exit;
+  if WebView2Missing then
+    Exit;
+  for Index := 1 to ParamCount do
+    if CompareText(ParamStr(Index), '/RELAUNCH') = 0 then
+      Result := True;
 end;
 
 // 引导程序跑完再查一次：没装上（没联网、被策略拦截）要明确告诉用户，而不是留一个打不开的 Warden。
