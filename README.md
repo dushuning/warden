@@ -129,7 +129,7 @@ AI 工具通过 MCP（AI 工具调用外部功能的通用协议）接入；不�
 claude mcp add --scope user --transport http warden http://127.0.0.1:7788/mcp --header "Authorization: Bearer <令牌>"
 ```
 
-不支持 MCP 的工具用命令行（`warden-gateway` 随安装包一起提供，在界面程序旁边）：`WARDEN_TOKEN=<令牌> warden-gateway sql <连接名> "<SQL>"`。
+不支持 MCP 的工具用命令行（`warden-gateway` 随安装包一起提供，在界面程序旁边；它只向正在运行的 Warden 发请求）：`WARDEN_TOKEN=<令牌> warden-gateway sql <连接名> "<SQL>"`。
 
 ## 关于开发方式
 
@@ -154,7 +154,7 @@ cd app && npm install
 npm run dev                 # 桌面界面（Tauri + SolidJS），在隔离环境里运行：端口 7799、临时数据目录
 ```
 
-网关也可以不带界面前台运行：`npm start`（或 `target/release/warden-gateway serve [端口]`，默认 7788）。数据目录可用环境变量 `WARDEN_HOME` 改。
+网关也可以不带界面前台运行：`npm start`（或 `target/release/warden-gateway serve [端口]`，默认 7788）。不想自己编译的话，Releases 页面有各平台的“独立网关”压缩包（`warden-gateway-<版本>-…`）；安装包里那个同名程序是精简版，不含 `serve`。数据目录可用环境变量 `WARDEN_HOME` 改。
 
 测试入口见 [测试说明](docs/测试说明.md)；代码结构、保险箱格式、各 AI 工具配置的写法等实现细节见 [实现说明](docs/实现说明.md)。
 

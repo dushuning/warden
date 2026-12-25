@@ -22,6 +22,14 @@ const SETUP_NAME = `Warden-${metadata.version}-windows-x64-setup`;
 const OUTPUT = path.join(ROOT, 'dist');
 const ARCHIVE = path.join(OUTPUT, `${RELEASE}.zip`);
 const SETUP = path.join(OUTPUT, `${SETUP_NAME}.exe`);
+const STANDALONE = `warden-gateway-${metadata.version}-windows-x64`;
+const STANDALONE_ARCHIVE = path.join(OUTPUT, `${STANDALONE}.zip`);
+// 安装包里的命令行程序是“只发请求”的精简版（不带 standalone 特性）：界面程序已经把网关跑在自己的
+// 进程里，再放一份完整的就是同样的十几 MB 放两遍。完整的那个单独打成“独立网关”压缩包，给不装界面的人。
+// 两次构建用同一个输出目录、同一个文件名，所以每次构建完要立刻把结果拿走。
+const CLI_BUILD = ['build', '--release', '--locked', '--bin', 'warden-gateway', '--no-default-features'];
+// 精简版约 1 MB。超过这个数说明放进安装包的是完整版（特性没生效，或拿错了文件），宁可打包失败。
+const CLI_MAX_BYTES = 5 * 1024 * 1024;
 const INSTALLER_SCRIPT = path.join(ROOT, 'scripts', 'windows-installer', 'warden.iss');
 const SETUP_ICON = path.join(APP_DIR, 'src-tauri', 'icons', 'icon.ico');
 const TAURI_CLI = path.join(APP_DIR, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
@@ -102,12 +110,17 @@ async function webview2Bootstrapper() {
 }
 
 if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('此构建脚本需要 x64 Windows');
-for (const file of [ARCHIVE, SETUP]) if (fs.existsSync(file)) throw new Error(`安装包已存在，请先移到 dist/archive 或提高版本号：${file}`);
+for (const file of [ARCHIVE, SETUP, STANDALONE_ARCHIVE]) if (fs.existsSync(file)) throw new Error(`安装包已存在，请先移到 dist/archive 或提高版本号：${file}`);
 const iscc = findInnoSetup();
 const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-package-'));
 
 try {
     run('cargo', ['build', '--release', '--locked']);
+    // 独立网关：完整的命令行程序和它需要的 VC++ 运行库，放进一个目录，稍后压成 zip。
+    const standaloneDir = path.join(staging, STANDALONE);
+    fs.mkdirSync(standaloneDir);
+    fs.copyFileSync(path.join(ROOT, 'target', 'release', GATEWAY_EXE), path.join(standaloneDir, GATEWAY_EXE));
+    for (const name of VC_RUNTIME) fs.copyFileSync(path.join(SYSTEM_DIR, name), path.join(standaloneDir, name));
     npm(['run', 'check'], APP_DIR);
     npm(['test'], APP_DIR);
     // 只要可执行文件，不用 Tauri 自带的安装包：安装程序沿用 Inno Setup 和原来的 AppId，才能原地替换 NSH 版。
@@ -118,7 +131,10 @@ try {
     const app = path.join(releaseDir, PRODUCT_NAME);
     fs.mkdirSync(app, { recursive: true });
     fs.copyFileSync(path.join(ROOT, 'target', 'release', SHELL_EXE), path.join(app, APP_EXE));
+    run('cargo', CLI_BUILD);
     fs.copyFileSync(path.join(ROOT, 'target', 'release', GATEWAY_EXE), path.join(app, GATEWAY_EXE));
+    const cliBytes = fs.statSync(path.join(app, GATEWAY_EXE)).size;
+    if (cliBytes > CLI_MAX_BYTES) throw new Error(`安装包里的命令行程序有 ${cliBytes} 字节，不是精简版`);
     for (const name of VC_RUNTIME) fs.copyFileSync(path.join(SYSTEM_DIR, name), path.join(app, name));
     run('node', ['scripts/third-party-licenses.mjs', path.join(app, 'licenses')]);
     for (const [source, name] of [['Windows 试用说明.md', '试用说明.md'], ['连接类型说明.md', '连接类型说明.md']])
@@ -133,6 +149,9 @@ try {
     // .NET 的压缩库给中文文件名打 UTF-8 标记，资源管理器解压后不会乱码；路径经环境变量传入，不拼进命令。
     powershell('Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:WARDEN_ZIP_SOURCE, $env:WARDEN_ZIP_TARGET, [System.IO.Compression.CompressionLevel]::Optimal, $true)',
         { WARDEN_ZIP_SOURCE: releaseDir, WARDEN_ZIP_TARGET: ARCHIVE });
+    powershell('Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:WARDEN_ZIP_SOURCE, $env:WARDEN_ZIP_TARGET, [System.IO.Compression.CompressionLevel]::Optimal, $true)',
+        { WARDEN_ZIP_SOURCE: standaloneDir, WARDEN_ZIP_TARGET: STANDALONE_ARCHIVE });
+    checksum(STANDALONE_ARCHIVE);
     const result = { event: 'package_complete', version: metadata.version, archive: ARCHIVE, archiveSha256: checksum(ARCHIVE),
         appBytes: fs.statSync(path.join(app, APP_EXE)).size, gatewayBytes: fs.statSync(path.join(app, GATEWAY_EXE)).size };
     if (!iscc) {

@@ -43,6 +43,7 @@
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --no-default-features --all-targets -- -D warnings   # 安装包里的精简版命令行（不带 serve / service）也要过
 npm run test:backend            # Rust 单测 + 构建 release + 两套协议集成测试（占用 7799，不能并行）
 npm run version:set -- 1.2.0    # 发版时改版本号：十一个文件里的十四处一起改；npm run version:check 只核对是否一致
 ```

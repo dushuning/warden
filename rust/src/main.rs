@@ -336,6 +336,14 @@ fn print_audit_line(item: &Value, update: bool) {
         println!("                 ↳ {}", text("message"));
     }
 }
+/// Where the gateway that runs without the app can be downloaded.
+#[cfg(not(feature = "standalone"))]
+const STANDALONE_DOWNLOADS: &str = "https://github.com/dushuning/warden/releases";
+/// The two commands that need the gateway itself; the client-only build does not list them.
+#[cfg(feature = "standalone")]
+const STANDALONE_HELP: &str = "warden-gateway serve [port]\nwarden-gateway service <install|uninstall|start|stop|restart|status>\n";
+#[cfg(not(feature = "standalone"))]
+const STANDALONE_HELP: &str = "";
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("help");
@@ -348,10 +356,16 @@ fn run() -> Result<()> {
     } else {
         default_port
     };
-    let dir = warden_core::data_dir();
     match command {
-        "serve" => warden_core::server::serve(dir, port, warden_core::server::Host::Standalone),
+        #[cfg(feature = "standalone")]
+        "serve" => warden_core::server::serve(
+            warden_core::data_dir(),
+            port,
+            warden_core::server::Host::Standalone,
+        ),
+        #[cfg(feature = "standalone")]
         "service" => {
+            let dir = warden_core::data_dir();
             let action = args.get(1).map(String::as_str).unwrap_or("status");
             let result = if action == "install" {
                 warden_core::service::install(&dir, port, false)?
@@ -361,6 +375,12 @@ fn run() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
         }
+        // The command line shipped next to the app is a client only: the gateway already runs
+        // inside the app, and a second copy of it here would double the size of the package.
+        #[cfg(not(feature = "standalone"))]
+        "serve" | "service" => bail!(
+            "This build of warden-gateway is the client that ships with the Warden app, so it has no `{command}` command: the gateway runs inside the app. To run a gateway without the app, download the standalone gateway from {STANDALONE_DOWNLOADS}"
+        ),
         "status" => status_report(port),
         "audit" => audit_report(port, &args),
         "ls" => {
@@ -409,7 +429,8 @@ fn run() -> Result<()> {
         }
         "help" | "--help" => {
             println!(
-                "warden-gateway serve [port]\nwarden-gateway service <install|uninstall|start|stop|restart|status>\nwarden-gateway status                      whether the gateway is online and the vault unlocked\nwarden-gateway audit [--limit N] [--all] [--follow]   show audit records (needs the master password; AI events only by default)\nwarden-gateway ls\nwarden-gateway check <connection> <SQL or command>   dry run: returns allowed / requiresApproval as JSON, runs nothing\nwarden-gateway <sql|mysql|mariadb|postgres|sqlite|clickhouse|mongodb|elasticsearch|opensearch|redis|ssh> <connection> <command>\nEnvironment: WARDEN_TOKEN (token), WARDEN_PORT (port), WARDEN_TASK_ID / WARDEN_TASK (optional task id and one-line description, used to group the audit log)"
+                "{}warden-gateway status                      whether the gateway is online and the vault unlocked\nwarden-gateway audit [--limit N] [--all] [--follow]   show audit records (needs the master password; AI events only by default)\nwarden-gateway ls\nwarden-gateway check <connection> <SQL or command>   dry run: returns allowed / requiresApproval as JSON, runs nothing\nwarden-gateway <sql|mysql|mariadb|postgres|sqlite|clickhouse|mongodb|elasticsearch|opensearch|redis|ssh> <connection> <command>\nEnvironment: WARDEN_TOKEN (token), WARDEN_PORT (port), WARDEN_TASK_ID / WARDEN_TASK (optional task id and one-line description, used to group the audit log)",
+                STANDALONE_HELP
             );
             Ok(())
         }

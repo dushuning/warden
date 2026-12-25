@@ -131,7 +131,7 @@ Manual alternative (Claude Code):
 claude mcp add --scope user --transport http warden http://127.0.0.1:7788/mcp --header "Authorization: Bearer <token>"
 ```
 
-For tools without MCP support, use the command line (`warden-gateway` ships with the installer, next to the app binary): `WARDEN_TOKEN=<token> warden-gateway sql <connection name> "<SQL>"`.
+For tools without MCP support, use the command line (`warden-gateway` ships with the installer, next to the app binary; it only sends requests to the running Warden): `WARDEN_TOKEN=<token> warden-gateway sql <connection name> "<SQL>"`.
 
 ## How this project is developed
 
@@ -156,7 +156,7 @@ cd app && npm install
 npm run dev                 # desktop app (Tauri + SolidJS) in an isolated environment: port 7799 and a temporary data directory
 ```
 
-The gateway can also run in the foreground without the app: `npm start` (or `target/release/warden-gateway serve [port]`, default 7788). Set the `WARDEN_HOME` environment variable to change the data directory.
+The gateway can also run in the foreground without the app: `npm start` (or `target/release/warden-gateway serve [port]`, default 7788). If you would rather not build it, the Releases page has a "standalone gateway" archive for each platform (`warden-gateway-<version>-…`); the program of the same name inside the installers is a client only and has no `serve`. Set the `WARDEN_HOME` environment variable to change the data directory.
 
 Test entry points are in [Testing](docs/en/testing.md). Code structure, the vault format, and how each AI tool's configuration is written are covered in [Implementation notes](docs/en/implementation.md).
 

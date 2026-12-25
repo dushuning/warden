@@ -22,6 +22,13 @@ const IMAGE = path.join(OUTPUT, `${RELEASE}.dmg`);
 // 应用内升级下载的就是这个：只含 Warden.app 的压缩包。它的签名和版本清单在发布时另外生成
 // （scripts/update-manifest.mjs），打包这一步不碰签名钥匙。
 const UPDATE_ARCHIVE = path.join(OUTPUT, `${RELEASE}.app.tar.gz`);
+const STANDALONE_ARCHIVE = path.join(OUTPUT, `${GATEWAY}-${metadata.version}-macos-arm64.tar.gz`);
+// 安装包里的命令行程序是“只发请求”的精简版（不带 standalone 特性）：界面程序已经把网关跑在自己的
+// 进程里，再放一份完整的就是同样的十几 MB 放两遍。完整的那个单独打成“独立网关”压缩包，给不装界面的人。
+// 两次构建用同一个输出目录、同一个文件名，所以每次构建完要立刻把结果拿走。
+const CLI_BUILD = ['build', '--release', '--locked', '--bin', 'warden-gateway', '--no-default-features'];
+// 精简版约 1 MB。超过这个数说明放进安装包的是完整版（特性没生效，或拿错了文件），宁可打包失败。
+const CLI_MAX_BYTES = 5 * 1024 * 1024;
 
 const run = (command, args, cwd = ROOT) => execFileSync(command, args, { cwd, stdio: 'inherit' });
 const sign = (target) => run('/usr/bin/codesign', ['--force', '--sign', '-', target]);
@@ -32,11 +39,13 @@ const checksum = (file) => {
 };
 
 if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('此构建脚本需要 Apple Silicon Mac');
-for (const file of [ARCHIVE, IMAGE, UPDATE_ARCHIVE]) if (fs.existsSync(file)) throw new Error(`安装包已存在，请先移到 dist/archive 或提高版本号：${file}`);
+for (const file of [ARCHIVE, IMAGE, UPDATE_ARCHIVE, STANDALONE_ARCHIVE]) if (fs.existsSync(file)) throw new Error(`安装包已存在，请先移到 dist/archive 或提高版本号：${file}`);
 const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-package-'));
 
 try {
     run('cargo', ['build', '--release', '--locked']);
+    const standalone = path.join(staging, GATEWAY);
+    fs.copyFileSync(path.join(ROOT, 'target', 'release', GATEWAY), standalone);
     run('npm', ['run', 'check'], APP_DIR);
     run('npm', ['test'], APP_DIR);
     run('npx', ['tauri', 'build', '--bundles', 'app', '--config', JSON.stringify({ productName: PRODUCT_NAME, identifier: IDENTIFIER })], APP_DIR);
@@ -48,7 +57,9 @@ try {
     const contents = path.join(app, 'Contents');
     // 命令行网关放在界面程序旁边：界面程序按“同目录”找它，并把这个路径报给接入说明。
     const cli = path.join(contents, 'MacOS', GATEWAY);
+    run('cargo', CLI_BUILD);
     fs.copyFileSync(path.join(ROOT, 'target', 'release', GATEWAY), cli);
+    if (fs.statSync(cli).size > CLI_MAX_BYTES) throw new Error(`安装包里的命令行程序有 ${fs.statSync(cli).size} 字节，不是精简版`);
     fs.chmodSync(cli, 0o755);
     run('node', ['scripts/third-party-licenses.mjs', path.join(contents, 'Resources', 'licenses')]);
     // 先签里面的程序，再签整个包；顺序反了外层签名会失效。
@@ -65,6 +76,11 @@ try {
     }, null, 2) + '\n');
 
     fs.mkdirSync(OUTPUT, { recursive: true });
+    // 独立网关：完整的命令行程序，单独一个压缩包。和 App 里的一样做本地签名，否则在 Apple Silicon 上运行不了。
+    fs.chmodSync(standalone, 0o755);
+    sign(standalone);
+    execFileSync('/usr/bin/tar', ['-czf', STANDALONE_ARCHIVE, '-C', staging, GATEWAY], { stdio: 'inherit', env: { ...process.env, COPYFILE_DISABLE: '1' } });
+    checksum(STANDALONE_ARCHIVE);
     run('/usr/bin/ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', releaseDir, ARCHIVE]);
     const archiveSha = checksum(ARCHIVE);
 

@@ -17,6 +17,13 @@ path = "rust/src/lib.rs"
 name = "warden-gateway"
 path = "rust/src/main.rs"
 
+# standalone：命令行程序里带不带网关本体（serve、service 两条命令）。
+# 安装包里的命令行程序不带：界面程序已经把网关跑在自己的进程里，再带一份就是同样的二十多 MB 放两遍。
+# 不带时它只是向正在运行的网关发请求的小程序（约 1 MB）。单独发布的“独立网关”和日常开发、测试都带。
+[features]
+default = ["standalone"]
+standalone = []
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
@@ -73,7 +80,11 @@ winresource = "0.1"
 [build-dependencies]
 cc = "1"
 
+# 体积优先：整个程序一起优化（fat LTO、单个编译单元），网关程序因此从 22 MB 降到 15 MB。
+# 代价是 release 构建更慢；日常开发用 debug 构建，不受影响。
+# 不能用 panic = "abort"：请求处理中发生 panic 后要锁定保险箱并继续服务，靠的是能接住 panic。
 [profile.release]
 opt-level = "s"
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = true

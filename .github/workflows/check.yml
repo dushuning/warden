@@ -37,6 +37,8 @@ jobs:
       - run: npm ci
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      # 安装包里的命令行程序是不带 standalone 特性编的，这种编法也要能过检查。
+      - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       # Both integration suites own port 7799 and must run sequentially.
       - run: npm run test:backend
   app:

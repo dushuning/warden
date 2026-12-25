@@ -22,6 +22,13 @@ const PACKAGE = path.join(OUTPUT, `Warden-${metadata.version}-linux-x64-experime
 // 网关本身在 Linux 上有测试覆盖，不带“实验性”；给不用 deb 的发行版和只要命令行的人。
 const GATEWAY_ARCHIVE = path.join(OUTPUT, `${GATEWAY}-${metadata.version}-linux-x64.tar.gz`);
 
+// 安装包里的命令行程序是“只发请求”的精简版（不带 standalone 特性）：界面程序已经把网关跑在自己的
+// 进程里，再放一份完整的就是同样的十几 MB 放两遍。完整的那个单独打成“独立网关”压缩包，给不装界面的人。
+// 两次构建用同一个输出目录、同一个文件名，所以每次构建完要立刻把结果拿走。
+const CLI_BUILD = ['build', '--release', '--locked', '--bin', 'warden-gateway', '--no-default-features'];
+// 精简版约 1 MB。超过这个数说明放进安装包的是完整版（特性没生效，或拿错了文件），宁可打包失败。
+const CLI_MAX_BYTES = 5 * 1024 * 1024;
+
 const run = (command, args, cwd = ROOT) => execFileSync(command, args, { cwd, stdio: 'inherit' });
 const checksum = (file) => {
     const sha256 = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -33,10 +40,17 @@ if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('此
 for (const file of [PACKAGE, GATEWAY_ARCHIVE]) if (fs.existsSync(file)) throw new Error(`安装包已存在，请先移到 dist/archive 或提高版本号：${file}`);
 
 run('cargo', ['build', '--release', '--locked']);
+// 完整的网关先打成独立的压缩包；下面的精简版构建会覆盖同一个文件。
+fs.mkdirSync(OUTPUT, { recursive: true });
+run('tar', ['-C', RELEASE_DIR, '-czf', GATEWAY_ARCHIVE, GATEWAY]);
 run('npm', ['run', 'check'], APP_DIR);
 run('npm', ['test'], APP_DIR);
 // 先清掉以前打出来的 deb：下面按“目录里唯一的 deb”取结果，留着旧版本的文件会取错。
 fs.rmSync(DEB_DIR, { recursive: true, force: true });
+// deb 里装进 /usr/bin 的是精简版；它在 tauri build 之前构建，打包时拿到的就是它。
+run('cargo', CLI_BUILD);
+const cliBytes = fs.statSync(path.join(RELEASE_DIR, GATEWAY)).size;
+if (cliBytes > CLI_MAX_BYTES) throw new Error(`安装包里的命令行程序有 ${cliBytes} 字节，不是精简版`);
 // 只出 deb，不出 AppImage：AppImage 要把 WebKitGTK 和 GTK 整套带上，一个文件 90 MB（deb 是 23 MB），不值得多维护一个包。
 run('npx', ['tauri', 'build', '--bundles', 'deb', '--config', JSON.stringify({
     productName: PRODUCT_NAME, identifier: IDENTIFIER,
@@ -46,7 +60,5 @@ run('npx', ['tauri', 'build', '--bundles', 'deb', '--config', JSON.stringify({
 
 const built = fs.readdirSync(DEB_DIR).filter((name) => name.endsWith('.deb'));
 if (built.length !== 1) throw new Error(`预期 ${DEB_DIR} 里只有一个 deb，实际有 ${built.length} 个`);
-fs.mkdirSync(OUTPUT, { recursive: true });
 fs.copyFileSync(path.join(DEB_DIR, built[0]), PACKAGE);
-run('tar', ['-C', RELEASE_DIR, '-czf', GATEWAY_ARCHIVE, GATEWAY]);
 console.log(JSON.stringify({ event: 'package_complete', version: metadata.version, package: PACKAGE, packageSha256: checksum(PACKAGE), packageBytes: fs.statSync(PACKAGE).size, gatewayArchive: GATEWAY_ARCHIVE, gatewayArchiveSha256: checksum(GATEWAY_ARCHIVE) }));
