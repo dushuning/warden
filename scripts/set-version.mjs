@@ -74,7 +74,7 @@ function set(next) {
         console.log(`${before} → ${next}  ${file}`);
     }
     check();
-    console.log('还要手动做的：两份试用说明里“这一版的主要变化”；docs/开发记录.md 记一节。');
+    console.log('还要手动做的：两份使用说明（中英文各一份）里“这一版的主要变化”；CHANGELOG.md 里把“未发布”改成这个版本号（升级弹窗里的更新说明取自这一节）。');
 }
 
 const [argument] = process.argv.slice(2);

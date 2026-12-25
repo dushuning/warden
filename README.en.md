@@ -8,7 +8,7 @@ Warden is a gateway that runs on your own computer. Database and server credenti
 
 It works with Claude Code, Cursor, Codex and VS Code, and runs on macOS and Windows. The Linux build is experimental.
 
-> The released 1.1.0 build has a Chinese interface only. An English interface is implemented on the `feat/i18n` branch and will ship in the next release. The screenshots below show the Chinese interface.
+> The interface is available in English and Chinese (Settings → Language; it follows the system language by default). The screenshots below show the Chinese interface.
 
 **[Download](https://github.com/dushuning/warden/releases/latest)** · [Getting started](#getting-started) · [What it protects against, and what it does not](#what-it-protects-against-and-what-it-does-not)
 

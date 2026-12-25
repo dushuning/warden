@@ -1,4 +1,4 @@
-# Warden 1.1.0 · 本机 AI 访问网关
+# Warden 1.2.0 · 本机 AI 访问网关
 
 **中文** | [English](README.en.md)
 
