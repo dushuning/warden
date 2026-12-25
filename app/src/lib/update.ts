@@ -1,0 +1,104 @@
+// 升级：有没有新版本、要不要自动检查、下载安装的进度。真正的检查、下载、验签和安装都在
+// Rust 侧（src-tauri/src/update.rs），页面只发起和显示，不传版本号和下载地址。
+// 只有用户点了“立即升级”才会下载安装；自动的只有“查一下有没有新版本”这一步。
+import {
+  openReleasesPage,
+  updateCheck,
+  updateInstall,
+  updateProgress,
+  type UpdateProgress,
+  type UpdateStatus,
+} from "./bridge";
+import { signal } from "./reactive";
+
+const STORAGE_KEY = "autoUpdateCheck";
+const DISABLED = "off";
+/** 自动检查的间隔：一天一次足够及时，也不至于频繁联网。 */
+const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/** 启动后稍等再查：让网关先起来，启动时不抢网络和界面。 */
+const FIRST_CHECK_DELAY_MS = 10_000;
+/** 下载和安装期间多久问一次进度。 */
+const PROGRESS_POLL_MS = 500;
+
+/** 上一次检查的结果；从没查成过是 null。 */
+export const updateStatus = signal<UpdateStatus | null>(null);
+/** 用户主动检查时的状态；自动检查失败不显示，免得没联网时反复打扰。 */
+export const updateChecking = signal(false);
+export const updateCheckFailed = signal(false);
+/** 下载和安装的进度；没在进行时是 null。 */
+export const updateRunning = signal<UpdateProgress | null>(null);
+/** 升级弹窗是否打开。侧栏的提醒和设置页的按钮都打开同一个弹窗。 */
+export const updateDialogOpen = signal(false);
+
+function savedAutoCheck(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_KEY) !== DISABLED;
+  } catch {
+    return true;
+  }
+}
+/** 是否自动检查更新。默认开；这是 Warden 唯一一处自己主动联网的地方，所以可以关。 */
+export const autoUpdateCheck = signal(savedAutoCheck());
+
+export function setAutoUpdateCheck(enabled: boolean) {
+  autoUpdateCheck.set(enabled);
+  try {
+    if (enabled) localStorage.removeItem(STORAGE_KEY);
+    else localStorage.setItem(STORAGE_KEY, DISABLED);
+  } catch (e) {
+    console.warn("[update] save_failed", (e as Error).message);
+  }
+}
+
+/** 查一次。manual 为真表示是用户点的：这时把“正在检查”和失败显示出来。 */
+export async function checkForUpdate(manual = false): Promise<void> {
+  if (updateChecking()) return;
+  if (manual) {
+    updateChecking.set(true);
+    updateCheckFailed.set(false);
+  }
+  try {
+    updateStatus.set(await updateCheck());
+  } catch (e) {
+    console.warn("[update] check_failed", String(e));
+    if (manual) updateCheckFailed.set(true);
+  } finally {
+    if (manual) updateChecking.set(false);
+  }
+}
+
+let timer: ReturnType<typeof setInterval> | undefined;
+/** 启动时调用一次：之后按间隔自动检查，前提是开关开着。 */
+export function startUpdateChecks() {
+  if (timer !== undefined) return;
+  const tick = () => {
+    if (autoUpdateCheck()) void checkForUpdate();
+  };
+  setTimeout(tick, FIRST_CHECK_DELAY_MS);
+  timer = setInterval(tick, CHECK_INTERVAL_MS);
+}
+
+/** 开始下载并安装。成功时应用会退出并重新打开，所以这里只管把进度和失败显示出来。 */
+export async function installUpdate(): Promise<void> {
+  if (updateRunning() && updateRunning()!.phase !== "failed") return;
+  updateRunning.set({ phase: "downloading", downloaded: 0, total: null, error: null });
+  try {
+    await updateInstall();
+  } catch (e) {
+    updateRunning.set({ phase: "failed", downloaded: 0, total: null, error: String(e) });
+    return;
+  }
+  const poll = setInterval(async () => {
+    try {
+      const progress = await updateProgress();
+      updateRunning.set(progress);
+      if (progress.phase === "failed" || progress.phase === "idle") clearInterval(poll);
+    } catch {
+      // 应用正在退出重开时通道会断，属于正常情况。
+      clearInterval(poll);
+    }
+  }, PROGRESS_POLL_MS);
+}
+
+export const openDownloadPage = () =>
+  openReleasesPage().catch((e) => console.warn("[update] open_page_failed", String(e)));

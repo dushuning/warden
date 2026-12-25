@@ -1237,3 +1237,40 @@ export const shellMessages = {
   startTimeout: "The gateway is taking too long to become ready. Check the gateway log, or click Retry.",
   openLogFailed: "Could not open the gateway log",
 } satisfies SameShape<typeof zh.shellMessages>;
+
+export const updateMessages = {
+  available: (version: string) => `Version ${version} available`,
+  title: (version: string) => `Update to Warden ${version}`,
+  current: (version: string) => `Current version ${version}`,
+  notesTitle: "Release notes",
+  notesEmpty: "No release notes were written for this version.",
+  restartHint:
+    "Warden quits and reopens during the update: AI requests that are running are interrupted, and you need to unlock again afterwards.",
+  verifyHint:
+    "The download is checked against its signature first, and nothing is installed if the check fails.",
+  manualHint:
+    "On this system the update is installed by hand: download the new installer from the download page and install it. Your data is not affected.",
+  later: "Later",
+  install: "Update now",
+  retry: "Try again",
+  openPage: "Open download page",
+  downloading: (megabytes: string, total: string | null) =>
+    total ? `Downloading… ${megabytes} / ${total} MB` : `Downloading… ${megabytes} MB`,
+  installing: "Installing. Warden reopens when it is done…",
+  failed: {
+    update_download_failed:
+      "The download or the signature check did not succeed, and nothing was installed. Check the network and try again, or download it from the download page.",
+    update_install_failed:
+      "The installation did not succeed, and the current version is unchanged. You can download and install it from the download page.",
+    other: "The update did not succeed, and the current version is unchanged.",
+  } as Record<string, string>,
+  autoCheckRow: "Check for updates automatically",
+  autoCheckHint:
+    "When on, Warden asks GitHub for the latest version number at launch and once a day after that. It only asks: no identifier is sent, and nothing is downloaded or installed automatically.",
+  checkRow: "Software update",
+  checkNow: "Check for updates",
+  checking: "Checking…",
+  upToDate: "Up to date",
+  checkFailed: "Could not check; check the network and try again",
+  viewUpdate: (version: string) => `Update to ${version}…`,
+} satisfies SameShape<typeof zh.updateMessages>;

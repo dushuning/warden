@@ -2,6 +2,7 @@
 // 所有组件测试都经它运行，不起真实网关，也就不会碰任何保险箱。
 import { vi } from "vitest";
 import type { Status } from "../src/lib/api";
+import type { UpdateProgress, UpdateStatus } from "../src/lib/bridge";
 
 export interface Call {
   method: string;
@@ -22,6 +23,13 @@ export const gateway = {
   status: {} as Status,
   handler: undefined as Handler | undefined,
   autostart: { supported: true, enabled: false },
+  /** 升级：默认是开发包那样“不支持”，页面上什么都不显示；各用例按需改 */
+  update: {
+    status: { supported: false, canInstall: false, current: "1.1.0", available: null } as UpdateStatus,
+    progress: { phase: "idle", downloaded: 0, total: null, error: null } as UpdateProgress,
+    /** 让下一次检查失败（没联网） */
+    checkFails: false,
+  },
   /** 让下一次修改登录时启动失败，测界面的报错 */
   autostartFails: false,
   /** 恢复到“已初始化、已锁定、没有钥匙串”的保险箱。 */
@@ -31,6 +39,11 @@ export const gateway = {
     this.retries = 0;
     this.handler = undefined;
     this.autostart = { supported: true, enabled: false };
+    this.update = {
+      status: { supported: false, canInstall: false, current: "1.1.0", available: null },
+      progress: { phase: "idle", downloaded: 0, total: null, error: null },
+      checkFails: false,
+    };
     this.autostartFails = false;
     this.status = {
       requireWriteApproval: false,
@@ -62,6 +75,14 @@ export const bridgeDouble = {
   openGatewayLog: vi.fn(async () => {}),
   bringToFront: vi.fn(async () => {}),
   beep: vi.fn(async () => {}),
+  setMenuLanguage: vi.fn(async () => {}),
+  updateCheck: vi.fn(async () => {
+    if (gateway.update.checkFails) throw "update_check_failed";
+    return { ...gateway.update.status };
+  }),
+  updateProgress: vi.fn(async () => ({ ...gateway.update.progress })),
+  updateInstall: vi.fn(async () => {}),
+  openReleasesPage: vi.fn(async () => {}),
   // 登录时启动：默认是“支持、未开启”，各用例可以改 gateway.autostart
   autostartStatus: vi.fn(async () => ({ ...gateway.autostart })),
   autostartSet: vi.fn(async (enabled: boolean) => {

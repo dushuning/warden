@@ -32,13 +32,13 @@ const ERR_METHOD: &str = "method_not_allowed";
 const ERR_UNREACHABLE: &str = "gateway_unreachable";
 const ERR_INVALID_RESPONSE: &str = "invalid_response";
 const ERR_OPEN_LOG: &str = "open_log_failed";
-/// 各平台“用默认程序打开文件”的系统命令，写绝对路径或系统程序名，不经 shell。
+/// 各平台“用默认程序打开文件或网址”的系统命令，写绝对路径或系统程序名，不经 shell。
 #[cfg(target_os = "macos")]
-const FILE_OPENER: &str = "/usr/bin/open";
+pub const FILE_OPENER: &str = "/usr/bin/open";
 #[cfg(target_os = "windows")]
-const FILE_OPENER: &str = "explorer.exe";
+pub const FILE_OPENER: &str = "explorer.exe";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-const FILE_OPENER: &str = "xdg-open";
+pub const FILE_OPENER: &str = "xdg-open";
 
 /// 网关没起来的原因：text 是英文原文（写日志、兜底显示），code 是网关自己报的原因代码
 /// （有的话），界面按代码换成能照着做的说明，不去匹配文字。

@@ -40,5 +40,14 @@
     "macOS": {
       "minimumSystemVersion": "14.0"
     }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDgzNDEzQzM3QzQ4MzlFQjEKUldTeG5vUEVOenhCZzZhQTRJSFVpZy9lbG1aMXJQS0Z0bTdjSWJIZ3Q1bC83Q05vcktpUkVyUUsK",
+      "endpoints": [
+        "https://github.com/dushuning/warden/releases/latest/download/latest.json"
+      ],
+      "requireSignedVersion": true
+    }
   }
 }

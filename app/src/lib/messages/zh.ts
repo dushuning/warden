@@ -1192,3 +1192,39 @@ export const shellMessages = {
   startTimeout: "网关迟迟没有就绪。请查看网关日志，或点重试。",
   openLogFailed: "打不开网关日志",
 };
+
+export const updateMessages = {
+  // 侧栏底部的提醒，要短
+  available: (version: string) => `有新版本 ${version}`,
+  title: (version: string) => `升级到 Warden ${version}`,
+  current: (version: string) => `当前版本 ${version}`,
+  notesTitle: "更新说明",
+  notesEmpty: "这个版本没有写更新说明。",
+  restartHint:
+    "升级时 Warden 会退出并重新打开：正在执行的 AI 请求会中断，重新打开后需要再解锁一次。",
+  verifyHint: "安装包下载后先验证签名，验证不通过不会安装。",
+  manualHint: "这个系统上需要手动安装：到下载页下载新版本的安装包，装上即可，数据不受影响。",
+  later: "以后再说",
+  install: "立即升级",
+  retry: "重试",
+  openPage: "打开下载页",
+  downloading: (megabytes: string, total: string | null) =>
+    total ? `正在下载… ${megabytes} / ${total} MB` : `正在下载… ${megabytes} MB`,
+  installing: "正在安装，装好后会自动重新打开…",
+  // 按 Rust 侧给的失败代号取；不认识的代号用 other
+  failed: {
+    update_download_failed:
+      "下载或签名验证没有成功，什么都没有安装。请检查网络后重试，或到下载页手动下载。",
+    update_install_failed: "安装没有成功，当前版本没有变化。可以到下载页手动下载安装。",
+    other: "升级没有成功，当前版本没有变化。",
+  } as Record<string, string>,
+  autoCheckRow: "自动检查更新",
+  autoCheckHint:
+    "开启后，Warden 启动时和之后每天向 GitHub 查询一次最新版本号。只查询，不带任何标识，也不会自动下载或安装。",
+  checkRow: "软件更新",
+  checkNow: "检查更新",
+  checking: "正在检查…",
+  upToDate: "已是最新版本",
+  checkFailed: "没有查到，请检查网络后重试",
+  viewUpdate: (version: string) => `升级到 ${version}…`,
+} as const;

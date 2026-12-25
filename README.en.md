@@ -86,6 +86,7 @@ Please read this section before using Warden.
 - **The strength of read-only depends on the connection type.** MySQL, PostgreSQL, SQLite and ClickHouse enforce it in the database, which is stronger. SQL Server is weaker. Redis, MongoDB, Elasticsearch and HTTP APIs rely on Warden's rules alone. The most reliable read-only setup is an account that only has read permission in the first place.
 - **The token is stored in plain text in the AI tool's config file.** If it leaks, the damage is limited to what that token is allowed to do, but it is not zero.
 - **The server fingerprint recorded on the first SSH connection does not prove the server's identity.** Verify it through a trusted channel.
+- **In-app updates trust the release process of this project.** An update is installed only if it is signed with the project's signing key, but that key is stored on GitHub and used by the release workflow: if the project's GitHub account were taken over, the attacker could publish a signed malicious version. If you would rather not take that on, turn off automatic checks in Settings and install updates by hand after checking them yourself.
 
 Permission details for each connection type are in [Connection types](docs/en/connection-types.md). To report a security issue, see [SECURITY.en.md](SECURITY.en.md).
 
@@ -100,6 +101,8 @@ Installers are on the [Releases](https://github.com/dushuning/warden/releases) p
 | Linux (x64) | `.deb` (Debian / Ubuntu family). **Experimental**: the interface has not been verified on a real Linux desktop |
 
 The installers are not signed. The macOS build is not notarized by Apple and the Windows build has no code signature, so the system blocks the first launch and you have to allow it manually. Each file has a `.sha256` next to it for verification.
+
+Once installed, Warden tells you when a new version is available. On macOS and Windows you can update from inside the app (on Linux it only tells you, and you download and install it yourself). The download is checked against its signature before anything is installed. Automatic checks can be turned off in Settings. This starts with 1.2.0; from 1.1.0 you need to update by hand once.
 
 Platform differences: Keychain unlock and auto-lock exist on macOS only. The Linux build also has no launch-at-login.
 

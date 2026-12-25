@@ -19,6 +19,9 @@ const RELEASE = `Warden-${metadata.version}-macos-arm64`;
 const OUTPUT = path.join(ROOT, 'dist');
 const ARCHIVE = path.join(OUTPUT, `${RELEASE}.zip`);
 const IMAGE = path.join(OUTPUT, `${RELEASE}.dmg`);
+// 应用内升级下载的就是这个：只含 Warden.app 的压缩包。它的签名和版本清单在发布时另外生成
+// （scripts/update-manifest.mjs），打包这一步不碰签名钥匙。
+const UPDATE_ARCHIVE = path.join(OUTPUT, `${RELEASE}.app.tar.gz`);
 
 const run = (command, args, cwd = ROOT) => execFileSync(command, args, { cwd, stdio: 'inherit' });
 const sign = (target) => run('/usr/bin/codesign', ['--force', '--sign', '-', target]);
@@ -29,7 +32,7 @@ const checksum = (file) => {
 };
 
 if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('此构建脚本需要 Apple Silicon Mac');
-for (const file of [ARCHIVE, IMAGE]) if (fs.existsSync(file)) throw new Error(`安装包已存在，请先移到 dist/archive 或提高版本号：${file}`);
+for (const file of [ARCHIVE, IMAGE, UPDATE_ARCHIVE]) if (fs.existsSync(file)) throw new Error(`安装包已存在，请先移到 dist/archive 或提高版本号：${file}`);
 const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-package-'));
 
 try {
@@ -64,6 +67,11 @@ try {
     fs.mkdirSync(OUTPUT, { recursive: true });
     run('/usr/bin/ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', releaseDir, ARCHIVE]);
     const archiveSha = checksum(ARCHIVE);
+
+    // 升级包里也是同一个已签名的 App。COPYFILE_DISABLE 让 tar 不往包里写 ._ 开头的资源分支文件，
+    // 否则解出来的应用包里多出没签名的文件，签名校验会失败。
+    execFileSync('/usr/bin/tar', ['-czf', UPDATE_ARCHIVE, '-C', releaseDir, `${PRODUCT_NAME}.app`], { stdio: 'inherit', env: { ...process.env, COPYFILE_DISABLE: '1' } });
+    checksum(UPDATE_ARCHIVE);
 
     // 磁盘镜像里是同一个已签名的 App，外加拖放安装用的「应用程序」链接。
     fs.symlinkSync('/Applications', path.join(releaseDir, 'Applications'));

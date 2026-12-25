@@ -34,6 +34,7 @@ jobs:
           path: |
             dist/*.zip
             dist/*.dmg
+            dist/*.tar.gz
             dist/*.sha256
           if-no-files-found: error
   windows:
@@ -100,16 +101,34 @@ jobs:
           if-no-files-found: error
   publish:
     # 只在打标签时创建发布；建成草稿，检查过安装包再手动点发布。
+    # 已安装的 Warden 是通过“最新的已发布版本”里的 latest.json 发现新版本的，所以草稿阶段没有人会收到升级提示。
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [macos, windows, linux]
     runs-on: ubuntu-latest
+    # 升级包的签名钥匙只放在这个环境里：环境设了“需要批准”，所以只有仓库所有者点了批准的这一次运行
+    # 才拿得到钥匙，别的任务、别的工作流和外来的合并请求都碰不到它。
+    environment: release
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      # 签名工具在界面的开发依赖里。
+      - run: npm ci
+        working-directory: app
       - uses: actions/download-artifact@v4
         with:
           path: packages
           merge-multiple: true
+      - name: Sign update packages and write latest.json
+        run: node scripts/update-manifest.mjs packages "${GITHUB_REF_NAME#v}"
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       - run: gh release create "$GITHUB_REF_NAME" packages/* --repo "$GITHUB_REPOSITORY" --draft --title "Warden ${GITHUB_REF_NAME#v}" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

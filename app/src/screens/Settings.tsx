@@ -1,3 +1,13 @@
+import { updateMessages as up } from "../lib/messages";
+import {
+  autoUpdateCheck,
+  checkForUpdate,
+  setAutoUpdateCheck,
+  updateCheckFailed,
+  updateChecking,
+  updateDialogOpen,
+  updateStatus,
+} from "../lib/update";
 import { restoreOnboarding } from "../ui/Onboarding";
 import { workflowMessages as w } from "../lib/messages";
 // 设置：外观、运行方式、安全（主密码 / 自动锁定 / 钥匙串）、SSH 指纹、审计保留、数据位置。
@@ -449,12 +459,58 @@ export function Settings() {
           </Button>
         </FormRow>
       </FormSection>
-      <FormSection title={ui.aboutTitle}>
+      <FormSection
+        title={ui.aboutTitle}
+        footer={updateStatus()?.supported ? up.autoCheckHint : undefined}
+      >
         <FormRow label={ui.versionLabel}>
           <Text class="text-xs text-muted-foreground">
             {APP_VERSION}
           </Text>
         </FormRow>
+        {/* 开发包和从源码运行时不检查更新，这两行也就不出现 */}
+        {() =>
+          updateStatus()?.supported ? (
+            <>
+              <FormRow label={up.checkRow}>
+                <View class="flex-row items-center gap-2">
+                  <Text class="text-xs text-muted-foreground">
+                    {updateChecking()
+                      ? up.checking
+                      : updateCheckFailed()
+                        ? up.checkFailed
+                        : updateStatus()?.available
+                          ? ""
+                          : up.upToDate}
+                  </Text>
+                  {updateStatus()?.available ? (
+                    <Button size="sm" onPress={() => updateDialogOpen.set(true)}>
+                      {up.viewUpdate(updateStatus()!.available!.version)}
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={updateChecking()}
+                      onPress={() => void checkForUpdate(true)}
+                    >
+                      {up.checkNow}
+                    </Button>
+                  )}
+                </View>
+              </FormRow>
+              <FormRow label={up.autoCheckRow}>
+                <Switch
+                  accessibilityLabel={up.autoCheckRow}
+                  checked={autoUpdateCheck()}
+                  onChange={({ checked }) => setAutoUpdateCheck(checked)}
+                  class={SWITCH_TRACK_CLASS}
+                  thumbClass={SWITCH_THUMB_CLASS}
+                />
+              </FormRow>
+            </>
+          ) : null
+        }
         <FormRow label={w.onboardingRow}>
           <Button
             variant="secondary"

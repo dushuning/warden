@@ -1,4 +1,7 @@
 // 主界面骨架：左侧导航 + 右侧当前页；底部服务状态与「锁定」。样子照系统设置 App 的侧栏。
+import { updateMessages as um } from "../lib/messages";
+import { updateDialogOpen, updateStatus } from "../lib/update";
+import { UpdateDialog } from "../ui/UpdateDialog";
 import { For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
 import iconAudit from "../assets/icons/audit.svg";
 import iconConnections from "../assets/icons/connections.svg";
@@ -24,7 +27,7 @@ import {
 } from "../lib/store";
 import { BrandMark } from "../ui/BrandMark";
 import { Icon } from "../ui/Icon";
-import {
+import { ACCENT_TEXT,
   COUNT_BADGE,
   NAV_SELECTED_BG,
   NAV_SELECTED_BG_HOVER,
@@ -215,6 +218,18 @@ export function Shell() {
           selected={page() === "guide"}
           onPress={() => page.set("guide")}
         />
+        {/* 有新版本时才出现的一行：平时不占地方，也不用红点之类的东西催人。 */}
+        <Show when={updateStatus()?.available}>
+          {(available) => (
+            <button
+              type="button"
+              class={`mx-2 flex h-7 flex-row items-center rounded-md px-1.5 text-left outline-none ${SUBTLE_BG_HOVER}`}
+              onClick={() => updateDialogOpen.set(true)}
+            >
+              <Text class={`text-xs ${ACCENT_TEXT}`}>{um.available(available().version)}</Text>
+            </button>
+          )}
+        </Show>
         <View class="flex-row items-center gap-2 px-2 pt-2">
           <GatewayStatus />
           <button
@@ -251,6 +266,7 @@ export function Shell() {
         </Switch>
       </View>
       <OnboardingGuide />
+      <UpdateDialog />
     </View>
   );
 }

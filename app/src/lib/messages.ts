@@ -21,3 +21,4 @@ export const approvalMessages = chosen.approvalMessages;
 export const workflowMessages = chosen.workflowMessages;
 export const reviewMessages = chosen.reviewMessages;
 export const shellMessages = chosen.shellMessages;
+export const updateMessages = chosen.updateMessages;

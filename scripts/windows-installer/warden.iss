@@ -85,6 +85,9 @@ Filename: "{tmp}\MicrosoftEdgeWebview2Setup.exe"; Parameters: "/silent /install"
 ; 装完直接打开，不再让用户勾选：覆盖安装时旧版本是被安装程序关掉的，理应替用户重新打开。
 ; 静默安装（脚本、测试）不打开；运行库没装上时也不打开，否则只会弹一个看不懂的错误。
 Filename: "{app}\Warden.exe"; Flags: nowait skipifsilent; Check: not WebView2Missing
+; 应用内升级是静默运行安装程序的（只有进度条），但装完必须把 Warden 重新打开：升级是用户在界面上点的。
+; 所以另给一个 /RELAUNCH 参数，只有带着它的静默安装才打开；脚本和测试不带，行为不变。
+Filename: "{app}\Warden.exe"; Flags: nowait; Check: RelaunchAfterSilentInstall
 
 [UninstallRun]
 ; 卸载时 Warden 还开着会删不掉文件。网关在 Warden.exe 进程里；另两项是为了从 NSH 版升级后、旧程序还在跑的情况。
@@ -102,6 +105,21 @@ const
   WebView2VersionValue = 'pv';
   // 运行库被卸载后这个值可能留成全零
   WebView2NoVersion = '0.0.0.0';
+
+// 带 /RELAUNCH 的静默安装：应用内升级。非静默安装由上一条 [Run] 负责打开，这里不重复。
+function RelaunchAfterSilentInstall: Boolean;
+var
+  Index: Integer;
+begin
+  Result := False;
+  if not WizardSilent then
+    Exit;
+  if WebView2Missing then
+    Exit;
+  for Index := 1 to ParamCount do
+    if CompareText(ParamStr(Index), '/RELAUNCH') = 0 then
+      Result := True;
+end;
 
 procedure StopProcess(const Image: String);
 var
