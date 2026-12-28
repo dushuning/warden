@@ -1,0 +1,34 @@
+# tiny_http 0.12.0 的源码（上游提交 212b1c45852fef2093dc1374875a9393c55eb4b9），带一处修复。
+# 为什么放在这里、改了什么，见同目录的 WARDEN.md。只留了编译库本身需要的部分：
+# 上游的示例、基准和测试（以及它们的开发依赖）没有带过来。
+[package]
+name = "tiny_http"
+version = "0.12.0"
+authors = ["pierre.krieger1708@gmail.com",
+           "Corey Farwell <coreyf@rwell.org>"]
+description = "Low level HTTP server library"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tiny-http/tiny-http"
+edition = "2018"
+publish = false
+
+[dependencies]
+ascii = "1.0"
+chunked_transfer = "1"
+log = "0.4.4"
+httpdate = "1.0.2"
+
+# 上游的 TLS 支持（ssl-openssl、ssl-rustls 两个特性和它们的依赖）没有带过来：网关只在本机回环地址上
+# 提供明文 HTTP，用不到；留着的话锁文件里会多出一串用不上的旧版本依赖。源码里按这两个特性
+# 条件编译的代码原样保留，所以要告诉编译器这两个名字是认识的。
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("ssl-openssl", "ssl-rustls"))'] }
+# 上游源码在新编译器下有两处无害的告警（一个没用到的导入、一个只用来做编译期检查的 trait）。
+# 不改源码去消它们，免得和上游的差异变多；在这里关掉，免得每次编译都刷出来。
+unused_imports = "allow"
+dead_code = "allow"
+
+# 这个目录在仓库里，cargo 会把它算作工作区的成员，clippy 因此也会检查它。上游的代码不按本项目的
+# clippy 规则写，也不该为了过检查去改它。
+[lints.clippy]
+all = "allow"

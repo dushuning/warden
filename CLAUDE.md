@@ -17,6 +17,7 @@
   - `app/src-tauri`：界面壳。托盘、窗口生命周期、单实例；**网关在它的进程里运行**，页面经它转发管理接口（页面不直接请求网关）。
   - `app/src`：页面。`screens/` 页面，`ui/` 样式件，`lib/` 状态、接口、文案和纯逻辑；平台差异集中在 `lib/platform.ts`。连接、令牌、审计三页各分成界面（`screens/Xxx.tsx`）和状态与操作（`screens/xxx/model.ts`），连接页的弹窗也在 `screens/connections/` 下。`lib/reactive.ts` 和 `ui/View.tsx` 是页面写法的基础（信号、容器、函数子元素的隔离），改之前先读文件头的说明。
   - `app/tests`：vitest 测试；`fakeGateway.ts`、`harness.ts`、`nsh.ts` 是替身和操作助手。
+- `vendor/tiny_http`：网关用的 HTTP 库的源码，带一处线程池的修复（上游已停止更新）。它是第三方代码，不按本项目的约定改；为什么在这里、改了什么见同目录的 `WARDEN.md`。
 - `scripts/`：打包脚本和后端集成测试（Node 只用于这些，不是运行时）。
 
 ## 必须遵守

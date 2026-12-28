@@ -328,6 +328,50 @@ const start = async () => {
   }
   throw new Error("Rust gateway failed " + logs);
 };
+// 一批连接同时到达时，每一个都要有应答。
+// tiny_http 的线程池原来会在这种时候漏掉连接：它以为还有空闲线程，把连接排进队列，其实已经没有线程可叫，
+// 这个连接要等别的连接关闭才轮得到（修复和原因见 vendor/tiny_http/WARDEN.md）。CI 上表现为下面那段
+// 并发压力测试偶发超时。这里把时机造出来而不是碰运气：先暂停网关进程，让连接在系统里排队，再恢复，
+// 网关一醒来就要一口气接完这一批。只在线程池还是刚启动的状态时才测得出来，所以每次启动之后调用一次。
+// 等应答的时间不能放宽：正常情况下恢复之后几毫秒就全部答完；被漏掉的连接也不是永远没人管，
+// 别的连接一关（比如几秒后空闲断开的那条探测连接）它就会被捡起来，等久了就看不出问题。
+const BURST_CONNECTIONS = 33,
+  BURST_QUEUE_MS = 200,
+  BURST_ANSWER_MS = 2000;
+const simultaneousArrivals = async () => {
+  // Windows 没有暂停进程的信号；线程池的代码各平台是同一份，在 macOS 和 Linux 上测到就够了。
+  if (WINDOWS) return;
+  const opened = [];
+  const answered = (socket) =>
+    new Promise((resolve) => {
+      socket.on("connect", () =>
+        // 连接保持不关，和真实的客户端一样：正是这一点让被漏掉的连接等不到线程。
+        socket.write(
+          `GET /api/admin/status HTTP/1.1\r\nHost: 127.0.0.1:${PORT}\r\nConnection: keep-alive\r\n\r\n`,
+        ),
+      );
+      socket.once("data", () => resolve(true));
+      socket.on("error", () => resolve(false));
+      setTimeout(() => resolve(false), BURST_ANSWER_MS);
+    });
+  child.kill("SIGSTOP");
+  try {
+    for (let i = 0; i < BURST_CONNECTIONS; i++)
+      opened.push(net.connect(PORT, "127.0.0.1"));
+    const answers = opened.map(answered);
+    await delay(BURST_QUEUE_MS);
+    child.kill("SIGCONT");
+    const unanswered = (await Promise.all(answers)).filter((ok) => !ok).length;
+    assert.equal(
+      unanswered,
+      0,
+      `${unanswered} of ${BURST_CONNECTIONS} simultaneous connections were never answered`,
+    );
+  } finally {
+    child.kill("SIGCONT");
+    for (const socket of opened) socket.destroy();
+  }
+};
 try {
   assert.equal(
     await fetch(BASE + "/api/admin/status", {
@@ -343,6 +387,7 @@ try {
     sshPort = await listen(ssh);
   // Fresh installs must not accept a cross-site first-password setup either.
   await start();
+  await simultaneousArrivals();
   for (const headers of [
     { Origin: "https://evil.example", "Content-Type": "text/plain" },
     { Origin: "https://evil.example", "Content-Type": "application/json" },
@@ -388,6 +433,7 @@ try {
     ],
   });
   await start();
+  await simultaneousArrivals();
   assert.equal((await req("/api/admin/status")).backend, "rust");
   // Service lifetime must advance without a UI session, and restart with the gateway.
   const firstUptime = (await req("/api/admin/status")).uptimeSeconds;
@@ -1954,6 +2000,7 @@ try {
   assert(reread.connections.some((c) => c.name === "Redis tunneled"));
   assert(reread.tokens.some((t) => t.name === "Test AI"));
   await start();
+  await simultaneousArrivals();
   assert.equal((await req("/api/admin/status")).unlocked, false);
   session = (await req("/api/admin/unlock", { password: MASTER })).session;
   assert((await req("/api/admin/connections")).length >= 8);
@@ -2013,8 +2060,9 @@ try {
     ]);
     const failed = outcomes.filter((outcome) => outcome.status === "rejected");
     if (failed.length) {
-      // 这一段在 Windows 上偶发超时（《开发记录》2026-11-13、2026-12-02），网关日志里什么都没有。
-      // 所以卡住时先分清两种情况：网关整个不应答了，还是它活着、只是这批里的个别请求没有到它手里。
+      // 这一段过去在 CI 上偶发超时，网关日志里什么都没有。原因已经查明并修掉：tiny_http 的线程池
+      // 会漏掉同时到达的连接（见 vendor/tiny_http/WARDEN.md，上面的 simultaneousArrivals 专门测它）。
+      // 下面的诊断留着：再卡住时能分清是网关整个不应答了，还是它活着、只是个别请求没有到它手里。
       let probe;
       try {
         const answer = await fetch(BASE + "/api/admin/status", {
@@ -2750,6 +2798,7 @@ try {
         "encrypted-ssh-pins-before-auth",
         "host-pin-reset-auth",
         "concurrent-lock-lists",
+        "simultaneous-connections",
         "connection-order",
         "disable-connection-token-rename",
       ],

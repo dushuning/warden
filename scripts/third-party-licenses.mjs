@@ -38,7 +38,11 @@ const licenseFilesIn = (root) => fs.readdirSync(root).filter((name) => LICENSE_F
 
 // 工作区同时包含网关和界面壳，一次 metadata 就覆盖两者的 Rust 依赖。
 const metadata = JSON.parse(execFileSync('cargo', ['metadata', '--locked', '--format-version', '1'], { cwd: repo, encoding: 'utf8', maxBuffer: MAX_METADATA_BYTES }));
-for (const pkg of metadata.packages.filter((p) => p.source)) {
+// 本项目自己的包不算第三方。不能按“有没有来源”或“是不是工作区成员”来分：vendor/ 下那份带修复的
+// tiny_http 放在仓库里，两样都和本项目的包一样，按那个分会把它的许可证漏掉。
+const VENDOR_DIR = path.join(repo, 'vendor') + path.sep;
+const thirdParty = (pkg) => Boolean(pkg.source) || pkg.manifest_path.startsWith(VENDOR_DIR);
+for (const pkg of metadata.packages.filter(thirdParty)) {
   const root = path.dirname(pkg.manifest_path);
   const files = licenseFilesIn(root);
   if (pkg.license_file) files.push(pkg.license_file);

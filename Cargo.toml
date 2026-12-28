@@ -36,7 +36,8 @@ rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ssh2 = "0.9"
-tiny_http = "0.12"
+# 用的是仓库里那份带修复的源码，不是 crates.io 上的：原因和改动见 vendor/tiny_http/WARDEN.md。
+tiny_http = { path = "vendor/tiny_http" }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 regex = "1"
