@@ -1,5 +1,5 @@
-// 随包附上第三方依赖的许可证和署名：网关与界面壳静态链接的 Rust 依赖，以及打进页面的前端依赖。
-// 只复制许可证文件，不带源码。
+// 随包附上许可证：第三方依赖的许可证和署名（网关与界面壳静态链接的 Rust 依赖，以及打进页面的前端依赖），
+// 再加上本项目自己的那一份。只复制许可证文件，不带源码。
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -71,3 +71,8 @@ for (const [key] of shipped) {
 }
 
 fs.writeFileSync(path.join(output, 'THIRD-PARTY-NOTICES.txt'), index.sort().join('\n') + '\n');
+
+// 本项目自己的许可证放在同一个目录的最外层：装好的软件里应当找得到它是按什么条款发布的，
+// 而不是只有别人的许可证。文件名带上项目名，免得和旁边各个依赖目录里的 LICENSE 混在一起。
+const OWN_LICENSE = 'Warden-LICENSE.txt';
+fs.copyFileSync(path.join(repo, 'LICENSE'), path.join(output, OWN_LICENSE));

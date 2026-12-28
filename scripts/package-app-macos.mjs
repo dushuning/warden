@@ -14,6 +14,7 @@ const metadata = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'package.json'), 
 const PRODUCT_NAME = 'Warden';
 const IDENTIFIER = 'dev.local.warden';
 const GATEWAY = 'warden-gateway';
+const LICENSE_FILE = 'LICENSE';
 const MINIMUM_MACOS = '14.0';
 const RELEASE = `Warden-${metadata.version}-macos-arm64`;
 const OUTPUT = path.join(ROOT, 'dist');
@@ -79,7 +80,9 @@ try {
     // 独立网关：完整的命令行程序，单独一个压缩包。和 App 里的一样做本地签名，否则在 Apple Silicon 上运行不了。
     fs.chmodSync(standalone, 0o755);
     sign(standalone);
-    execFileSync('/usr/bin/tar', ['-czf', STANDALONE_ARCHIVE, '-C', staging, GATEWAY], { stdio: 'inherit', env: { ...process.env, COPYFILE_DISABLE: '1' } });
+    // 压缩包里除了程序还带一份许可证：它是单独分发的，不能指望用户另有安装包里的那一份。
+    fs.copyFileSync(path.join(ROOT, LICENSE_FILE), path.join(staging, LICENSE_FILE));
+    execFileSync('/usr/bin/tar', ['-czf', STANDALONE_ARCHIVE, '-C', staging, GATEWAY, LICENSE_FILE], { stdio: 'inherit', env: { ...process.env, COPYFILE_DISABLE: '1' } });
 
     // 升级包里也是同一个已签名的 App。COPYFILE_DISABLE 让 tar 不往包里写 ._ 开头的资源分支文件，
     // 否则解出来的应用包里多出没签名的文件，签名校验会失败。

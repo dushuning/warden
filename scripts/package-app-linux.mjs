@@ -16,6 +16,9 @@ const RELEASE_DIR = path.join(ROOT, 'target', 'release');
 const DEB_DIR = path.join(RELEASE_DIR, 'bundle', 'deb');
 // 界面程序按“同目录”找命令行网关，deb 把界面程序装在 /usr/bin，网关也放进去。
 const GATEWAY_INSTALL_PATH = `/usr/bin/${GATEWAY}`;
+const LICENSE_FILE = 'LICENSE';
+// 本项目的许可证装到文档目录下。deb 里目前没有附第三方依赖的许可证清单（另外两个平台有）。
+const LICENSE_INSTALL_PATH = '/usr/share/doc/warden/LICENSE';
 const OUTPUT = path.join(ROOT, 'dist');
 // 界面没有在真实的 Linux 桌面上验证过，文件名里标明，免得被当成和另外两个平台同等成熟的包。
 const PACKAGE = path.join(OUTPUT, `Warden-${metadata.version}-linux-x64-experimental.deb`);
@@ -43,7 +46,8 @@ for (const file of [PACKAGE, GATEWAY_ARCHIVE]) if (fs.existsSync(file)) throw ne
 run('cargo', ['build', '--release', '--locked']);
 // 完整的网关先打成独立的压缩包；下面的精简版构建会覆盖同一个文件。
 fs.mkdirSync(OUTPUT, { recursive: true });
-run('tar', ['-C', RELEASE_DIR, '-czf', GATEWAY_ARCHIVE, GATEWAY]);
+// 压缩包里除了程序还带一份许可证：它是单独分发的，不能指望用户另有安装包里的那一份。
+run('tar', ['-czf', GATEWAY_ARCHIVE, '-C', RELEASE_DIR, GATEWAY, '-C', ROOT, LICENSE_FILE]);
 const fullBytes = fs.statSync(path.join(RELEASE_DIR, GATEWAY)).size;
 run('npm', ['run', 'check'], APP_DIR);
 run('npm', ['test'], APP_DIR);
@@ -56,7 +60,10 @@ ensureSlim(fs.statSync(path.join(RELEASE_DIR, GATEWAY)).size, fullBytes);
 run('npx', ['tauri', 'build', '--bundles', 'deb', '--config', JSON.stringify({
     productName: PRODUCT_NAME, identifier: IDENTIFIER,
     // 路径相对 app/src-tauri。
-    bundle: { linux: { deb: { files: { [GATEWAY_INSTALL_PATH]: path.join('..', '..', 'target', 'release', GATEWAY) } } } },
+    bundle: { linux: { deb: { files: {
+        [GATEWAY_INSTALL_PATH]: path.join('..', '..', 'target', 'release', GATEWAY),
+        [LICENSE_INSTALL_PATH]: path.join('..', '..', LICENSE_FILE),
+    } } } },
 })], APP_DIR);
 
 const built = fs.readdirSync(DEB_DIR).filter((name) => name.endsWith('.deb'));

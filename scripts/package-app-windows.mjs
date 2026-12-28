@@ -122,6 +122,8 @@ try {
     fs.mkdirSync(standaloneDir);
     fs.copyFileSync(path.join(ROOT, 'target', 'release', GATEWAY_EXE), path.join(standaloneDir, GATEWAY_EXE));
     for (const name of VC_RUNTIME) fs.copyFileSync(path.join(SYSTEM_DIR, name), path.join(standaloneDir, name));
+    // 压缩包里除了程序还带一份许可证：它是单独分发的，不能指望用户另有安装包里的那一份。加上 .txt 才能在 Windows 上双击打开。
+    fs.copyFileSync(path.join(ROOT, 'LICENSE'), path.join(standaloneDir, 'LICENSE.txt'));
     npm(['run', 'check'], APP_DIR);
     npm(['test'], APP_DIR);
     // 只要可执行文件，不用 Tauri 自带的安装包：安装程序沿用 Inno Setup 和原来的 AppId，才能原地替换 NSH 版。
