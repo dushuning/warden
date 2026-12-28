@@ -1,9 +1,11 @@
 // 升级弹窗：说清楚要装的是哪个版本、改了什么、装的时候会发生什么，由用户决定装不装。
 // 侧栏的提醒和设置页的按钮打开的是同一个弹窗；它只显示状态，逻辑在 lib/update.ts。
 import { Show } from "solid-js";
+import { LANGUAGE } from "../lib/language";
 import { updateMessages as m } from "../lib/messages";
 import {
   installUpdate,
+  notesFor,
   openDownloadPage,
   updateDialogOpen,
   updateRunning,
@@ -15,7 +17,7 @@ import { DANGER_TEXT } from "./theme";
 import { Scroll, Text, View } from "./View";
 
 const BYTES_PER_MB = 1024 * 1024;
-/** 更新说明可能很长：给一个固定的最高高度，在里面滚动，按钮不被挤出弹窗。 */
+/** 更新说明一般只有一两句，但写多长由发布者定：给一个固定的最高高度，在里面滚动，按钮不被挤出弹窗。 */
 const NOTES_MAX_HEIGHT_CLASS = "max-h-[220px]";
 const megabytes = (bytes: number) => (bytes / BYTES_PER_MB).toFixed(1);
 
@@ -74,7 +76,7 @@ export function UpdateDialog() {
           <Scroll class={NOTES_MAX_HEIGHT_CLASS}>
             {/* 说明是发布者写的原文：按纯文字显示并保留换行，不当成网页内容解释。 */}
             <Text class="whitespace-pre-wrap text-xs text-foreground">
-              {available()?.notes?.trim() || m.notesEmpty}
+              {notesFor(available()?.notes ?? "", LANGUAGE) || m.notesEmpty}
             </Text>
           </Scroll>
         </View>

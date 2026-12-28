@@ -9,6 +9,7 @@ import {
   type UpdateProgress,
   type UpdateStatus,
 } from "./bridge";
+import type { Language } from "./language";
 import { signal } from "./reactive";
 
 const STORAGE_KEY = "autoUpdateCheck";
@@ -98,6 +99,22 @@ export async function installUpdate(): Promise<void> {
       clearInterval(poll);
     }
   }, PROGRESS_POLL_MS);
+}
+
+/** 段落之间以空行分隔。 */
+const PARAGRAPH_BREAK = /\n\s*\n/;
+/** 含有汉字的段落算中文，其余算英文。 */
+const HAN = /\p{Script=Han}/u;
+
+/**
+ * 更新说明里读者看得懂的那几段。发布时的说明是同一段话中文、英文各写一遍（见 CLAUDE.md 的“升级”一节），
+ * 全部显示等于每句话读两遍。按内容而不是按先后顺序来认语言：这样写的时候不用记谁在前，
+ * 只有一种语言的说明（或者认不出来的）也照样原样显示，不会变成空白。
+ */
+export function notesFor(notes: string, language: Language): string {
+  const paragraphs = notes.trim().split(PARAGRAPH_BREAK);
+  const mine = paragraphs.filter((text) => HAN.test(text) === (language === "zh"));
+  return (mine.length ? mine : paragraphs).join("\n\n");
 }
 
 export const openDownloadPage = () =>

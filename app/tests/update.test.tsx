@@ -9,6 +9,7 @@ import { page } from "../src/lib/store";
 import {
   autoUpdateCheck,
   checkForUpdate,
+  notesFor,
   setAutoUpdateCheck,
   updateCheckFailed,
   updateDialogOpen,
@@ -53,6 +54,41 @@ test("有新版本：侧栏出现提醒，点开说明版本、更新内容和�
   expect(screen.getByText(/验证不通过不会安装/)).toBeTruthy();
   // 只是打开弹窗，没有开始下载
   expect(bridgeDouble.updateInstall).not.toHaveBeenCalled();
+});
+
+const BILINGUAL_NOTES =
+  "安装包体积减半，升级下载更快。\n\nInstallers are about half the size, so updates download faster.";
+
+test("更新说明中英文各写了一遍时，只取界面语言的那几段", () => {
+  expect(notesFor(BILINGUAL_NOTES, "zh")).toBe("安装包体积减半，升级下载更快。");
+  expect(notesFor(BILINGUAL_NOTES, "en")).toBe(
+    "Installers are about half the size, so updates download faster.",
+  );
+  // 认的是内容，不是先后：英文写在前面也一样；同一种语言的多段都保留
+  expect(notesFor("First.\n\n第一段。\n\nSecond.\n\n第二段。", "zh")).toBe("第一段。\n\n第二段。");
+  expect(notesFor("First.\n\n第一段。\n\nSecond.\n\n第二段。", "en")).toBe("First.\n\nSecond.");
+  // 中文段落里夹着英文的名字和数字，仍然是中文
+  expect(notesFor("macOS 的 dmg 从 26 MB 降到 14 MB。\n\nThe macOS dmg went from 26 MB to 14 MB.", "zh")).toBe(
+    "macOS 的 dmg 从 26 MB 降到 14 MB。",
+  );
+});
+
+test("更新说明只有另一种语言时原样显示，不留空白", () => {
+  expect(notesFor("Only English here.", "zh")).toBe("Only English here.");
+  expect(notesFor("只有中文。", "en")).toBe("只有中文。");
+  expect(notesFor("  ", "zh")).toBe("");
+});
+
+test("弹窗里的更新说明只显示界面语言的那一段", async () => {
+  gateway.update.status = {
+    ...NEW_VERSION,
+    available: { version: "1.2.0", notes: BILINGUAL_NOTES },
+  };
+  await openApp();
+  await checkForUpdate();
+  updateDialogOpen.set(true);
+  expect(await screen.findByText("安装包体积减半，升级下载更快。")).toBeTruthy();
+  expect(screen.queryByText(/Installers are about half the size/)).toBeNull();
 });
 
 test("点了立即升级才开始：显示下载进度，期间不能关掉弹窗", async () => {
