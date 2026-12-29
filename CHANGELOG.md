@@ -1,6 +1,10 @@
 # 变更记录
 
-## 未发布
+## 1.3.0
+
+Linux（SSH）连接的权限改为“只读，或只读外加指定的命令”。升级后第一次解锁时，已有的 Linux 连接会自动换成新的设置，个别连接会被停用等你确认：请打开连接页，核对带“权限已调整”标记的连接。另外修复了列表偶尔显示旧内容、个别请求卡住、升级进度卡在下载中的问题；连接页新增筛选面板和紧凑视图，审计详情改为侧边面板。
+
+Linux (SSH) connections now use a simpler permission model: read-only, or read-only plus the commands you name. The first unlock after updating converts existing Linux connections automatically, and a few are disabled until you review them: open Connections and check the ones marked "Permissions adjusted". Also fixes lists that sometimes showed stale data, requests that occasionally hung, and an update dialog that could stay on downloading; Connections gains a filter panel and a compact view, and audit details open in a side panel.
 
 ### 升级弹窗里的更新说明只显示摘要
 
