@@ -13,7 +13,10 @@ import {
   isGuardedEnvironment,
   type SshConfigHost,
   type SshKeyFile,
+  type SshAccess,
   type SudoersRules,
+  sshAccessOf,
+  sshReadonly,
 } from "../../lib/api";
 import { connectionMessages as m, uiMessages as ui } from "../../lib/messages";
 import { pickFile } from "../../lib/pickFile";
@@ -83,32 +86,35 @@ export interface ConnectionSection {
 
 export function createConnectionsModel() {
   const permissionBusy = signal(false);
-  const allowlistTarget = signal<Connection | null>(null);
-  const allowlistDraft = signal("");
+  // 列表菜单里改“额外允许的命令”的弹窗：正在改哪条连接，以及输入框里的原文
+  const extraTarget = signal<Connection | null>(null);
+  const extraTargetDraft = signal("");
   const permissionError = signal("");
+  /** 这次改动是不是放宽：从只读变成能写，放开限制，或者换了一份额外命令 */
+  const widens = (c: Connection, next: SshAccess | { readonly: boolean }) => {
+    if (!("extraCommands" in next)) return !next.readonly && !!c.readonly;
+    if (sshReadonly(next)) return false;
+    const current = sshAccessOf(c);
+    return (
+      (next.sshUnrestricted && !current.sshUnrestricted) ||
+      JSON.stringify(next.extraCommands) !== JSON.stringify(current.extraCommands)
+    );
+  };
   // A dedicated patch preserves credentials and unrelated edits; stale permission snapshots fail on the server.
-  async function changePermission(
-    c: Connection,
-    mode: "readonly" | "allowlist" | "unrestricted",
-    commands?: string[],
-  ) {
+  async function changePermission(c: Connection, next: SshAccess | { readonly: boolean }) {
     if (permissionBusy()) return;
     permissionBusy.set(true);
     permissionError.set("");
     try {
-      const needsConfirmation =
-        mode !== "readonly" &&
-        (c.readonly || mode === "unrestricted" || c.sshPolicy === "allowlist");
-      const label =
-        c.type !== "ssh"
-          ? m.readwrite
-          : mode === "allowlist"
-            ? m.sshAllowlist
-            : m.sshUnrestricted;
+      const label = !("extraCommands" in next)
+        ? m.readwrite
+        : next.sshUnrestricted
+          ? m.sshUnrestricted
+          : m.sshExtraShort(next.extraCommands.length);
       if (
-        needsConfirmation &&
+        widens(c, next) &&
         !(await confirm(
-          c.readonly || mode === "unrestricted"
+          c.readonly || ("extraCommands" in next && next.sshUnrestricted)
             ? m.permissionWidenTitle
             : m.permissionChangeTitle,
           m.permissionWidenBody(c.name, label),
@@ -116,17 +122,12 @@ export function createConnectionsModel() {
         ))
       )
         return;
-      const saved = await admin.setConnectionPermissions(
-        c,
-        mode === "readonly",
-        c.type === "ssh" ? mode : undefined,
-        commands,
-      );
+      const saved = await admin.setConnectionPermissions(c, next);
       connections.update((rows) =>
         rows.map((row) => (row.id === saved.id ? saved : row)),
       );
-      allowlistTarget.set(null);
-      console.log("[connections] permissions_updated", { id: c.id, mode });
+      extraTarget.set(null);
+      console.log("[connections] permissions_updated", { id: c.id, readonly: saved.readonly });
       toast(m.permissionUpdated, "success");
     } catch (e) {
       console.warn("[connections] permissions_failed", { id: c.id });
@@ -145,37 +146,40 @@ export function createConnectionsModel() {
   }
   function permissionMenu(c: Connection) {
     if (permissionBusy()) return;
+    const access = sshAccessOf(c);
     const modes =
       c.type === "ssh"
         ? [
             {
-              label: m.sshReadonly,
-              onSelect: () => void changePermission(c, "readonly"),
+              label: m.readonly,
+              onSelect: () =>
+                void changePermission(c, { sshUnrestricted: false, extraCommands: [] }),
               disabled: !!c.readonly,
             },
             {
-              label: m.sshAllowlist,
+              label: m.sshExtraMenu,
               onSelect: () => {
                 permissionError.set("");
-                allowlistDraft.set((c.commandAllowlist ?? []).join("\n"));
-                allowlistTarget.set(c);
+                extraTargetDraft.set(access.extraCommands.join("\n"));
+                extraTarget.set(c);
               },
             },
             {
               label: m.sshUnrestricted,
-              onSelect: () => void changePermission(c, "unrestricted"),
-              disabled: !c.readonly && c.sshPolicy !== "allowlist",
+              // 额外命令留着不动：以后关掉“不限制”时还在
+              onSelect: () => void changePermission(c, { ...access, sshUnrestricted: true }),
+              disabled: access.sshUnrestricted,
             },
           ]
         : [
             {
               label: m.readonly,
-              onSelect: () => void changePermission(c, "readonly"),
+              onSelect: () => void changePermission(c, { readonly: true }),
               disabled: !!c.readonly,
             },
             {
               label: m.readwrite,
-              onSelect: () => void changePermission(c, "unrestricted"),
+              onSelect: () => void changePermission(c, { readonly: false }),
               disabled: !c.readonly,
             },
           ];
@@ -206,29 +210,21 @@ export function createConnectionsModel() {
   const deniedTablesDraft = signal<string | null>(null);
   const deniedColumnsDraft = signal<string | null>(null);
   const showAccessRules = signal(false);
-  // sudo 服务和允许目录的行编辑器自己持有输入状态；载入另一条连接时递增，让它们从表单重建
-  const capabilitySeed = signal(0);
-  // 行编辑器里没填完的行（空目录）：提交前必须拦住，否则半截配置会被静默丢弃
-  // 旧的 sudo 服务授权被新开关接管时的说明（转成了命令名单，或不再需要）
-  const sudoNotice = signal("");
-  const pathsProblem = signal<string | null>(null);
+  // 用户已经处理过升级留下的提示（把旧名单填了回来，或点了“知道了”）：保存时一并把它去掉
+  const retiredAcknowledged = signal(false);
   // SSH 登录方式是明确的二选一：留空凭据只表示“不修改”，所以从私钥换成密码必须显式移除已保存的私钥，
   // 否则网关仍优先用旧私钥登录，用户却以为已经换成密码
   const sshAuth = signal<SshAuth>("password");
   // 私钥登录时密码只给 sudo 用；允许单独移除已保存的那一份
   const clearPassword = signal(false);
-  const currentPolicy =
-    signal<NonNullable<ConnectionInput["sshPolicy"]>>("readonly");
-  // 旧连接没有 sshPolicy，按只读开关推断（与命令权限下拉的显示一致）
-  const syncPolicy = () => {
+  // “不限制”单独存一份：表单每敲一个字都会变，分区的结构如果直接读表单，输入框会在打字时被重建。
+  const unrestricted = signal(false);
+  const syncAccess = () => {
     deniedPathsDraft.set(null);
     httpPathsDraft.set(null);
     deniedTablesDraft.set(null);
     deniedColumnsDraft.set(null);
-    capabilitySeed.update((n) => n + 1);
-    currentPolicy.set(
-      form().sshPolicy ?? (form().readonly ? "readonly" : "unrestricted"),
-    );
+    unrestricted.set(!!form().sshUnrestricted);
   };
   const editing = signal<Connection | null>(null);
   const busy = signal(false);
@@ -367,6 +363,7 @@ export function createConnectionsModel() {
     // 换成不支持的类型后，之前填的限制不能跟着提交（网关会拒绝）
     ...(hasAccessRules() ? {} : { deniedTables: [], deniedColumns: [] }),
     ...(currentType() === "ssh" ? sshSecrets() : {}),
+    ...(retiredAcknowledged() ? { sshRetired: null } : {}),
     // 只有 HTTP 接口有这三项；换成别的类型后不能跟着提交（网关会拒绝）
     ...(isHttpApi()
       ? {
@@ -402,12 +399,7 @@ export function createConnectionsModel() {
   const validate = () => {
     attempted.set(true);
     const fields = Object.keys(errors());
-    const capability =
-      currentType() === "ssh"
-        ? pathsProblem()
-        : hasAccessRules()
-          ? accessRules().problem
-          : null;
+    const capability = hasAccessRules() ? accessRules().problem : null;
     if (!fields.length && capability) {
       console.warn("[connections] validation_failed", {
         fields: ["capabilities"],
@@ -639,7 +631,8 @@ export function createConnectionsModel() {
   function openDialog(c?: Connection, duplicate = false, type?: ConnectionType) {
     const initialType = c?.type ?? type ?? preferredType();
     editing.set(duplicate ? null : (c ?? null));
-    commandDraft.set(null);
+    extraDraft.set(null);
+    retiredAcknowledged.set(false);
     importText.set("");
     importNote.set("");
     currentType.set(initialType);
@@ -658,14 +651,11 @@ export function createConnectionsModel() {
     sshAuth.set(!duplicate && c?.hasPrivateKey ? "key" : "password");
     clearPassword.set(false);
     initialDraft = draftSnapshot();
-    sudoNotice.set("");
-    pathsProblem.set(null);
-    syncPolicy();
+    syncAccess();
     // 已有可选配置直接展开，避免编辑时漏看已生效的跳板。
     advanced.set(
       !!c?.via ||
         !!c?.deniedPaths?.length ||
-        !!c?.configPaths?.length ||
         !!c?.httpPaths?.length,
     );
     // 已生效的限制同样直接展开，否则编辑时看不出查询为什么被拒
@@ -740,19 +730,19 @@ export function createConnectionsModel() {
     return {
       form: form(),
       type: currentType(),
-      policy: currentPolicy(),
+      unrestricted: unrestricted(),
+      retiredAcknowledged: retiredAcknowledged(),
       auth: sshAuth(),
       clearPassword: clearPassword(),
       editing: editing(),
       advanced: advanced(),
-      commandDraft: commandDraft(),
+      extraDraft: extraDraft(),
       deniedPathsDraft: deniedPathsDraft(),
       deniedTablesDraft: deniedTablesDraft(),
       deniedColumnsDraft: deniedColumnsDraft(),
       showAccessRules: showAccessRules(),
       attempted: attempted(),
       revealed: revealed(),
-      sudoNotice: sudoNotice(),
       initialDraft,
     };
   }
@@ -760,22 +750,19 @@ export function createConnectionsModel() {
     editing.set(snapshot.editing);
     currentType.set(snapshot.type);
     form.set(via ? { ...snapshot.form, via } : snapshot.form);
-    currentPolicy.set(snapshot.policy);
+    unrestricted.set(snapshot.unrestricted);
+    retiredAcknowledged.set(snapshot.retiredAcknowledged);
     sshAuth.set(snapshot.auth);
     clearPassword.set(snapshot.clearPassword);
     advanced.set(snapshot.advanced);
-    commandDraft.set(snapshot.commandDraft);
+    extraDraft.set(snapshot.extraDraft);
     deniedPathsDraft.set(snapshot.deniedPathsDraft);
     deniedTablesDraft.set(snapshot.deniedTablesDraft);
     deniedColumnsDraft.set(snapshot.deniedColumnsDraft);
     showAccessRules.set(snapshot.showAccessRules);
     attempted.set(snapshot.attempted);
     revealed.set(snapshot.revealed);
-    sudoNotice.set(snapshot.sudoNotice);
     initialDraft = snapshot.initialDraft;
-    // 允许目录的行编辑器自己持有输入，要让它按恢复的表单重建
-    capabilitySeed.update((n) => n + 1);
-    pathsProblem.set(null);
     saveError.set("");
     testResult.set(null);
     importText.set("");
@@ -797,41 +784,45 @@ export function createConnectionsModel() {
   // Preserve raw whitespace while editing: trimming each keystroke would erase newlines and subcommand spaces.
   const defaultCommands = () =>
     types().find((t) => t.value === "ssh")?.defaultCommands ?? [];
-  const commandDraft = signal<string | null>(null);
-  const allowlistText = () =>
-    commandDraft() ??
-    (form().sshPolicy === "allowlist"
-      ? (form().commandAllowlist ?? [])
-      : (form().commandAllowlist ?? defaultCommands())
-    ).join("\n");
-  // 名单已经和默认清单一样时，“恢复默认命令”点了也没有变化：按钮置灰，免得看起来像没反应。
-  const allowlistIsDefault = () => {
-    const current = form().commandAllowlist ?? [];
-    const defaults = defaultCommands();
-    return (
-      current.length === defaults.length &&
-      current.every((command, index) => command === defaults[index])
+  /** “额外允许的命令”输入框里的原文；null 表示还没动过，按表单里的列表显示 */
+  const extraDraft = signal<string | null>(null);
+  const extraText = () => extraDraft() ?? (form().extraCommands ?? []).join("\n");
+  /** SSH 的“只读”不是单独的一项：由这两处算出来，和网关用的是同一条规则。别的分区按它决定显示什么 */
+  const syncReadonly = () =>
+    set("readonly", sshReadonly(sshAccessOf(form())));
+  const setExtra = (text: string) => {
+    extraDraft.set(text);
+    set(
+      "extraCommands",
+      text
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean),
     );
+    syncReadonly();
   };
-  const setAllowlist = (text: string) => {
-    commandDraft.set(text);
-    const list = text
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    set("commandAllowlist", list);
-  };
-
-  /** 切换 SSH 命令权限；改为自定义时以默认查看命令为起点 */
-  function setSshPolicy(policy: ConnectionInput["sshPolicy"]) {
+  function setUnrestricted(on: boolean) {
     if (pending()) return;
-    commandDraft.set(null);
-    set("sshPolicy", policy);
-    currentPolicy.set(policy ?? "readonly");
-    set("readonly", policy === "readonly");
-    if (policy === "readonly") set("commandAllowlist", null);
-    else if (policy === "allowlist" && !form().commandAllowlist?.length)
-      set("commandAllowlist", defaultCommands());
+    set("sshUnrestricted", on);
+    unrestricted.set(on);
+    syncReadonly();
+  }
+  /** 回到只读：受保护的环境（生产、准生产）默认只读，选中时用它 */
+  function makeSshReadonly() {
+    setUnrestricted(false);
+    setExtra("");
+  }
+  /** 升级时停用的内容（旧的命令名单、sudo 服务、允许目录）；处理过之后不再显示 */
+  const retired = () => (retiredAcknowledged() ? null : (editing()?.sshRetired ?? null));
+  /** 把原来的命令名单填进“额外允许的命令”。只改草稿，保存才生效。 */
+  function restoreRetiredCommands() {
+    if (pending()) return;
+    const commands = editing()?.sshRetired?.commands ?? [];
+    setExtra([...new Set([...(form().extraCommands ?? []), ...commands])].join("\n"));
+    retiredAcknowledged.set(true);
+  }
+  function dismissRetired() {
+    if (!pending()) retiredAcknowledged.set(true);
   }
 
   async function chooseSqliteFile() {
@@ -859,49 +850,23 @@ export function createConnectionsModel() {
   /** sudo 靠保存的登录密码完成验证：表单里新填了，或已保存且没有点移除 */
   const sudoHasPassword = () =>
     !!form().password || (!!editing()?.hasPassword && !clearPassword());
-  /** 这条 SSH 连接最终给了 AI 什么：模式、sudo、路径限制合成一句 */
+  /** 这条 SSH 连接最终给了 AI 什么：能用的命令、sudo、禁止路径合成一句 */
   const permissionSummary = () => {
-    const policy = currentPolicy();
-    const mode =
-      policy === "allowlist"
-        ? m.summaryMode.allowlist(form().commandAllowlist?.length ?? 0)
-        : m.summaryMode[policy];
-    const allowed = form().configPaths?.length ?? 0;
+    const extra = form().extraCommands?.length ?? 0;
     const denied = form().deniedPaths?.length ?? 0;
     return (
       m.summaryPrefix +
-      mode +
+      (unrestricted()
+        ? m.summaryMode.unrestricted
+        : extra
+          ? m.summaryMode.extra(extra)
+          : m.summaryMode.readonly) +
       (form().allowSudo ? m.summarySudo : "") +
-      (allowed ? m.summaryPaths(allowed) : "") +
       (denied ? m.summaryDenied(denied) : "")
     );
   };
-  const DAEMON_RELOAD = "daemon-reload";
-  /**
-   * 打开或关闭 sudo。旧版的“sudo 服务授权”在这里交接给新开关：自定义命令模式下，把每个
-   * 授权转成名单里的一行（systemctl 重启 nginx 这类），其他模式下它已被模式本身覆盖。
-   * 只改草稿，保存后才生效；取消就恢复原样。
-   */
-  function adoptSudo(on: boolean) {
-    if (pending()) return;
-    set("allowSudo", on);
-    const legacy = form().sudoServices ?? [];
-    if (!on || !legacy.length) return;
-    if (currentPolicy() === "allowlist") {
-      const lines = legacy.flatMap((service) =>
-        service.operations
-          .filter((operation) => operation !== DAEMON_RELOAD)
-          .map((operation) => `systemctl ${operation} ${service.name}`),
-      );
-      if (legacy.some((service) => service.operations.includes(DAEMON_RELOAD)))
-        lines.push(`systemctl ${DAEMON_RELOAD}`);
-      commandDraft.set(null);
-      set("commandAllowlist", [
-        ...new Set([...(form().commandAllowlist ?? []), ...lines]),
-      ]);
-      sudoNotice.set(m.sudoLegacyConverted);
-    } else sudoNotice.set(m.sudoLegacyDropped);
-    set("sudoServices", []);
+  function setSudo(on: boolean) {
+    if (!pending()) set("allowSudo", on);
   }
   const hasSecrets = () =>
     !!editing() &&
@@ -958,13 +923,9 @@ export function createConnectionsModel() {
       !isGuardedEnvironment(previous.environment) ||
       previous.readonly ||
       (body.type === "ssh" &&
-        (previous.sshPolicy !== body.sshPolicy ||
-          JSON.stringify(previous.commandAllowlist) !==
-            JSON.stringify(body.commandAllowlist) ||
+        (JSON.stringify(sshAccessOf(previous)) !== JSON.stringify(sshAccessOf(body)) ||
           // sudo 让同样的命令以 root 身份运行，打开它同样算放宽
-          (!!body.allowSudo && !previous.allowSudo) ||
-          JSON.stringify(previous.sudoServices ?? []) !==
-            JSON.stringify(body.sudoServices ?? []))) ||
+          (!!body.allowSudo && !previous.allowSudo))) ||
       rulesChanged;
     if (
       writableProduction &&
@@ -972,16 +933,15 @@ export function createConnectionsModel() {
       !(await confirm(
         w.guardedWriteTitle(environmentTitle(body.environment)),
         w.guardedWrite(body.name, environmentTitle(body.environment)) +
-          (body.sudoServices?.length && !body.allowSudo ? m.sudoWidenNote : "") +
           (rulesChanged ? m.rulesWidenNote : ""),
         m.permissionConfirm,
       ))
     )
       return;
-    // 不限制模式加 sudo 等于把 root 交给 AI：不论环境标记，新打开时都要确认一次
+    // 不限制加 sudo 等于把 root 交给 AI：不论环境标记，新打开时都要确认一次
     if (
       body.type === "ssh" &&
-      body.sshPolicy === "unrestricted" &&
+      body.sshUnrestricted &&
       body.allowSudo &&
       !previous?.allowSudo &&
       !(await confirm(
@@ -1198,8 +1158,8 @@ export function createConnectionsModel() {
   });
   return {
     permissionBusy,
-    allowlistTarget,
-    allowlistDraft,
+    extraTarget,
+    extraTargetDraft,
     permissionError,
     changePermission,
     permissionMenu,
@@ -1221,13 +1181,10 @@ export function createConnectionsModel() {
     deniedColumnsText,
     accessRules,
     setAccessRules,
-    capabilitySeed,
-    sudoNotice,
-    pathsProblem,
     sshAuth,
     clearPassword,
-    currentPolicy,
-    syncPolicy,
+    unrestricted,
+    syncAccess,
     editing,
     busy,
     testResult,
@@ -1297,18 +1254,19 @@ export function createConnectionsModel() {
     chooseJump,
     jumpItems,
     defaultCommands,
-    allowlistIsDefault,
-    commandDraft,
-    allowlistText,
-    setAllowlist,
-    setSshPolicy,
+    extraText,
+    setExtra,
+    setUnrestricted,
+    makeSshReadonly,
+    retired,
+    restoreRetiredCommands,
+    dismissRetired,
     chooseSqliteFile,
     chooseKeyFile,
     sshKeyLogin,
     sudoHasPassword,
     permissionSummary,
-    DAEMON_RELOAD,
-    adoptSudo,
+    setSudo,
     hasSecrets,
     reveal,
     save,

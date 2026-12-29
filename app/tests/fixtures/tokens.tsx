@@ -26,7 +26,7 @@ export const tokensFixture: Fixture = ({ params, setFetch }) => {
       hasPassphrase: false,
       createdAt: TOKEN.createdAt,
     },
-    // 自定义名单只有 curl：令牌一旦收紧为只读，与默认查看命令的交集为空
+    // 查看命令之外额外放行了 curl：令牌一旦收紧为只读，这一条就不能用了
     {
       id: "fixture-ops",
       name: "Ops",
@@ -35,8 +35,7 @@ export const tokensFixture: Fixture = ({ params, setFetch }) => {
       port: 22,
       username: "deploy",
       readonly: false,
-      sshPolicy: "allowlist",
-      commandAllowlist: ["curl"],
+      extraCommands: ["curl"],
       hasPassword: true,
       hasPrivateKey: false,
       hasPassphrase: false,

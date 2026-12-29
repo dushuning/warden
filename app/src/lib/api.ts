@@ -212,6 +212,33 @@ export interface Status {
 /** 环境标记。准生产和生产是“受保护”的：新建时默认只读，放宽写权限要再确认一次（网关侧同样默认只读）。 */
 export type Environment = "development" | "test" | "staging" | "production";
 const GUARDED_ENVIRONMENTS: readonly Environment[] = ["staging", "production"];
+
+/** 一条 SSH 连接能运行哪些命令，界面里凡是要读或改这件事的地方都用这一个形状。 */
+export interface SshAccess {
+  sshUnrestricted: boolean;
+  extraCommands: string[];
+}
+/** 没有额外命令、也没有放开限制，就是只读；网关用同一条规则算 readonly。 */
+export const sshReadonly = (access: SshAccess) =>
+  !access.sshUnrestricted && !access.extraCommands.length;
+export const sshAccessOf = (c: {
+  sshUnrestricted?: boolean | null;
+  extraCommands?: string[] | null;
+}): SshAccess => ({
+  sshUnrestricted: !!c.sshUnrestricted,
+  extraCommands: c.extraCommands ?? [],
+});
+/**
+ * 升级到“查看命令 + 额外命令”的权限模型时，旧模型里没有对应物的内容。它们已经不生效，
+ * 留着是为了告诉用户改了什么，并让原来的命令名单可以一键填回“额外允许的命令”。
+ */
+export interface SshRetired {
+  /** 原来的自定义命令名单（它当时替换了查看命令）；空数组表示原来是“全部拒绝” */
+  commands?: string[];
+  sudoServices?: { name: string; operations: string[] }[];
+  /** 原来的“允许访问的目录”。取消它是放宽，所以带着它的连接升级后是停用的 */
+  configPaths?: { path: string; access: string }[];
+}
 export const isGuardedEnvironment = (environment: Environment | null | undefined | "") =>
   !!environment && GUARDED_ENVIRONMENTS.includes(environment);
 
@@ -267,19 +294,22 @@ export interface Connection {
   environment?: Environment | null;
   /** 跳板机（SSH 连接）的 id；空 = 直连 */
   via?: string | null;
-  /** SSH 命令词前缀允许名单；自定义模式空数组 = 全部拒绝 */
+  /** SSH：命令里不能出现的路径（辅助检测） */
   deniedPaths?: string[] | null;
   /** HTTP 接口：接在地址后面的固定前缀；保存的鉴权头名称；只允许访问的路径前缀 */
   basePath?: string | null;
   authHeader?: string | null;
   httpPaths?: string[] | null;
-  commandAllowlist?: string[] | null;
-  sshPolicy?: "readonly" | "allowlist" | "unrestricted";
-  /** Optional structured SSH capabilities; empty means disabled. */
-  sudoServices?: { name: string; operations: string[] }[] | null;
-  /** 允许在命令前加 sudo；能运行哪些命令仍由权限模式决定。 */
+  /**
+   * SSH 能运行哪些命令：预设的查看命令始终可用；extraCommands 是在它们之上额外放行的命令
+   * （按写法的前缀匹配）；sshUnrestricted 为真时不再限制。两者都没有就是只读，readonly 由网关据此算出。
+   */
+  extraCommands?: string[] | null;
+  sshUnrestricted?: boolean | null;
+  /** 允许在命令前加 sudo：只决定以谁的身份运行，不改变能运行哪些命令。 */
   allowSudo?: boolean | null;
-  configPaths?: { path: string; access: "read" | "read_write" }[] | null;
+  /** 升级时从旧的权限模型里停用的内容，只用来提示和一键恢复；见 SshRetired */
+  sshRetired?: SshRetired | null;
   /** SQL 连接：语句里不能出现的表名；空 = 不限制 */
   deniedTables?: string[] | null;
   /** SQL 连接：涉及该表的语句里不能出现的列名；最外层 SELECT * 带出来的值返回打码 */
@@ -327,12 +357,16 @@ export interface ConnectionInput {
   basePath?: string | null;
   authHeader?: string | null;
   httpPaths?: string[] | null;
-  commandAllowlist?: string[] | null;
-  sshPolicy?: "readonly" | "allowlist" | "unrestricted";
-  sudoServices?: { name: string; operations: string[] }[] | null;
-  /** 允许在命令前加 sudo；能运行哪些命令仍由权限模式决定。 */
+  /**
+   * SSH 能运行哪些命令：预设的查看命令始终可用；extraCommands 是在它们之上额外放行的命令
+   * （按写法的前缀匹配）；sshUnrestricted 为真时不再限制。两者都没有就是只读，readonly 由网关据此算出。
+   */
+  extraCommands?: string[] | null;
+  sshUnrestricted?: boolean | null;
+  /** 允许在命令前加 sudo：只决定以谁的身份运行，不改变能运行哪些命令。 */
   allowSudo?: boolean | null;
-  configPaths?: { path: string; access: "read" | "read_write" }[] | null;
+  /** 只能传 null：表示用户已经看过升级留下的提示，把它去掉。内容由网关写，界面写不进去。 */
+  sshRetired?: null;
   /** SQL 连接：语句里不能出现的表名；空 = 不限制 */
   deniedTables?: string[] | null;
   /** SQL 连接：涉及该表的语句里不能出现的列名；最外层 SELECT * 带出来的值返回打码 */
@@ -608,23 +642,23 @@ export const admin = {
       }),
     ),
   connections: () => api<Connection[]>("GET", "/api/admin/connections"),
-  setConnectionPermissions: (
-    c: Connection,
-    readonly: boolean,
-    sshPolicy?: Connection["sshPolicy"],
-    commandAllowlist?: string[],
-  ) =>
+  /** 列表上的快捷修改。SSH 传的是两项访问字段，readonly 只是它们的结论，网关会核对两边一致。 */
+  setConnectionPermissions: (c: Connection, next: SshAccess | { readonly: boolean }) =>
     api<Connection>(
       "POST",
       `/api/admin/connections/${encodeURIComponent(c.id)}/permissions`,
       {
-        readonly,
-        sshPolicy,
-        commandAllowlist,
+        ...("extraCommands" in next
+          ? {
+              readonly: sshReadonly(next),
+              sshUnrestricted: next.sshUnrestricted,
+              extraCommands: next.extraCommands,
+            }
+          : next),
         expected: {
           readonly: !!c.readonly,
-          sshPolicy: c.sshPolicy ?? null,
-          commandAllowlist: c.commandAllowlist ?? null,
+          sshUnrestricted: !!c.sshUnrestricted,
+          extraCommands: c.extraCommands ?? [],
         },
       },
     ),

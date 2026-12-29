@@ -12,10 +12,10 @@
   const connections = [
     { ...base, id: "c1", name: "订单库", type: "postgres", host: "10.0.1.10", port: 5432, username: "readonly", database: "orders", via: "c6", readonly: true, environment: "production", group: "订单系统", description: "订单主库的只读副本" },
     { ...base, id: "c2", name: "订单缓存", type: "redis", host: "10.0.1.20", port: 6379, database: "2", via: "c6", readonly: true, environment: "production", group: "订单系统", description: "key 前缀 order:" },
-    { ...base, id: "c3", name: "应用服务器", type: "ssh", host: "10.0.1.30", port: 22, username: "deploy", hasPassword: false, hasPrivateKey: true, via: "c6", readonly: false, sshPolicy: "allowlist", commandAllowlist: ["ls", "cat", "grep", "tail", "systemctl"], environment: "production", group: "订单系统", requireWriteApproval: true, description: "订单服务所在的机器，日志在 /var/log/order" },
+    { ...base, id: "c3", name: "应用服务器", type: "ssh", host: "10.0.1.30", port: 22, username: "deploy", hasPassword: false, hasPrivateKey: true, via: "c6", readonly: false, extraCommands: ["systemctl restart order"], environment: "production", group: "订单系统", requireWriteApproval: true, description: "订单服务所在的机器，日志在 /var/log/order" },
     { ...base, id: "c4", name: "日志检索", type: "elasticsearch", host: "10.0.2.15", port: 9200, username: "viewer", readonly: true, environment: "production", description: "各服务的应用日志，索引按天分" },
     { ...base, id: "c5", name: "报表库", type: "clickhouse", host: "10.0.2.40", port: 8123, username: "report", database: "analytics", readonly: true },
-    { ...base, id: "c6", name: "跳板机", type: "ssh", host: "10.0.0.2", port: 22, username: "ops", hasPassword: false, hasPrivateKey: true, readonly: true, sshPolicy: "readonly" },
+    { ...base, id: "c6", name: "跳板机", type: "ssh", host: "10.0.0.2", port: 22, username: "ops", hasPassword: false, hasPrivateKey: true, readonly: true },
     { ...base, id: "c7", name: "本地开发库", type: "mysql", host: "127.0.0.1", port: 3306, username: "root", database: "demo", readonly: false, environment: "development" },
   ];
   // 和网关一样：名字和分类名是英文，另给分类代码，界面按代码显示成当前语言。

@@ -51,20 +51,10 @@ export const uiMessages = {
   descriptionPlaceholder: "e.g. Orders test database, for checking order status",
   accessReadonly: "Read-only",
   accessWritable: "Read-write",
-  accessSshView: "View-only commands",
-  accessSshAllowlist: "Custom allowlist",
-  accessSshNarrowed: "Custom allowlist ∩ view-only commands",
-  accessNarrowedNote: " (listed commands must also meet the argument rules of view-only mode)",
+  accessSshExtra: (count: number) => `Read-only, plus ${plural(count, "command")}`,
   accessSudoRoot: "; can run with sudo as root",
-  accessSudo: (count: number) => `; can also manage ${plural(count, "service")} with sudo`,
-  accessSudoView: (count: number) =>
-    `; can also check the status of ${plural(count, "service")} with sudo`,
-  accessPaths: (count: number) =>
-    `; paths limited to ${plural(count, "directory", "directories")}`,
   accessDenied: (tables: number, columns: number) =>
     `; ${[tables ? plural(tables, "table") : "", columns ? plural(columns, "column") : ""].filter(Boolean).join(", ")} not readable`,
-  accessSshNone: "Custom allowlist is empty; all regular commands are denied",
-  accessNoCommands: " (none of them can run; adjust the list or remove the narrowing)",
   accessSshUnrestricted: "Unrestricted",
   productionSuffix: " (production)",
   stagingSuffix: " (staging)",
@@ -152,7 +142,7 @@ export const uiMessages = {
   allConnections: "All connections (including future ones)",
   allConnectionsShort: "All connections · including future ones",
   scopeSummary: (count: number, writable: number) =>
-    `${plural(count, "connection")} authorized · ${writable} writable or allowing custom commands`,
+    `${plural(count, "connection")} authorized · ${writable} writable or allowing extra commands`,
   selectScope: "Select at least one connection",
   tokenNameRequired: "Enter a token name",
   dataHint:
@@ -312,12 +302,12 @@ export const connectionMessages = {
   permissionUpdated: "Connection permission updated",
   permissionWidenTitle: "Widen connection permission?",
   permissionChangeTitle: "Confirm command permission change",
+  permissionExtraTitle: "Edit extra commands",
+  permissionExtraHint:
+    "One per line, allowed on top of the view commands; save it empty for read-only. The permission change is confirmed before saving.",
   permissionWidenBody: (name: string, mode: string) =>
     `Change "${name}" to "${mode}". Tokens that use this connection and follow its permission are affected at once; tokens narrowed to read-only stay read-only.`,
   permissionConfirm: "Confirm change",
-  permissionAllowlistTitle: "Edit allowed commands",
-  permissionAllowlistHint:
-    "One per line. The list may include commands that write. The permission change is confirmed before saving.",
   permissionSaving: "Saving permission…",
 
   search: "Search connections",
@@ -395,27 +385,37 @@ export const connectionMessages = {
   usernameRequired: "Enter a username",
   portInvalid: "Port must be an integer from 1 to 65535; leave empty to use the default port",
   validationFailed: "Check the fields marked in red and try again",
-  sshCommandsPlaceholder: "One allowed command per line",
-  sshListHint:
-    "One per line, matched as a prefix of command words; subcommands may be included. An empty custom allowlist denies everything. Note that the list looks at the prefix only and does not check arguments: listing git branch also allows git branch -D. curl, wget and apt may write files or run programs, so use a low-privilege remote account. The list is not a system sandbox.",
   sshUnrestrictedHint:
     "Can modify files, install software and more. Open this only to an AI you trust, and use a low-privilege remote account.",
-  sshReadonly: "View only",
-  sshAllowlist: "Custom allowlist",
   sshUnrestricted: "Unrestricted",
-  // 这里的“子命令”指 $(...) 这类命令替换，不是 git branch 里的 branch
-  sshReadonlyHint:
-    "Only the view commands below are allowed. They can be chained with pipes, ; and && (every segment must be a view command). Text inside quotes is passed to the command as is, so regular expressions work; outside quotes, redirection and command substitution are not allowed. Arguments that change the system (such as git branch -D or journalctl --vacuum) are denied too.",
-  sshDefaultSummary: (count: number) =>
-    `Allows ${plural(count, "preset view command")}, with limits on how arguments are used.`,
-  sshMode: "Permission mode",
-  sshCustomSummary:
-    "Only commands on the list are allowed, which may include writes; an empty list denies everything.",
+  sshUnrestrictedRow: "Unrestricted commands",
+  sshViewSummary: (count: number) =>
+    `The ${count} built-in view commands are always available, with limits on their arguments.`,
+  sshExtraLabel: "Extra commands",
+  sshExtraPlaceholder: "One per line, such as systemctl restart nginx; leave empty for read-only",
+  sshExtraHint:
+    "Allowed on top of the view commands. Matched by how they start, without checking arguments: git branch also allows git branch -D. They may change the server, so list only what is needed.",
+  sshExtraShort: (count: number) => `Read-only + ${plural(count, "command")}`,
+  sshExtraMenu: "Extra commands…",
+  sshRulesText:
+    "Commands can be chained with pipes, ; and &&, and every stage must be a view command or one listed above. Text inside quotes is passed to the command as is, so regular expressions work; outside quotes, redirection and command substitution are not allowed. Arguments of view commands that change the system (such as git branch -D or journalctl --vacuum) are denied. If a listed command is a program that can run other commands or write files, such as find, awk or curl, AI can do other things through it; these checks are not a system sandbox, so use a low-privilege remote account.",
+  // 升级到“查看命令 + 额外命令”时被停用的内容，在连接表单里提示一次
+  retiredTitle: "The permissions of this connection were adjusted by an upgrade",
+  retiredCommands: (count: number) =>
+    `The custom command list (${plural(count, "command")}) no longer applies, and the connection is now read-only. You can put the commands back as extra commands below.`,
+  retiredEmptyList:
+    "The custom command list was empty (everything denied). The connection is now read-only and disabled; enable it again in the list once you have checked it.",
+  retiredSudoServices: (count: number) =>
+    `The sudo service list (${plural(count, "service")}) no longer applies. If needed, add the commands (such as systemctl restart nginx) as extra commands and turn on sudo below.`,
+  retiredConfigPaths: (count: number) =>
+    `Allowed directories are no longer supported, so the ${plural(count, "directory", "directories")} set here no longer limit this connection and it was disabled. Enable it again in the list once you have checked it; places to keep out of can go into the denied paths under More options.`,
+  retiredRestore: "Add the old list as extra commands",
+  retiredDismiss: "Got it",
+  retiredTag: "Permissions adjusted",
   sshViewCommands: "View commands…",
   sshHideCommands: "Hide commands",
-  sshFromDefaults: "Restore default commands",
   sshRules: "Rules",
-  sshAdvancedHint: "Path restrictions and query timeout",
+  sshAdvancedHint: "Denied paths and query timeout",
   testLogin: "Test login",
   testExpand: "Expand",
   testCollapse: "Collapse",
@@ -438,7 +438,6 @@ export const connectionMessages = {
   switchToPasswordNote:
     "On save, the saved private key is removed and password login is used instead.",
   sshNamePlaceholder: "e.g. App server",
-  sudoWidenNote: " The sudo service operations already configured take effect with it.",
   importTitle: "Quick fill",
   importPaste: "Paste ssh command",
   importPlaceholder: "Paste an ssh command, e.g. ssh -p 2222 deploy@10.0.1.30",
@@ -454,8 +453,8 @@ export const connectionMessages = {
   sudoModeHint: {
     readonly:
       "AI can put sudo before view commands to read logs, configuration and service status as root. Files such as account passwords, sudo rules and private keys are excluded.",
-    allowlist:
-      "Commands on the list can be run with sudo. To let AI restart a service, add a line to the list, such as systemctl restart nginx.",
+    extra:
+      "View commands and the extra commands above can be run with sudo.",
     unrestricted:
       "AI can run any command with sudo, which amounts to having root on this server.",
   },
@@ -467,34 +466,18 @@ export const connectionMessages = {
     'No sudo password entered yet ("sudo password" under "Login" above): sudo works only if the server gives this account passwordless sudo.',
   sudoPasswordNoteKey:
     "The gateway uses the sudo password entered above to authenticate: the password is given only to sudo's authentication step, and the command that runs afterwards cannot read it.",
-  sudoLegacy: (count: number) =>
-    `This connection still uses the old sudo service grants (${plural(count, "service")}), which remain in effect. Turn on the switch above to move to the new way.`,
-  sudoLegacyConverted:
-    "The old service grants have been converted into matching lines in the command list. They take effect on save.",
-  sudoLegacyDropped:
-    "The old service grants are no longer needed: in the new way, the permission mode decides which commands sudo can run. Takes effect on save.",
   sudoRootConfirmTitle: "Allow AI to run any command as root?",
   sudoRootConfirmBody: (name: string) =>
-    `Connection "${name}" is in unrestricted mode. With sudo on, AI can run any command as root, including changing the system and reading every file. Make sure you open this only to an AI you trust.`,
+    `Connection "${name}" does not restrict commands. With sudo on, AI can run any command as root, including changing the system and reading every file. Make sure you open this only to an AI you trust.`,
   summaryPrefix: "AI can: ",
   summaryMode: {
     readonly: "run view commands",
-    allowlist: (count: number) =>
-      count
-        ? `run the ${plural(count, "command")} on the list`
-        : "(the list is empty, so every command is denied)",
+    extra: (count: number) =>
+      `run view commands, plus ${plural(count, "listed command")}`,
     unrestricted: "run any command",
   },
   summarySudo: ", and run them with sudo as root",
-  summaryPaths: (count: number) =>
-    `; access only ${plural(count, "allowed directory", "allowed directories")}`,
   summaryDenied: (count: number) => `; ${plural(count, "path")} denied`,
-  configPathMissing: "A row in the allowed directories has no path. Fill it in or remove it.",
-  configPathRoot:
-    "An allowed directory cannot be the root directory /. Remove this row if no restriction is needed.",
-  configPathDuplicate: (path: string) => `Allowed directory "${path}" is entered more than once.`,
-  configPathBad: (path: string) =>
-    `Allowed directory "${path}" must be an absolute path starting with /.`,
   removeRow: "Remove",
   sudoBadge: " · sudo",
   rulesTitle: "Table and column restrictions",
@@ -521,27 +504,10 @@ export const connectionMessages = {
     `Table name "${name}" is not valid: write the table name only, without database name, quotes or spaces.`,
   rulesBadColumn: (line: string) =>
     `"${line}" is not valid: write it as table.column, without database name, quotes or spaces.`,
-  // “辅助检测”：只查命令里写明的路径，可以被绕过，所以叫 best-effort check
-  configPathsTitle: "Allowed directories (best-effort check)",
-  configPathName: (n: number) => `Allowed directory ${n}`,
-  configPathPlaceholder: "Absolute path, e.g. /etc/nginx",
-  configAccessLabel: (n: number) => `Permission of directory ${n}`,
-  configAccess: { read: "View only", read_write: "Can modify" },
-  configPathRemove: (n: number) => `Remove directory ${n}`,
-  configPathAdd: "Add directory",
-  configPathInvalid: "Enter an absolute path starting with /.",
-  configPathsOff: "Not set; paths are not restricted.",
-  configPathsActive:
-    'Absolute paths that appear in a command must be inside these directories (a program name with a path, such as /usr/bin/grep, counts too); "View only" directories allow view commands only.',
-  configPathsHint:
-    "Like denied paths, this checks only the paths written out in the command. Scripts, symlinks or relative paths may get around it; it is no substitute for the permissions of the remote account.",
   connectionOptions: "Connection options",
   jumpLabel: "Via jump host",
   direct: "Direct",
-  sshAllowlistShort: "Custom allowlist",
   sshUnrestrictedShort: "Unrestricted",
-  sshAllowlistHint:
-    "Only commands on the list are allowed. This may include writes or network operations and does not mean read-only. Listed commands can be chained with pipes, ; and &&; text inside quotes is passed to the command as is, and outside quotes redirection and command substitution are forbidden. If the list has programs that can run other commands, such as find or awk, AI can run other commands through them.",
   permissionTitle: "AI access",
   advanced: "More options",
   advancedHintNoJump: "Query timeout",
@@ -553,7 +519,7 @@ export const connectionMessages = {
   missingJump: "The original jump host is not available. Choose another, or clear it to connect directly.",
   deniedPathsLabel: "Denied paths (best-effort check)",
   deniedPathsHint:
-    "One absolute path per line; checks explicit paths and their subdirectories. Once on, commands that cannot be parsed, such as those with unclosed quotes, are denied even in unrestricted mode. Scripts, symlinks, relative paths or encoding may get around it; it is no substitute for the permissions of the remote account and system isolation.",
+    "One absolute path per line; checks explicit paths and their subdirectories. Once on, commands that cannot be parsed, such as those with unclosed quotes, are denied even when commands are unrestricted. Scripts, symlinks, relative paths or encoding may get around it; it is no substitute for the permissions of the remote account and system isolation.",
   jumpHint: "The target address should be reachable from the jump host; leave unselected to connect directly.",
   count: (visible: number, total: number) => `Showing ${visible} of ${plural(total, "connection")}`,
   viaJump: (address: string, jump: string) => `${address} (via ${jump})`,

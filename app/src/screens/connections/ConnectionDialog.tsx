@@ -57,7 +57,7 @@ export function ConnectionDialog(props: { model: ConnectionsModel }) {
     dialogOpen,
     form,
     currentType,
-    syncPolicy,
+    syncAccess,
     editing,
     busy,
     testResult,
@@ -70,7 +70,7 @@ export function ConnectionDialog(props: { model: ConnectionsModel }) {
     closeDialog,
     fieldError,
     isSsh,
-    setSshPolicy,
+    makeSshReadonly,
     save,
     testDraft,
   } = props.model;
@@ -159,7 +159,7 @@ export function ConnectionDialog(props: { model: ConnectionsModel }) {
                 set("via", null);
                 // HTTP 接口默认走 HTTPS：鉴权头在明文 HTTP 上谁都能看见，要用明文得自己关掉
                 set("tls", v === HTTP_API);
-                syncPolicy();
+                syncAccess();
               }
             }}
             placeholder={m.typePlaceholder}
@@ -211,7 +211,7 @@ export function ConnectionDialog(props: { model: ConnectionsModel }) {
               );
               if (isGuardedEnvironment(v as Environment | null)) {
                 set("readonly", true);
-                if (isSsh()) setSshPolicy("readonly");
+                if (isSsh()) makeSshReadonly();
                 toast(w.guardedReadonly(environmentTitle(v as Environment)));
               }
             }}

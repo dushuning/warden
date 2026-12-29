@@ -29,18 +29,10 @@ export const uiMessages = {
   // 令牌最终权限摘要
   accessReadonly: "只读",
   accessWritable: "读写",
-  accessSshView: "默认查看命令",
-  accessSshAllowlist: "自定义命令名单",
-  accessSshNarrowed: "自定义名单 ∩ 默认查看命令",
-  accessNarrowedNote: "（名单里的命令还须满足默认查看模式的参数规则）",
+  accessSshExtra: (count: number) => `只读，外加 ${count} 条命令`,
   accessSudoRoot: "；可加 sudo 以 root 身份执行",
-  accessSudo: (count: number) => `；另可用 sudo 管理 ${count} 个服务`,
-  accessSudoView: (count: number) => `；另可用 sudo 查看 ${count} 个服务的状态`,
-  accessPaths: (count: number) => `；路径限于 ${count} 个目录`,
   accessDenied: (tables: number, columns: number) =>
     `；${[tables ? `${tables} 张表` : "", columns ? `${columns} 列` : ""].filter(Boolean).join("、")}不可读`,
-  accessSshNone: "自定义名单为空，普通命令全部拒绝",
-  accessNoCommands: "（没有一条能用，请调整名单或取消收紧）",
   accessSshUnrestricted: "不限制",
   productionSuffix: "（生产）",
   stagingSuffix: "（准生产）",
@@ -127,7 +119,7 @@ export const uiMessages = {
   allConnections: "全部连接（含未来新增）",
   allConnectionsShort: "全部连接 · 含未来新增",
   scopeSummary: (count: number, writable: number) =>
-    `已授权 ${count} 个连接 · 其中 ${writable} 个可写或允许自定义命令`,
+    `已授权 ${count} 个连接 · 其中 ${writable} 个可写或允许额外命令`,
   selectScope: "请至少选择一个连接",
   tokenNameRequired: "请填写令牌名称",
   dataHint:
@@ -294,12 +286,12 @@ testShort: "测试",
   permissionUpdated: "连接权限已更新",
   permissionWidenTitle: "放宽连接权限？",
   permissionChangeTitle: "确认命令权限变更",
+  permissionExtraTitle: "修改额外允许的命令",
+  permissionExtraHint:
+    "一行一条，在查看命令之外额外放行；留空保存就是只读。保存前会确认权限变化。",
   permissionWidenBody: (name: string, mode: string) =>
     `将「${name}」改为「${mode}」。使用此连接且跟随连接权限的令牌会同步生效；单独收紧为只读的令牌仍保持只读。`,
   permissionConfirm: "确认修改",
-  permissionAllowlistTitle: "修改允许命令",
-  permissionAllowlistHint:
-    "一行一条；名单可能包含写入命令。保存前会确认权限变化。",
   permissionSaving: "正在保存权限…",
 
   // 说明、环境也在搜索范围里；占位文字只写最常用的三样，再长在窄窗口里放不下
@@ -377,25 +369,37 @@ testShort: "测试",
   usernameRequired: "请填写用户名",
   portInvalid: "端口须为 1–65535 的整数，留空使用默认端口",
   validationFailed: "请检查标红的字段后重试",
-  sshCommandsPlaceholder: "每行一个允许的命令",
-  sshListHint:
-    "一行一条，按命令词前缀匹配，可带子命令；自定义名单留空则全部拒绝。注意名单只看前缀、不检查参数：写了 git branch 就也放行 git branch -D。curl、wget、apt 可能写文件或执行程序，请使用低权限远程账号；名单不是系统沙箱。",
   sshUnrestrictedHint:
     "可执行修改文件、安装软件等操作，请仅向可信 AI 开放，并使用低权限远程账号。",
-  sshReadonly: "仅查看",
-  sshAllowlist: "自定义命令",
   sshUnrestricted: "不限制",
-  sshReadonlyHint:
-    "只放行下面的查看命令，可以用管道、;、&& 串联（每一段都须是查看命令）。引号里的内容原样交给命令，可以写正则；引号外不允许重定向和子命令。会改系统的参数（如 git branch -D、journalctl --vacuum）也会拒绝。",
-  sshDefaultSummary: (count: number) =>
-    `允许 ${count} 条预设查看命令，并限制参数用法。`,
-  sshMode: "权限模式",
-  sshCustomSummary: "仅允许名单中的命令，可能包含写入操作；留空则全部拒绝。",
+  sshUnrestrictedRow: "不限制命令",
+  sshViewSummary: (count: number) =>
+    `预设的 ${count} 条查看命令始终可用，并限制参数用法。`,
+  sshExtraLabel: "额外允许的命令",
+  sshExtraPlaceholder: "一行一条，如 systemctl restart nginx；留空就是只读",
+  sshExtraHint:
+    "在查看命令之外再放行这些命令。按开头匹配、不检查参数：写了 git branch 就也放行 git branch -D。它们可能改动服务器，只写确实需要的。",
+  sshExtraShort: (count: number) => `只读 + ${count} 条命令`,
+  sshExtraMenu: "额外允许的命令…",
+  sshRulesText:
+    "可以用管道、;、&& 串联，每一段都须是查看命令或上面列出的命令。引号里的内容原样交给命令，可以写正则；引号外不允许重定向和子命令。查看命令里会改系统的参数（如 git branch -D、journalctl --vacuum）会被拒绝。列出的命令若是 find、awk、curl 这类能执行其他命令或写文件的程序，AI 也就能通过它们做别的事；这些检查不是系统沙箱，请使用低权限的远程账号。",
+  // 升级到“查看命令 + 额外命令”时被停用的内容，在连接表单里提示一次
+  retiredTitle: "这条连接的权限在升级时调整过",
+  retiredCommands: (count: number) =>
+    `原来的自定义命令名单（${count} 条）不再生效，连接已改为只读。需要的话可以把它们填进下面的“额外允许的命令”。`,
+  retiredEmptyList:
+    "原来的自定义命令名单是空的（全部拒绝）。连接已改为只读，并且停用了，确认后请在列表里重新启用。",
+  retiredSudoServices: (count: number) =>
+    `原来的 sudo 服务授权（${count} 个服务）不再生效。需要的话，把对应的命令（如 systemctl restart nginx）写进“额外允许的命令”，并打开下面的 sudo。`,
+  retiredConfigPaths: (count: number) =>
+    `“允许访问的目录”功能已取消，原来的 ${count} 个目录不再限制这条连接，所以它被停用了。确认后请在列表里重新启用；要挡住的位置可以写进“更多选项”里的禁止路径。`,
+  retiredRestore: "把原名单填入额外命令",
+  retiredDismiss: "知道了",
+  retiredTag: "权限已调整",
   sshViewCommands: "查看命令…",
   sshHideCommands: "收起命令",
-  sshFromDefaults: "恢复默认命令",
   sshRules: "规则说明",
-  sshAdvancedHint: "路径限制与查询超时",
+  sshAdvancedHint: "禁止路径与查询超时",
   testLogin: "测试登录",
   testExpand: "展开",
   testCollapse: "收起",
@@ -418,7 +422,6 @@ testShort: "测试",
   switchToPasswordNote:
     "保存后会移除已保存的私钥，改用密码登录。",
   sshNamePlaceholder: "如 应用服务器",
-  sudoWidenNote: " 已配置的 sudo 服务操作也会随之生效。",
   importTitle: "快速填写",
   importPaste: "粘贴 ssh 命令",
   importPlaceholder: "粘贴 ssh 命令，如 ssh -p 2222 deploy@10.0.1.30",
@@ -434,8 +437,8 @@ testShort: "测试",
   sudoModeHint: {
     readonly:
       "AI 可以在查看命令前加 sudo，以 root 身份读取日志、配置和服务状态。账号密码、sudo 规则和私钥这类文件除外。",
-    allowlist:
-      "名单里的命令可以加 sudo 执行。想让 AI 重启服务，就在名单里写一行，如 systemctl restart nginx。",
+    extra:
+      "查看命令和上面额外允许的命令都可以加 sudo 执行。",
     unrestricted: "AI 可以用 sudo 执行任何命令，等于拥有这台服务器的 root 权限。",
   },
   sudoPasswordNote:
@@ -447,29 +450,17 @@ testShort: "测试",
     "还没有填写 sudo 密码（上面「登录」里的「sudo 密码」）：只有服务器给这个账号配置了免密 sudo 时才能用。",
   sudoPasswordNoteKey:
     "网关用上面填写的 sudo 密码完成验证：密码只交给 sudo 的验证步骤，后面执行的命令读不到。",
-  sudoLegacy: (count: number) =>
-    `这条连接还在用旧的 sudo 服务授权（${count} 个服务），仍然有效。打开上面的开关可改用新方式。`,
-  sudoLegacyConverted:
-    "已把原来的服务授权转换成命令名单里的对应行，保存后生效。",
-  sudoLegacyDropped:
-    "原来的服务授权不再需要：新方式下 sudo 能执行的命令由权限模式决定。保存后生效。",
   sudoRootConfirmTitle: "允许 AI 以 root 身份执行任何命令？",
   sudoRootConfirmBody: (name: string) =>
-    `连接「${name}」是不限制模式，打开 sudo 后 AI 可以用 root 权限执行任何命令，包括修改系统和读取所有文件。请确认只向可信的 AI 开放。`,
+    `连接「${name}」不限制命令，打开 sudo 后 AI 可以用 root 权限执行任何命令，包括修改系统和读取所有文件。请确认只向可信的 AI 开放。`,
   summaryPrefix: "AI 可以：",
   summaryMode: {
     readonly: "执行查看类命令",
-    allowlist: (count: number) =>
-      count ? `执行名单里的 ${count} 条命令` : "（名单为空，任何命令都会被拒绝）",
+    extra: (count: number) => `执行查看类命令，外加 ${count} 条指定的命令`,
     unrestricted: "执行任何命令",
   },
   summarySudo: "，并可加 sudo 以 root 身份执行",
-  summaryPaths: (count: number) => `；只能访问 ${count} 个允许的目录`,
   summaryDenied: (count: number) => `；${count} 个路径被禁止`,
-  configPathMissing: "允许访问的目录里有一行没有填写路径，请填写或移除。",
-  configPathRoot: "允许访问的目录不能是根目录 /；不需要限制时请移除这一行。",
-  configPathDuplicate: (path: string) => `允许访问的目录「${path}」重复填写。`,
-  configPathBad: (path: string) => `允许访问的目录「${path}」须为以 / 开头的绝对路径。`,
   removeRow: "移除",
   sudoBadge: " · sudo",
   rulesTitle: "表和列限制",
@@ -492,26 +483,10 @@ testShort: "测试",
     `表名「${name}」无效：只写表名本身，不带库名、引号或空格。`,
   rulesBadColumn: (line: string) =>
     `「${line}」无效：请写成 表名.列名，不带库名、引号或空格。`,
-  configPathsTitle: "允许访问的目录（辅助检测）",
-  configPathName: (n: number) => `第 ${n} 个允许目录`,
-  configPathPlaceholder: "绝对路径，如 /etc/nginx",
-  configAccessLabel: (n: number) => `第 ${n} 个目录的权限`,
-  configAccess: { read: "仅查看", read_write: "可修改" },
-  configPathRemove: (n: number) => `移除第 ${n} 个目录`,
-  configPathAdd: "添加目录",
-  configPathInvalid: "请填写以 / 开头的绝对路径。",
-  configPathsOff: "未设置，不限制路径。",
-  configPathsActive:
-    "命令里出现的绝对路径必须位于这些目录内（/usr/bin/grep 这类带路径的程序名也算）；「仅查看」目录只放行查看类命令。",
-  configPathsHint:
-    "与禁止路径一样只检测命令里写明的路径，脚本、软链接或相对路径可能绕过，不能替代远端账号权限。",
   connectionOptions: "连接选项",
   jumpLabel: "通过跳板机",
   direct: "直连",
-  sshAllowlistShort: "自定义命令名单",
   sshUnrestrictedShort: "不限制",
-  sshAllowlistHint:
-    "只允许名单中的命令；这可能包含写入或联网操作，不代表只读。可以用管道、;、&& 串联名单中的命令；引号里的内容原样交给命令，引号外禁止重定向及子命令。名单里若有 find、awk 这类能执行其他命令的程序，AI 也就能通过它们执行别的命令。",
   permissionTitle: "AI 访问权限",
   advanced: "更多选项",
   advancedHintNoJump: "查询超时",
@@ -523,7 +498,7 @@ testShort: "测试",
   missingJump: "原跳板机不可用，请重新选择或清除后使用直连。",
   deniedPathsLabel: "禁止路径（辅助检测）",
   deniedPathsHint:
-    "每行一个绝对路径，检测显式路径及子目录。启用后，即使不限制模式也会拒绝引号未闭合等无法解析的命令。脚本、软链接、相对路径或编码可能绕过，不能替代远端账号权限与系统隔离。",
+    "每行一个绝对路径，检测显式路径及子目录。启用后，即使不限制命令也会拒绝引号未闭合等无法解析的命令。脚本、软链接、相对路径或编码可能绕过，不能替代远端账号权限与系统隔离。",
   jumpHint: "目标地址应能从跳板机访问；不选则直接连接。",
   count: (visible: number, total: number) =>
     `显示 ${visible} / ${total} 个连接`,

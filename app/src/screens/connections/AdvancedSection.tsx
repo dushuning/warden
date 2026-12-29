@@ -1,5 +1,4 @@
-// 连接弹窗的“更多选项”：超时、TLS、禁止路径、允许访问的目录等。
-import { ConfigPathsEditor } from "../../ui/SshCapabilities";
+// 连接弹窗的“更多选项”：超时、禁止路径、HTTP 接口允许的路径等。
 import { Text, View } from "../../ui/View";
 import { connectionMessages as m } from "../../lib/messages";
 import { Disclosure } from "../../ui/Disclosure";
@@ -12,13 +11,10 @@ import { Slot } from "../../ui/View";
 export function AdvancedSection(props: { model: ConnectionsModel }) {
   const {
     advanced,
-    attempted,
     form,
     deniedPathsDraft,
     httpPathsDraft,
     isHttpApi,
-    capabilitySeed,
-    pathsProblem,
     pending,
     set,
     canJump,
@@ -91,19 +87,6 @@ export function AdvancedSection(props: { model: ConnectionsModel }) {
                             }}
                           />
                         </Field>
-                        <FormSection
-                          title={m.configPathsTitle}
-                          footer={m.configPathsHint}
-                        >
-                          <ConfigPathsEditor
-                            seed={capabilitySeed()}
-                            value={form().configPaths}
-                            disabled={pending()}
-                            onChange={(value) => set("configPaths", value)}
-                            showProblem={attempted()}
-                            onProblem={(problem) => pathsProblem.set(problem)}
-                          />
-                        </FormSection>
                       </View>
                     ) : null
                   }

@@ -34,7 +34,7 @@ import {
 } from "./connections/shared";
 import { createConnectionsModel } from "./connections/model";
 import { ConnectionDialog } from "./connections/ConnectionDialog";
-import { AllowlistDialog } from "./connections/AllowlistDialog";
+import { ExtraCommandsDialog } from "./connections/ExtraCommandsDialog";
 import { MoveConfirmDialog, RevealDialog } from "./connections/RevealDialog";
 import { SudoersDialog } from "./connections/SudoersDialog";
 
@@ -63,7 +63,7 @@ export function Connections() {
   });
   const {
     permissionBusy,
-    allowlistTarget,
+    extraTarget,
     permissionError,
     permissionMenu,
     query,
@@ -171,6 +171,8 @@ export function Connections() {
             {c.name}
           </Text>
           {c.disabled ? <Tag>{m.disabledTag}</Tag> : null}
+          {/* 升级时改过权限、还没被人看过的连接：打开编辑就能看到改了什么 */}
+          {c.sshRetired ? <Tag tone="warning">{m.retiredTag}</Tag> : null}
           {c.environment ? (
             <Tag tone={isGuardedEnvironment(c.environment) ? "warning" : "neutral"}>
               {ui.environmentItems.find((item) => item.value === c.environment)
@@ -353,7 +355,7 @@ export function Connections() {
         ) : null;
       }}
       {() =>
-        permissionError() && !allowlistTarget() ? (
+        permissionError() && !extraTarget() ? (
           <Text class={`text-xs ${DANGER_TEXT}`}>{permissionError()}</Text>
         ) : null
       }
@@ -481,7 +483,7 @@ export function Connections() {
         );
       }}
       <ConnectionDialog model={model} />
-      <AllowlistDialog model={model} />
+      <ExtraCommandsDialog model={model} />
       <RevealDialog model={model} />
       <MoveConfirmDialog model={model} />
       <SudoersDialog model={model} />

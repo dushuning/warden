@@ -1,12 +1,12 @@
-// 连接弹窗的“AI 访问权限”分区：只读或权限模式、sudo、写入确认与环境标记。
+// 连接弹窗的“AI 访问权限”分区。数据库是一个“只读”开关；SSH 是两个问题：
+// 可以用哪些命令（查看命令之上额外放行的几条，或不限制），以及能不能用 sudo。之后是写入确认。
 import { Switch } from "../../ui/Switch";
 import { Text, View } from "../../ui/View";
-import { type ConnectionInput } from "../../lib/api";
 import { connectionMessages as m, uiMessages as ui } from "../../lib/messages";
 import { Button } from "../../ui/Button";
 import { Disclosure } from "../../ui/Disclosure";
 import { FormRow, FormSection } from "../../ui/Form";
-import { Input } from "../../ui/Input";
+import { Field, Input } from "../../ui/Input";
 import { Select } from "../../ui/Select";
 import { DANGER_TEXT, SWITCH_THUMB_CLASS, SWITCH_TRACK_CLASS, WARNING_TEXT } from "../../ui/theme";
 import { type ConnectionsModel } from "./model";
@@ -19,8 +19,7 @@ export function AccessSection(props: { model: ConnectionsModel }) {
     showRules,
     form,
     currentType,
-    sudoNotice,
-    currentPolicy,
+    unrestricted,
     pending,
     set,
     canJump,
@@ -29,15 +28,16 @@ export function AccessSection(props: { model: ConnectionsModel }) {
     chooseJump,
     jumpItems,
     defaultCommands,
-    allowlistIsDefault,
-    commandDraft,
-    allowlistText,
-    setAllowlist,
-    setSshPolicy,
+    extraText,
+    setExtra,
+    setUnrestricted,
+    retired,
+    restoreRetiredCommands,
+    dismissRetired,
     sshKeyLogin,
     sudoHasPassword,
     permissionSummary,
-    adoptSudo,
+    setSudo,
     approvalEverywhere,
   } = props.model;
   return (
@@ -46,119 +46,140 @@ export function AccessSection(props: { model: ConnectionsModel }) {
       of={() =>
         isSsh() ? (
           <FormSection title={m.permissionTitle}>
-            <FormRow label={m.sshMode}>
-              <Select
-                plain
-                required
-                disabled={pending()}
-                widthClass="flex-1"
-                placeholder={m.sshMode}
-                items={[
-                  { value: "readonly", title: m.sshReadonly },
-                  { value: "allowlist", title: m.sshAllowlist },
-                  { value: "unrestricted", title: m.sshUnrestricted },
-                ]}
-                value={currentPolicy()}
-                onChange={(v) =>
-                  setSshPolicy(v as ConnectionInput["sshPolicy"])
-                }
-              />
-            </FormRow>
+            {/* 升级时改过权限的连接：先说清楚改了什么，再让人往下看现在的设置 */}
+            {() => {
+              const old = retired();
+              if (!old) return null;
+              return (
+                <FormRow stacked>
+                  <View class="gap-1.5 py-1">
+                    <Text class={`text-[13px] font-medium leading-5 ${WARNING_TEXT}`}>
+                      {m.retiredTitle}
+                    </Text>
+                    {old.commands ? (
+                      <Text class="text-xs leading-5 text-muted-foreground">
+                        {old.commands.length
+                          ? m.retiredCommands(old.commands.length)
+                          : m.retiredEmptyList}
+                      </Text>
+                    ) : null}
+                    {old.sudoServices?.length ? (
+                      <Text class="text-xs leading-5 text-muted-foreground">
+                        {m.retiredSudoServices(old.sudoServices.length)}
+                      </Text>
+                    ) : null}
+                    {old.configPaths?.length ? (
+                      <Text class="text-xs leading-5 text-muted-foreground">
+                        {m.retiredConfigPaths(old.configPaths.length)}
+                      </Text>
+                    ) : null}
+                    <View class="flex-row items-center gap-3">
+                      {old.commands?.length ? (
+                        <Button
+                          variant="link"
+                          size="sm"
+                          disabled={pending()}
+                          onPress={restoreRetiredCommands}
+                        >
+                          {m.retiredRestore}
+                        </Button>
+                      ) : null}
+                      <Button variant="link" size="sm" disabled={pending()} onPress={dismissRetired}>
+                        {m.retiredDismiss}
+                      </Button>
+                    </View>
+                  </View>
+                </FormRow>
+              );
+            }}
             <FormRow stacked>
               {/* 一句话说清这条连接最终给了 AI 什么，不用靠读几段说明去推断 */}
               <Text class="py-1 text-[13px] font-medium leading-5 text-foreground">
                 {permissionSummary()}
               </Text>
             </FormRow>
-            <FormRow stacked>
-              <View class="gap-3 py-1">
-                <View class="flex-row items-center gap-3">
-                  <Text
-                    class={`flex-1 text-xs leading-5 ${currentPolicy() === "unrestricted" ? DANGER_TEXT : "text-muted-foreground"}`}
-                  >
-                    {currentPolicy() === "readonly"
-                      ? m.sshDefaultSummary(defaultCommands().length)
-                      : currentPolicy() === "allowlist"
-                        ? m.sshCustomSummary
-                        : m.sshUnrestrictedHint}
-                  </Text>
-                  {() =>
-                    currentPolicy() === "readonly" ? (
+            {/* 第一个问题：可以用哪些命令。查看命令是固定的基础，下面只填额外要放行的。 */}
+            {() =>
+              unrestricted() ? null : (
+                <FormRow stacked>
+                  <View class="gap-3 py-1">
+                    <View class="flex-row items-center gap-3">
+                      <Text class="flex-1 text-xs leading-5 text-muted-foreground">
+                        {m.sshViewSummary(defaultCommands().length)}
+                      </Text>
                       <Button
                         variant="link"
                         size="sm"
                         onPress={() => showDefaults.update((v) => !v)}
                       >
-                        {showDefaults()
-                          ? m.sshHideCommands
-                          : m.sshViewCommands}
+                        {showDefaults() ? m.sshHideCommands : m.sshViewCommands}
                       </Button>
-                    ) : null
-                  }
+                    </View>
+                    {() =>
+                      showDefaults() ? (
+                        <Text
+                          class="font-mono text-xs leading-5 text-muted-foreground"
+                          style={{ userSelect: "text" }}
+                        >
+                          {defaultCommands()
+                            .map((c) => c.replace(/ /g, "\u00a0"))
+                            .join("   ")}
+                        </Text>
+                      ) : null
+                    }
+                    <Field label={m.sshExtraLabel} hint={m.sshExtraHint}>
+                      <Input
+                        label={m.sshExtraLabel}
+                        disabled={pending()}
+                        placeholder={m.sshExtraPlaceholder}
+                        value={extraText()}
+                        onChange={setExtra}
+                        multiline
+                        class="h-24 font-mono text-xs"
+                      />
+                    </Field>
+                    <Disclosure
+                      title={m.sshRules}
+                      open={showRules()}
+                      onToggle={() => showRules.update((v) => !v)}
+                    />
+                    {() =>
+                      showRules() ? (
+                        <Text class="text-xs leading-5 text-muted-foreground">
+                          {m.sshRulesText}
+                        </Text>
+                      ) : null
+                    }
+                  </View>
+                </FormRow>
+              )
+            }
+            <FormRow stacked>
+              <View class="gap-1.5 py-1">
+                <View class="min-h-[28px] flex-row items-center justify-between gap-3">
+                  <Text class="flex-1 text-[13px] text-foreground">
+                    {m.sshUnrestrictedRow}
+                  </Text>
+                  <Switch
+                    accessibilityLabel={m.sshUnrestrictedRow}
+                    disabled={pending()}
+                    checked={unrestricted()}
+                    onChange={({ checked }) => setUnrestricted(checked)}
+                    class={SWITCH_TRACK_CLASS}
+                    thumbClass={SWITCH_THUMB_CLASS}
+                  />
                 </View>
                 {() =>
-                  currentPolicy() === "readonly" && showDefaults() ? (
-                    <Text
-                      class="font-mono text-xs leading-5 text-muted-foreground"
-                      style={{ userSelect: "text" }}
-                    >
-                      {defaultCommands()
-                        .map((c) => c.replace(/ /g, "\u00a0"))
-                        .join("   ")}
+                  unrestricted() ? (
+                    <Text class={`text-xs leading-5 ${DANGER_TEXT}`}>
+                      {m.sshUnrestrictedHint}
                     </Text>
-                  ) : null
-                }
-                {() =>
-                  currentPolicy() === "allowlist" ? (
-                    <View class="gap-2">
-                      <View class="flex-row justify-end">
-                        <Button
-                          variant="link"
-                          size="sm"
-                          disabled={pending() || allowlistIsDefault()}
-                          onPress={() => {
-                            commandDraft.set(null);
-                            set("commandAllowlist", defaultCommands());
-                          }}
-                        >
-                          {m.sshFromDefaults}
-                        </Button>
-                      </View>
-                      <Input
-                        label={m.sshAllowlistShort}
-                        disabled={pending()}
-                        placeholder={m.sshCommandsPlaceholder}
-                        value={allowlistText()}
-                        onChange={setAllowlist}
-                        multiline
-                        class="h-40 font-mono text-xs"
-                      />
-                    </View>
-                  ) : null
-                }
-                {() =>
-                  currentPolicy() !== "unrestricted" ? (
-                    <>
-                      <Disclosure
-                        title={m.sshRules}
-                        open={showRules()}
-                        onToggle={() => showRules.update((v) => !v)}
-                      />
-                      {() =>
-                        showRules() ? (
-                          <Text class="text-xs leading-5 text-muted-foreground">
-                            {currentPolicy() === "readonly"
-                              ? m.sshReadonlyHint
-                              : m.sshAllowlistHint + " " + m.sshListHint}
-                          </Text>
-                        ) : null
-                      }
-                    </>
                   ) : null
                 }
               </View>
             </FormRow>
-<FormRow stacked>
+            {/* 第二个问题：以谁的身份运行。它不改变上面能用哪些命令。 */}
+            <FormRow stacked>
               <View class="gap-1.5 py-1">
                 <View class="min-h-[28px] flex-row items-center justify-between gap-3">
                   <Text class="flex-1 text-[13px] text-foreground">
@@ -168,7 +189,7 @@ export function AccessSection(props: { model: ConnectionsModel }) {
                     accessibilityLabel={m.sudoSwitch}
                     disabled={pending()}
                     checked={!!form().allowSudo}
-                    onChange={({ checked }) => adoptSudo(checked)}
+                    onChange={({ checked }) => setSudo(checked)}
                     class={SWITCH_TRACK_CLASS}
                     thumbClass={SWITCH_THUMB_CLASS}
                   />
@@ -177,9 +198,13 @@ export function AccessSection(props: { model: ConnectionsModel }) {
                   form().allowSudo ? (
                     <>
                       <Text
-                        class={`text-xs leading-5 ${currentPolicy() === "unrestricted" ? DANGER_TEXT : "text-muted-foreground"}`}
+                        class={`text-xs leading-5 ${unrestricted() ? DANGER_TEXT : "text-muted-foreground"}`}
                       >
-                        {m.sudoModeHint[currentPolicy()]}
+                        {unrestricted()
+                          ? m.sudoModeHint.unrestricted
+                          : form().extraCommands?.length
+                            ? m.sudoModeHint.extra
+                            : m.sudoModeHint.readonly}
                       </Text>
                       <Text
                         class={`text-xs leading-5 ${sudoHasPassword() ? "text-muted-foreground" : WARNING_TEXT}`}
@@ -193,20 +218,6 @@ export function AccessSection(props: { model: ConnectionsModel }) {
                             : m.sudoNoPassword}
                       </Text>
                     </>
-                  ) : null
-                }
-                {() =>
-                  sudoNotice() ? (
-                    <Text class="text-xs leading-5 text-muted-foreground">
-                      {sudoNotice()}
-                    </Text>
-                  ) : null
-                }
-                {() =>
-                  !form().allowSudo && form().sudoServices?.length ? (
-                    <Text class="text-xs leading-5 text-muted-foreground">
-                      {m.sudoLegacy(form().sudoServices!.length)}
-                    </Text>
                   ) : null
                 }
               </View>

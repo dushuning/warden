@@ -36,7 +36,6 @@ const connection = (id: string, name: string): Connection => ({
   port: 22,
   username: "ops",
   readonly: true,
-  sshPolicy: "readonly",
   hasPassword: true,
   hasPrivateKey: false,
   hasPassphrase: false,

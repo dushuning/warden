@@ -83,11 +83,11 @@ test("编辑授权范围的关闭保护与保存后的列表范围一致", async
       : null,
   );
   await app.press("text:取消");
-  await app.waitFor("text:已授权 0 个连接 · 其中 0 个可写或允许自定义命令");
+  await app.waitFor("text:已授权 0 个连接 · 其中 0 个可写或允许额外命令");
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("text:修改「Test AI」的范围"));
   await app.press("label:编辑 Test AI");
-  await app.waitFor("text:已授权 2 个连接 · 其中 1 个可写或允许自定义命令");
+  await app.waitFor("text:已授权 2 个连接 · 其中 1 个可写或允许额外命令");
   await app.press("label:全部连接（含未来新增）");
   await app.press("label:Fixture DB");
   await app.press("text:保存");
@@ -106,14 +106,14 @@ test("编辑范围时列出每条连接的实际权限，全部连接提示含�
   await app.waitFor("text:这个令牌实际能做什么");
   // 夹具令牌是「全部连接」：摘要列出现有连接并提示未来新增也包含
   await app.waitFor("text:Fixture DB：只读");
-  await app.waitFor("text:Ops：自定义命令名单");
+  await app.waitFor("text:Ops：只读，外加 1 条命令");
   await app.waitFor("text:以后新增的连接也会自动包含，按各自连接的权限。");
-  // 收紧为只读后，网关要求同时通过原名单和默认查看规则：名单只有 curl，交集为空
+  // 收紧为只读后只剩查看命令：额外放行的 curl 不再可用，摘要直接说“只读”
   await app.press("label:访问权限 Ops");
   await app.press("text:仅只读");
-  await app.waitFor(
-    "text:Ops：自定义名单 ∩ 默认查看命令（没有一条能用，请调整名单或取消收紧）",
-  );
+  await app.waitFor("text:Ops：只读");
+  if (app.texts().some((t) => t.includes("外加 1 条命令")))
+    throw new Error("收紧为只读后不该还显示额外命令");
   await app.press("label:全部连接（含未来新增）");
   await app.waitFor("text:没有可访问的连接。");
   if (app.texts().some((t) => t.includes("以后新增的连接也会自动包含")))

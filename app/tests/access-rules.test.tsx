@@ -82,9 +82,9 @@ test("规则文本按行解析：去重不分大小写，同一张表的列合�
 });
 
 test("令牌页的权限摘要注明有多少表和列不可读", () => {
-  const text = accessLineText(accessLines({ connections: null }, [ruled], [])[0]);
+  const text = accessLineText(accessLines({ connections: null }, [ruled])[0]);
   expect(text).toContain("1 张表、2 列不可读");
-  expect(accessLineText(accessLines({ connections: null }, [db], [])[0])).not.toContain("不可读");
+  expect(accessLineText(accessLines({ connections: null }, [db])[0])).not.toContain("不可读");
 });
 
 test("默认收起；填写时输入框不被重建，保存为结构化的名单", async () => {
@@ -134,7 +134,7 @@ test("可写连接上提醒限制只能起辅助作用；生产可写连接改�
 });
 
 test("SSH 连接没有这一项", () => {
-  mount([{ ...db, id: "s", name: "服务器", type: "ssh", port: 22, sshPolicy: "readonly" }]);
+  mount([{ ...db, id: "s", name: "服务器", type: "ssh", port: 22 }]);
   pressLabel("编辑 服务器");
   expect(hasLabel(SECTION)).toBe(false);
 });

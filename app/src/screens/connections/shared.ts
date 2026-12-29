@@ -73,21 +73,20 @@ export const HTTP_TYPES: ConnectionType[] = [
 ];
 
 // 权限用标签表达，成功／失败颜色只用于实际测试结果。
-/** 只读用中性灰（默认、安全）；SSH 自定义名单用提醒色；读写和不限制用危险色 */
+/** 只读用中性灰（默认、安全）；SSH 只读外加几条命令用提醒色；读写和不限制用危险色 */
 export const permissionTone = (c: Connection): TagTone =>
-  c.readonly ? "neutral" : c.type === "ssh" && c.sshPolicy === "allowlist" ? "warning" : "danger";
-// sudo 授权是命令模式之外的额外放行，列表上必须看得出来，否则「仅查看」的连接其实能重启服务
+  c.readonly ? "neutral" : c.type === "ssh" && !c.sshUnrestricted ? "warning" : "danger";
+// sudo 让同样的命令以 root 身份运行，列表上要看得出来
 export const permissionLabel = (c: Connection): string =>
-  permissionModeLabel(c) +
-  (c.allowSudo || c.sudoServices?.length ? m.sudoBadge : "");
+  permissionModeLabel(c) + (c.allowSudo ? m.sudoBadge : "");
 export const permissionModeLabel = (c: Connection): string =>
   c.readonly
     ? m.readonly
     : c.type !== "ssh"
       ? m.readwrite
-      : c.sshPolicy === "allowlist"
-        ? m.sshAllowlistShort
-        : m.sshUnrestrictedShort;
+      : c.sshUnrestricted
+        ? m.sshUnrestrictedShort
+        : m.sshExtraShort(c.extraCommands?.length ?? 0);
 
 export const PORT_MIN = 1;
 export const PORT_MAX = 65535;
@@ -101,19 +100,19 @@ export type SshAuth = "password" | "key";
 export interface DraftSnapshot {
   form: ConnectionInput;
   type: ConnectionType;
-  policy: NonNullable<ConnectionInput["sshPolicy"]>;
+  unrestricted: boolean;
+  retiredAcknowledged: boolean;
   auth: SshAuth;
   clearPassword: boolean;
   editing: Connection | null;
   advanced: boolean;
-  commandDraft: string | null;
+  extraDraft: string | null;
   deniedPathsDraft: string | null;
   deniedTablesDraft: string | null;
   deniedColumnsDraft: string | null;
   showAccessRules: boolean;
   attempted: boolean;
   revealed: boolean;
-  sudoNotice: string;
   initialDraft: string;
 }
 
@@ -149,19 +148,11 @@ export const toForm = (c: Connection): ConnectionInput => ({
   basePath: c.basePath ?? "",
   authHeader: c.authHeader ?? "",
   httpPaths: c.httpPaths ?? [],
-  sudoServices: c.sudoServices ?? [],
   allowSudo: c.allowSudo ?? false,
-  configPaths: c.configPaths ?? [],
+  extraCommands: c.extraCommands ?? [],
+  sshUnrestricted: c.sshUnrestricted ?? false,
   deniedTables: c.deniedTables ?? [],
   deniedColumns: c.deniedColumns ?? [],
-  commandAllowlist: c.commandAllowlist ?? null,
-  sshPolicy:
-    c.sshPolicy ??
-    (c.readonly
-      ? c.commandAllowlist?.length
-        ? "allowlist"
-        : "readonly"
-      : "unrestricted"),
 });
 
 export const FLAT_LIST_LIMIT = 8;

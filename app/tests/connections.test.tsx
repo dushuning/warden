@@ -69,8 +69,7 @@ const sshFixture: Connection = {
   port: 22,
   username: "test",
   readonly: false,
-  sshPolicy: "allowlist",
-  commandAllowlist: ["curl", "apt list"],
+  extraCommands: ["curl", "apt list"],
   hasPassword: false,
   hasPrivateKey: false,
   hasPassphrase: false,
@@ -143,118 +142,163 @@ test("没有跳板机时仍可选择直连或就地新建，禁止路径保留�
   expect((await savedBody()).deniedPaths?.[0]).toBe("/srv/private/nested");
 });
 
-test("SSH 权限分层与可见跳板，不选择私钥不显示口令", async () => {
+test("SSH 的权限是查看命令之上再额外放行几条；不选择私钥不显示口令", async () => {
   mount([sshFixture, { ...sshFixture, id: "jump", name: "Office Jump", host: "jump.test" }]);
   pressLabel("编辑 SSH fixture");
   expect(hasLabel("私钥口令")).toBe(false);
   await waitForText("连接选项");
   expect(enabled("直连")).toBe(true);
-  chooseOption("权限模式", "仅查看");
-  await waitForText("允许 1 条预设查看命令，并限制参数用法。");
-  expect(hasLabel("自定义命令名单")).toBe(false);
+  // 查看命令是固定的基础，表单里只填额外要放行的
+  await waitForText("预设的 1 条查看命令始终可用，并限制参数用法。");
+  expect(valueOf("额外允许的命令")).toBe("curl\napt list");
   pressText("查看命令…");
   await waitForText("ls");
   pressLabel("规则说明");
-  await waitForText(/只放行下面的查看命令，可以用管道、;、&& 串联/);
-  chooseOption("权限模式", "自定义命令");
-  clearField("自定义命令名单");
-  typeInto("自定义命令名单", "git status\ncurl");
+  await waitForText(/每一段都须是查看命令或上面列出的命令/);
+  clearField("额外允许的命令");
+  typeInto("额外允许的命令", "git status\ncurl");
   pressText("保存");
   const body = await savedBody();
-  expect(body.sshPolicy).toBe("allowlist");
-  expect(body.readonly).toBeFalsy();
-  expect(body.commandAllowlist).toEqual(["git status", "curl"]);
+  expect(body.extraCommands).toEqual(["git status", "curl"]);
+  expect(body.sshUnrestricted).toBeFalsy();
+  expect(body.readonly).toBe(false);
 });
 
-// 切到自定义命令时名单已经填好默认清单，这时“恢复默认命令”点了不会有变化，所以是灰的；改过才可点。
-test("自定义命令名单以默认清单为起点；改过之后可以恢复默认", async () => {
+// “只读”对 SSH 不是单独的一项：额外命令清空、没开不限制，就是只读，写入确认也随之收起。
+test("额外命令清空就是只读；打开不限制后名单收起，关掉时还在", async () => {
   mount([sshFixture]);
   pressLabel("编辑 SSH fixture");
-  await waitForText("连接选项");
-  chooseOption("权限模式", "仅查看");
-  chooseOption("权限模式", "自定义命令");
-  const restore = () => screen.getAllByText("恢复默认命令")[0].closest("button") as HTMLButtonElement;
-  expect(valueOf("自定义命令名单")).toBe("ls");
-  expect(restore().disabled).toBe(true);
-  typeInto("自定义命令名单", "\ncurl");
-  expect(restore().disabled).toBe(false);
-  fireEvent.click(restore());
-  expect(valueOf("自定义命令名单")).toBe("ls");
-  expect(restore().disabled).toBe(true);
+  await waitForText("AI 可以：执行查看类命令，外加 2 条指定的命令");
+  expect(hasLabel("写操作需人工确认")).toBe(true);
+  const field = byLabel("额外允许的命令");
+  clearField("额外允许的命令");
+  await waitForText("AI 可以：执行查看类命令");
+  await waitFor(() => expect(hasLabel("写操作需人工确认")).toBe(false));
+  typeInto("额外允许的命令", "systemctl restart nginx");
+  // 同一个节点：输入框没有在打字过程中被重建
+  expect(byLabel("额外允许的命令")).toBe(field);
+  pressLabel("不限制命令");
+  await waitForText("可执行修改文件、安装软件等操作，请仅向可信 AI 开放，并使用低权限远程账号。");
+  await waitForText(/^AI 可以：执行任何命令/);
+  expect(hasLabel("额外允许的命令")).toBe(false);
+  pressLabel("不限制命令");
+  expect(valueOf("额外允许的命令")).toBe("systemctl restart nginx");
+  pressText("保存");
+  const body = await savedBody();
+  expect(body.extraCommands).toEqual(["systemctl restart nginx"]);
+  expect(body.sshUnrestricted).toBe(false);
+  expect(body.readonly).toBe(false);
 });
 
-test("sudo 是一个开关：说明随模式变化，没有密码时就地提醒；允许目录按行编辑并按结构保存", async () => {
+test("sudo 是一个开关：只决定身份，说明随能用的命令变化，没有密码时就地提醒", async () => {
   mount([sshFixture]);
   pressLabel("编辑 SSH fixture");
   const sudo = () => byLabel("允许使用 sudo");
   expect(sudo().getAttribute("aria-checked")).toBe("false");
   pressLabel("允许使用 sudo");
   expect(sudo().getAttribute("aria-checked")).toBe("true");
-  // 夹具是自定义命令模式：sudo 能跑的就是名单里的命令
-  await waitForText(/名单里的命令可以加 sudo 执行/);
+  // 夹具有两条额外命令：sudo 能跑的就是查看命令加这两条
+  await waitForText("查看命令和上面额外允许的命令都可以加 sudo 执行。");
   // 夹具连接没有保存密码：就地提示，而不是等 AI 执行时才失败
   await waitForText("没有保存登录密码：只有服务器给这个账号配置了免密 sudo 时才能用。");
-  chooseOption("权限模式", "仅查看");
+  clearField("额外允许的命令");
   await waitForText(/以 root 身份读取日志、配置和服务状态/);
   typeInto("密码", "login-pw");
   await waitForText(/密码只交给 sudo 的验证步骤/);
+  // “允许访问的目录”已经取消，更多选项里只剩禁止路径
   pressLabel("更多选项");
-  await waitForText("未设置，不限制路径。");
-  pressText("添加目录");
-  typeInto("第 1 个允许目录", "/etc/");
-  typeInto("第 1 个允许目录", "nginx");
-  expect(valueOf("第 1 个允许目录")).toBe("/etc/nginx");
-  chooseOption("第 1 个目录的权限", "可修改");
+  expect(hasLabel("禁止路径（辅助检测）")).toBe(true);
+  expect(hasText("添加目录")).toBe(false);
   pressText("保存");
   const body = await savedBody();
   expect(body.allowSudo).toBe(true);
-  expect(body.sshPolicy).toBe("readonly");
-  expect(body.sudoServices?.length ?? 0).toBe(0);
-  expect(body.configPaths).toEqual([{ path: "/etc/nginx", access: "read_write" }]);
+  expect(body.readonly).toBe(true);
+  expect(body.extraCommands).toEqual([]);
 });
 
-const legacySudo: Connection = {
+// 升级时从旧权限模型里停用的内容：自定义命令名单、sudo 服务授权、允许访问的目录。
+const retiredList: Connection = {
   ...sshFixture,
-  sudoServices: [{ name: "mms.service", operations: ["status", "restart", "daemon-reload"] }],
-  configPaths: [{ path: "/etc/mms", access: "read" }],
+  readonly: true,
+  extraCommands: null,
+  sshRetired: {
+    commands: ["rm", "tail"],
+    sudoServices: [{ name: "mms.service", operations: ["status", "restart"] }],
+  },
 };
 
-test("旧的 sudo 服务授权：不动开关时原样保留并说明，列表标签带 sudo 标记", async () => {
-  mount([legacySudo]);
-  await waitForText("自定义命令名单 · sudo ▾");
+test("升级时改成只读的连接：列表上有标记，表单里说明改了什么，原名单可一键填回", async () => {
+  mount([retiredList]);
+  await waitForText("权限已调整");
+  await waitForText("只读 ▾");
   pressLabel("编辑 SSH fixture");
-  await waitForText("这条连接还在用旧的 sudo 服务授权（1 个服务），仍然有效。打开上面的开关可改用新方式。");
-  // 已有目录时“更多选项”自动展开
-  expect(valueOf("第 1 个允许目录")).toBe("/etc/mms");
+  await waitForText("这条连接的权限在升级时调整过");
+  await waitForText(/原来的自定义命令名单（2 条）不再生效，连接已改为只读/);
+  await waitForText(/原来的 sudo 服务授权（1 个服务）不再生效/);
+  expect(valueOf("额外允许的命令")).toBe("");
+  pressText("把原名单填入额外命令");
+  expect(valueOf("额外允许的命令")).toBe("rm\ntail");
+  // 处理过就不再提示
+  await waitFor(() => expect(hasText("这条连接的权限在升级时调整过")).toBe(false));
+  pressText("保存");
+  const body = await savedBody();
+  expect(body.extraCommands).toEqual(["rm", "tail"]);
+  // 明确告诉网关把这条提示去掉
+  expect(body.sshRetired).toBeNull();
+});
+
+test("升级提示：只改别的字段时原样留着，下次打开还会提示", async () => {
+  mount([retiredList]);
+  pressLabel("编辑 SSH fixture");
+  await waitForText("这条连接的权限在升级时调整过");
   typeInto("连接说明", "只改说明");
   pressText("保存");
   const body = await savedBody();
-  expect(body.sudoServices).toEqual(legacySudo.sudoServices);
-  expect(body.allowSudo).toBeFalsy();
-  expect(body.configPaths?.[0]?.path).toBe("/etc/mms");
+  // 没有这个字段：网关保持原样
+  expect("sshRetired" in body).toBe(false);
+  expect(body.readonly).toBe(true);
 });
 
-test("旧的 sudo 服务授权：打开开关后转成命令名单里的对应行", async () => {
-  mount([legacySudo]);
+test("升级提示：点“知道了”之后保存，明确告诉网关把它去掉", async () => {
+  mount([retiredList]);
   pressLabel("编辑 SSH fixture");
-  pressLabel("允许使用 sudo");
-  await waitForText("已把原来的服务授权转换成命令名单里的对应行，保存后生效。");
-  expect(valueOf("自定义命令名单").split("\n")).toEqual([
-    "curl",
-    "apt list",
-    "systemctl status mms.service",
-    "systemctl restart mms.service",
-    "systemctl daemon-reload",
-  ]);
+  await waitForText("这条连接的权限在升级时调整过");
+  pressText("知道了");
+  await waitFor(() => expect(hasText("这条连接的权限在升级时调整过")).toBe(false));
   pressText("保存");
   const body = await savedBody();
-  expect(body.allowSudo).toBe(true);
-  expect(body.sudoServices?.length ?? 0).toBe(0);
-  expect(body.commandAllowlist).toContain("systemctl restart mms.service");
+  expect(body.sshRetired).toBeNull();
+  // 没有顺手把旧名单加回来
+  expect(body.extraCommands).toEqual([]);
 });
 
-test("不限制模式打开 sudo 等于把 root 交给 AI：保存前必须确认", async () => {
-  mount([{ ...sshFixture, readonly: false, sshPolicy: "unrestricted", commandAllowlist: null, hasPassword: true }]);
+test("升级时因为取消了允许目录而停用的连接：说明原因，没有可填回的名单", async () => {
+  mount([
+    {
+      ...sshFixture,
+      readonly: false,
+      extraCommands: null,
+      sshUnrestricted: true,
+      disabled: true,
+      sshRetired: { configPaths: [{ path: "/etc/mms", access: "read" }] },
+    },
+  ]);
+  await waitForText("权限已调整");
+  pressLabel("编辑 SSH fixture");
+  await waitForText(/“允许访问的目录”功能已取消，原来的 1 个目录不再限制这条连接，所以它被停用了/);
+  expect(hasText("把原名单填入额外命令")).toBe(false);
+  // 空的旧名单（原来是全部拒绝）也没有可填回的东西
+});
+
+test("升级时原名单是空的：说明连接已改为只读并停用", async () => {
+  mount([{ ...sshFixture, readonly: true, extraCommands: null, disabled: true, sshRetired: { commands: [] } }]);
+  pressLabel("编辑 SSH fixture");
+  await waitForText(/原来的自定义命令名单是空的（全部拒绝）。连接已改为只读，并且停用了/);
+  expect(hasText("把原名单填入额外命令")).toBe(false);
+});
+
+test("不限制命令再打开 sudo 等于把 root 交给 AI：保存前必须确认", async () => {
+  mount([{ ...sshFixture, readonly: false, sshUnrestricted: true, extraCommands: null, hasPassword: true }]);
   pressLabel("编辑 SSH fixture");
   pressLabel("允许使用 sudo");
   await waitForText("AI 可以用 sudo 执行任何命令，等于拥有这台服务器的 root 权限。");
@@ -271,16 +315,15 @@ test("不限制模式打开 sudo 等于把 root 交给 AI：保存前必须确�
 test("权限摘要用一句话说清这条连接给了 AI 什么", async () => {
   mount([sshFixture]);
   pressLabel("编辑 SSH fixture");
-  await waitForText("AI 可以：执行名单里的 2 条命令");
+  await waitForText("AI 可以：执行查看类命令，外加 2 条指定的命令");
   pressLabel("允许使用 sudo");
-  await waitForText("AI 可以：执行名单里的 2 条命令，并可加 sudo 以 root 身份执行");
-  chooseOption("权限模式", "仅查看");
+  await waitForText("AI 可以：执行查看类命令，外加 2 条指定的命令，并可加 sudo 以 root 身份执行");
+  clearField("额外允许的命令");
   await waitForText("AI 可以：执行查看类命令，并可加 sudo 以 root 身份执行");
   pressLabel("更多选项");
-  pressText("添加目录");
-  typeInto("第 1 个允许目录", "/var/log");
-  await waitForText("AI 可以：执行查看类命令，并可加 sudo 以 root 身份执行；只能访问 1 个允许的目录");
-  chooseOption("权限模式", "不限制");
+  typeInto("禁止路径（辅助检测）", "/srv/private");
+  await waitForText("AI 可以：执行查看类命令，并可加 sudo 以 root 身份执行；1 个路径被禁止");
+  pressLabel("不限制命令");
   await waitForText(/^AI 可以：执行任何命令/);
 });
 
@@ -308,21 +351,6 @@ test("私钥登录时可以单独移除已保存的 sudo 密码，不动私钥",
   pressLabel("移除已保存的密码");
   pressText("保存");
   expect((await savedBody()).clearSecrets).toEqual(["password"]);
-});
-
-test("没填完的目录行会拦住保存", async () => {
-  mount([sshFixture]);
-  pressLabel("编辑 SSH fixture");
-  pressLabel("更多选项");
-  pressText("添加目录");
-  // 只加了行、没填路径：保存必须被拦下并说明原因，不能悄悄当成没配置
-  pressText("保存");
-  await waitForText("允许访问的目录里有一行没有填写路径，请填写或移除。");
-  expect(saves().length).toBe(0);
-  typeInto("第 1 个允许目录", "/");
-  pressText("保存");
-  await waitForText("允许访问的目录不能是根目录 /；不需要限制时请移除这一行。");
-  expect(saves().length).toBe(0);
 });
 
 const revealHandler = (call: Call) =>
@@ -361,24 +389,6 @@ test("切到密码登录后查看凭据，不会把将被移除的私钥带回�
   const body = await savedBody();
   expect(body.privateKey).toBeFalsy();
   expect(body.password).toBe("typed-by-user");
-});
-
-test("折叠更多选项不会丢掉没填完的目录行，保存仍被拦住", async () => {
-  mount([sshFixture]);
-  pressLabel("编辑 SSH fixture");
-  pressLabel("更多选项");
-  pressText("添加目录");
-  chooseOption("第 1 个目录的权限", "可修改");
-  pressLabel("更多选项");
-  await waitFor(() => expect(hasLabel("第 1 个允许目录")).toBe(false));
-  pressLabel("更多选项");
-  expect(hasLabel("第 1 个允许目录")).toBe(true);
-  await waitForText("可修改");
-  pressLabel("更多选项");
-  // 折叠着也不能保存：否则会存成“没有目录限制”
-  pressText("保存");
-  await waitForText("允许访问的目录里有一行没有填写路径，请填写或移除。");
-  expect(saves().length).toBe(0);
 });
 
 test("只改了登录方式，取消时也要先确认放弃", async () => {
@@ -501,21 +511,50 @@ test("放宽权限可取消，确认后发送并说明令牌影响", async () =>
   expect((permissionPatches()[0].body as { readonly: boolean }).readonly).toBe(false);
 });
 
-test("SSH 名单使用独立弹窗并保存完整命令", async () => {
-  const ssh = { ...sshFixture, name: "Fixture SSH", readonly: true, sshPolicy: "readonly" as const, commandAllowlist: null };
+test("列表上改额外命令用独立弹窗，提交的是两项访问字段", async () => {
+  const ssh = { ...sshFixture, name: "Fixture SSH", readonly: true, extraCommands: null };
   mount([ssh]);
   gateway.handler = (call) =>
     call.path.endsWith("/permissions") ? ok({ ...ssh, ...(call.body as object) }) : undefined;
   pressLabel("修改权限 Fixture SSH");
-  chooseMenuItem("自定义命令");
-  await waitForText("修改允许命令");
-  typeInto("自定义命令", "git status\ncurl");
+  // 已经是只读：这一项是灰的
+  expect(menuItem("只读")?.disabled).toBe(true);
+  chooseMenuItem("额外允许的命令…");
+  await waitForText("修改额外允许的命令");
+  typeInto("额外允许的命令", "git status\ncurl");
   pressText("保存");
   await waitFor(() => expect(permissionPatches().length).toBe(1));
   const body = permissionPatches()[0].body as Record<string, unknown>;
-  expect(body.sshPolicy).toBe("allowlist");
-  expect(body.commandAllowlist).toEqual(["git status", "curl"]);
+  expect(body.extraCommands).toEqual(["git status", "curl"]);
+  expect(body.sshUnrestricted).toBe(false);
+  // readonly 是这两项的结论，网关会核对
+  expect(body.readonly).toBe(false);
+  expect(body.expected).toEqual({ readonly: true, sshUnrestricted: false, extraCommands: [] });
   expect(hasText("编辑连接")).toBe(false);
+  await waitForText("只读 + 2 条命令 ▾");
+});
+
+test("列表上放开为不限制要确认，额外命令原样留着；改回只读不用确认", async () => {
+  const ssh = { ...sshFixture, name: "Fixture SSH" };
+  mount([ssh]);
+  gateway.handler = (call) =>
+    call.path.endsWith("/permissions") ? ok({ ...ssh, ...(call.body as object) }) : undefined;
+  desktop.answer = () => true;
+  pressLabel("修改权限 Fixture SSH");
+  chooseMenuItem("不限制");
+  await waitFor(() => expect(permissionPatches().length).toBe(1));
+  expect(desktop.asked.at(-1)?.title).toBe("放宽连接权限？");
+  const opened = permissionPatches()[0].body as Record<string, unknown>;
+  expect(opened.sshUnrestricted).toBe(true);
+  expect(opened.extraCommands).toEqual(["curl", "apt list"]);
+  await waitForText("不限制 ▾");
+  const asked = desktop.asked.length;
+  await pressWhenEnabled("修改权限 Fixture SSH");
+  chooseMenuItem("只读");
+  await waitFor(() => expect(permissionPatches().length).toBe(2));
+  expect(desktop.asked.length).toBe(asked);
+  const narrowed = permissionPatches()[1].body as Record<string, unknown>;
+  expect(narrowed).toMatchObject({ readonly: true, sshUnrestricted: false, extraCommands: [] });
 });
 
 test("保存冲突保持原权限并显示错误", async () => {
@@ -1060,8 +1099,9 @@ test("批量设置环境：逐条保存；设为生产时把可写的连接一�
   expect(Object.keys(bodies).sort()).toEqual(["ro", "rw", "srv"]);
   expect(bodies.ro.environment).toBe("production");
   expect(bodies.rw.readonly).toBe(true);
-  expect(bodies.srv.sshPolicy).toBe("readonly");
-  expect(bodies.srv.commandAllowlist).toBeNull();
+  expect(bodies.srv.readonly).toBe(true);
+  expect(bodies.srv.sshUnrestricted).toBe(false);
+  expect(bodies.srv.extraCommands).toEqual([]);
   // 凭据一律留空（留空表示不改），批量操作不碰它们
   for (const body of Object.values(bodies)) {
     expect(body.password).toBe("");

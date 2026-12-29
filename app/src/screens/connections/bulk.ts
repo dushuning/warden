@@ -101,7 +101,7 @@ export function createBulkActions(shown: () => Connection[]) {
         environment,
         ...(guarded && !c.readonly
           ? c.type === "ssh"
-            ? { readonly: true, sshPolicy: "readonly" as const, commandAllowlist: null }
+            ? { readonly: true, sshUnrestricted: false, extraCommands: [] }
             : { readonly: true }
           : {}),
       }),

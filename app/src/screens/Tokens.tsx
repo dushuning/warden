@@ -404,7 +404,6 @@ export function Tokens() {
         const lines = accessLines(
           { connections: all() ? null : selected(), connectionModes: modes() },
           connections(),
-          types().find((t) => t.value === "ssh")?.defaultCommands ?? [],
         );
         return (
           <View class="gap-1 rounded-lg border border-border bg-background px-3 py-2">
