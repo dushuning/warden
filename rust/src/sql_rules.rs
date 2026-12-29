@@ -10,8 +10,10 @@
 //! parser and the server disagree in places (MySQL runs `1 --(SELECT …)` as arithmetic where the
 //! parser sees a comment), and a rule that trusts the tree can be hidden from. Matching words
 //! over-refuses now and then (an alias that happens to equal a denied table) and never under-refuses.
+#[cfg(test)]
+use crate::policy;
 use crate::reasons;
-use crate::{catalog, policy, text};
+use crate::{catalog, sql_syntax, text};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
@@ -258,7 +260,7 @@ fn words(kind: &str, command: &str) -> Result<(String, HashSet<String>)> {
     // SQLite reads a single-quoted name as an identifier where a string makes no sense.
     let quoted_names = kind == "sqlite";
     let mut found = HashSet::new();
-    let code = policy::lex_sql(command, " ", &mut |quote, content| {
+    let code = sql_syntax::lex_sql(command, " ", &mut |quote, content| {
         if quote != '\'' || quoted_names {
             found.insert(content.trim().to_lowercase());
         }
@@ -268,7 +270,7 @@ fn words(kind: &str, command: &str) -> Result<(String, HashSet<String>)> {
             .filter(|word| !word.is_empty())
             .map(str::to_lowercase),
     );
-    let dialect = policy::sql_dialect(kind);
+    let dialect = sql_syntax::sql_dialect(kind);
     for token in sqlparser::tokenizer::Tokenizer::new(dialect.as_ref(), command).tokenize()? {
         use sqlparser::tokenizer::Token;
         match token {
@@ -314,7 +316,7 @@ impl sqlparser::ast::Visitor for Sources<'_> {
             | TableFactor::Function { name, .. } => {
                 if let Some(name) = last_name(name)
                     && (TABLE_BY_NAME_FUNCTIONS.contains(&name.as_str())
-                        || policy::READONLY_DENIED_TABLE_FUNCTIONS.contains(&name.as_str()))
+                        || sql_syntax::READONLY_DENIED_TABLE_FUNCTIONS.contains(&name.as_str()))
                 {
                     return ControlFlow::Break(anyhow::anyhow!(reasons::rules_table_function(
                         &name
@@ -499,10 +501,10 @@ fn check_rules(rules: &Rules, kind: &str, command: &str) -> Result<()> {
         reasons::rules_double_dash()
     );
     // The parser does not read `PRAGMA name(arg)`; a pragma returns structure, never rows.
-    if kind == "sqlite" && policy::SQLITE_PRAGMA.is_match(command) {
+    if kind == "sqlite" && sql_syntax::SQLITE_PRAGMA.is_match(command) {
         return Ok(());
     }
-    let dialect = policy::sql_dialect(kind);
+    let dialect = sql_syntax::sql_dialect(kind);
     let statements = sqlparser::parser::Parser::parse_sql(dialect.as_ref(), command)
         .map_err(|e| anyhow::anyhow!(reasons::rules_unparsed(&e)))?;
     ensure!(statements.len() == 1, reasons::multiple_statements());
@@ -621,7 +623,7 @@ pub fn mask_denied(conn: &Value, command: &str, value: &mut Value, masked: &mut 
             // ClickHouse and SQLite can qualify result names (`u.phone`).
             let column = key.rsplit('.').next().unwrap_or(key).to_lowercase();
             if denied.contains(column.as_str()) && !cell.is_null() {
-                *cell = json!(policy::MASKED_VALUE);
+                *cell = json!(catalog::MASKED_VALUE);
                 masked.insert(key.clone());
             }
         }
@@ -841,11 +843,11 @@ mod tests {
             {"id":2,"name":"b","u.phone":"13900000000","id_card":"110"}]});
         let mut masked = BTreeSet::new();
         mask_denied(&c, "SELECT * FROM users u", &mut value, &mut masked);
-        assert_eq!(value["rows"][0]["Phone"], policy::MASKED_VALUE);
+        assert_eq!(value["rows"][0]["Phone"], catalog::MASKED_VALUE);
         assert_eq!(value["rows"][0]["name"], "a");
         assert!(value["rows"][0]["id_card"].is_null());
-        assert_eq!(value["rows"][1]["u.phone"], policy::MASKED_VALUE);
-        assert_eq!(value["rows"][1]["id_card"], policy::MASKED_VALUE);
+        assert_eq!(value["rows"][1]["u.phone"], catalog::MASKED_VALUE);
+        assert_eq!(value["rows"][1]["id_card"], catalog::MASKED_VALUE);
         assert_eq!(masked.len(), 3);
         // The rule belongs to `users`; a query that never names it keeps its own `phone`.
         let mut other = json!({"rows":[{"phone":"021-1"}]});

@@ -83,6 +83,7 @@ fn stored_params(e: &Value) -> Option<String> {
         .map(|params| Value::Object(params.clone()).to_string())
 }
 pub struct Audit {
+    record_failed: std::sync::atomic::AtomicBool,
     db: Mutex<Connection>,
     path: PathBuf,
 }
@@ -194,12 +195,23 @@ impl Audit {
         // Task lookups are keyed by token: AI-generated ids are only unique within one grant.
         db.execute_batch("CREATE INDEX IF NOT EXISTS idx_audit_denied ON audit(status, id); CREATE INDEX IF NOT EXISTS idx_audit_token ON audit(token_id, id); CREATE INDEX IF NOT EXISTS idx_audit_task ON audit(token_id, task_id, id); CREATE INDEX IF NOT EXISTS idx_audit_task_title ON audit(token_id, task_title, id); CREATE TABLE IF NOT EXISTS token_activity(token_id TEXT PRIMARY KEY, last_used_at TEXT NOT NULL, via TEXT NOT NULL); CREATE TABLE IF NOT EXISTS connection_activity(connection_id TEXT PRIMARY KEY, last_used_at TEXT NOT NULL, client TEXT NOT NULL);")?;
         Ok(Self {
+            record_failed: std::sync::atomic::AtomicBool::new(false),
             db: Mutex::new(db),
             path,
         })
     }
     pub fn record(&self, e: &Value) -> Result<()> {
-        self.insert(e, crate::text(e, "status")).map(|_| ())
+        self.insert(e, crate::text(e, "status"))
+            .map(|_| ())
+            .inspect_err(|_| {
+                self.record_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            })
+    }
+    /// Sticky for this run: a subsequent write cannot recover missing history.
+    pub fn record_failed(&self) -> bool {
+        self.record_failed
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
     /// Waiting for a human is distinct from an operation already executing remotely.
     pub fn await_approval(&self, e: &Value) -> Result<i64> {
@@ -268,7 +280,11 @@ impl Audit {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
-        query_on(&db, args)
+        // Total, rows and task labels must describe one WAL snapshot.
+        let tx = db.unchecked_transaction()?;
+        let result = query_on(&tx, args)?;
+        tx.commit()?;
+        Ok(result)
     }
     /// One snapshot keeps the badge count and its acknowledgement watermark consistent. The
     /// watermark is a revision, so a denial that lands on an older pending row still counts.
@@ -292,7 +308,7 @@ impl Audit {
             _ => anyhow::bail!(reasons::audit_actor_invalid()),
         };
         let mut stmt = db.prepare(&format!(
-            "SELECT * FROM audit WHERE rev > ?{scope} ORDER BY rev ASC LIMIT ?"
+            "SELECT {AUDIT_COLUMNS} FROM audit WHERE rev > ?{scope} ORDER BY rev ASC LIMIT ?"
         ))?;
         let items: Vec<Value> = stmt
             .query_map(params![after, limit.clamp(1, 500) as i64], row_json)?
@@ -462,7 +478,7 @@ impl Audit {
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         let (clause, values) = selection(args)?;
         let mut stmt = db.prepare(&format!(
-            "SELECT * FROM audit{clause} ORDER BY id DESC LIMIT {MAX_EXPORT_ROWS}"
+            "SELECT {AUDIT_COLUMNS} FROM audit{clause} ORDER BY id DESC LIMIT {MAX_EXPORT_ROWS}"
         ))?;
         let items: Vec<Value> = stmt
             .query_map(params_from_iter(&values), row_json)?
@@ -652,10 +668,35 @@ fn selection(
     };
     Ok((clause, values))
 }
+const AUDIT_COLUMNS: &str = "id, ts, client, via, connection, conn_type, action, content, status, rows, duration_ms, message, token_id, task_id, task_title, rev, operation, rows_kind, approved_at, outcome, environment, reason, params, summary";
 fn row_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    Ok(
-        json!({"id":r.get::<_,i64>(0)?,"ts":r.get::<_,String>(1)?,"client":r.get::<_,String>(2)?,"via":r.get::<_,String>(3)?,"connection":r.get::<_,String>(4)?,"conn_type":r.get::<_,String>(5)?,"action":r.get::<_,String>(6)?,"connectionActivity":crate::catalog::is_connection_activity(&r.get::<_,String>(6)?),"content":r.get::<_,String>(7)?,"status":r.get::<_,String>(8)?,"rows":r.get::<_,Option<i64>>(9)?,"duration_ms":r.get::<_,Option<i64>>(10)?,"message":r.get::<_,Option<String>>(11)?,"tokenId":r.get::<_,Option<String>>("token_id")?,"taskId":r.get::<_,Option<String>>("task_id")?,"taskTitle":r.get::<_,Option<String>>("task_title")?,"rev":r.get::<_,Option<i64>>("rev")?,"operation":r.get::<_,Option<String>>("operation")?,"rows_kind":r.get::<_,Option<String>>("rows_kind")?,"approvedAt":r.get::<_,Option<String>>("approved_at")?,"outcome":r.get::<_,Option<String>>("outcome")?,"environment":r.get::<_,Option<String>>("environment")?,"reason":r.get::<_,Option<String>>("reason")?,"params":r.get::<_,Option<String>>("params")?.and_then(|text| serde_json::from_str::<Value>(&text).ok()),"summary":r.get::<_,Option<String>>("summary")?.and_then(|text| serde_json::from_str::<Value>(&text).ok())}),
-    )
+    Ok(json!({
+        "id":r.get::<_,i64>("id")?,
+        "ts":r.get::<_,String>("ts")?,
+        "client":r.get::<_,String>("client")?,
+        "via":r.get::<_,String>("via")?,
+        "connection":r.get::<_,String>("connection")?,
+        "conn_type":r.get::<_,String>("conn_type")?,
+        "action":r.get::<_,String>("action")?,
+        "connectionActivity":crate::catalog::is_connection_activity(&r.get::<_,String>("action")?),
+        "content":r.get::<_,String>("content")?,
+        "status":r.get::<_,String>("status")?,
+        "rows":r.get::<_,Option<i64>>("rows")?,
+        "duration_ms":r.get::<_,Option<i64>>("duration_ms")?,
+        "message":r.get::<_,Option<String>>("message")?,
+        "tokenId":r.get::<_,Option<String>>("token_id")?,
+        "taskId":r.get::<_,Option<String>>("task_id")?,
+        "taskTitle":r.get::<_,Option<String>>("task_title")?,
+        "rev":r.get::<_,Option<i64>>("rev")?,
+        "operation":r.get::<_,Option<String>>("operation")?,
+        "rows_kind":r.get::<_,Option<String>>("rows_kind")?,
+        "approvedAt":r.get::<_,Option<String>>("approved_at")?,
+        "outcome":r.get::<_,Option<String>>("outcome")?,
+        "environment":r.get::<_,Option<String>>("environment")?,
+        "reason":r.get::<_,Option<String>>("reason")?,
+        "params":r.get::<_,Option<String>>("params")?.and_then(|text| serde_json::from_str::<Value>(&text).ok()),
+        "summary":r.get::<_,Option<String>>("summary")?.and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    }))
 }
 fn query_on(db: &Connection, args: &std::collections::HashMap<String, String>) -> Result<Value> {
     let (clause, mut values) = selection(args)?;
@@ -672,7 +713,7 @@ fn query_on(db: &Connection, args: &std::collections::HashMap<String, String>) -
     values.push(number("limit", 50).clamp(1, 500).into());
     values.push(number("offset", 0).max(0).into());
     let mut stmt = db.prepare(&format!(
-        "SELECT * FROM audit{clause} ORDER BY id DESC LIMIT ? OFFSET ?"
+        "SELECT {AUDIT_COLUMNS} FROM audit{clause} ORDER BY id DESC LIMIT ? OFFSET ?"
     ))?;
     let mut items: Vec<Value> = stmt
         .query_map(params_from_iter(&values), row_json)?
@@ -773,6 +814,32 @@ mod tests {
             audit.execute("INSERT INTO audit(id,ts,client,via,connection,conn_type,action,content,status,message) VALUES(?,?,'Fixture AI','mcp','Fixture','mysql','query',?,'ok',?)", params![id, ts, content, message]).unwrap();
         }
         audit
+    }
+
+    #[test]
+    fn failed_record_remains_visible_after_the_next_success() {
+        let dir =
+            std::env::temp_dir().join(format!("warden-audit-failure-{}", uuid::Uuid::new_v4()));
+        let audit = Audit::open(&dir).unwrap();
+        let event = json!({"client":"admin","via":"app","action":"change","status":"ok"});
+        assert!(!audit.record_failed());
+        audit
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only=ON")
+            .unwrap();
+        assert!(audit.record(&event).is_err());
+        audit
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only=OFF")
+            .unwrap();
+        audit.record(&event).unwrap();
+        assert!(audit.record_failed());
+        drop(audit);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub mod audit;
 pub mod catalog;
 pub mod connectors;
 pub mod data_connectors;
+mod driver;
 pub mod integrations;
 pub mod keychain;
 pub mod limits;
@@ -15,6 +16,7 @@ pub mod server;
 pub mod service;
 pub mod settings;
 pub mod sql_rules;
+mod sql_syntax;
 pub mod ssh_config;
 pub mod vault;
 

@@ -1,7 +1,7 @@
 //! Native drivers and bounded responses share existing token, audit and SSH transport boundaries.
 use crate::reasons;
 use crate::{
-    connectors::{CONNECT_TIMEOUT, MAX_RESPONSE_BYTES, Transport, command_timeout, row_limit},
+    driver::{CONNECT_TIMEOUT, MAX_RESPONSE_BYTES, Transport, command_timeout, row_limit},
     text,
 };
 use anyhow::{Result, bail, ensure};
@@ -156,7 +156,7 @@ pub(crate) fn sqlserver(c: &Value, stream: Transport, sql: &str) -> Result<Value
         tokio::time::timeout(command_timeout(c), async {
             let mut config = Config::new();
             config.host(text(c, "host").trim());
-            config.port(crate::connectors::port(c)?);
+            config.port(crate::driver::port(c)?);
             config.application_name("Warden");
             if !text(c, "database").is_empty() {
                 config.database(text(c, "database"));
@@ -474,7 +474,7 @@ pub fn http(c: &Value, socket: Option<&str>, command: &str) -> Result<Value> {
     } else {
         host.into()
     };
-    let port = crate::connectors::port(c)?;
+    let port = crate::driver::port(c)?;
     let mut url = url::Url::parse(&format!("{scheme}://{host}:{port}/"))?;
     let tunnel_client;
     let mut host_header = None;
@@ -657,7 +657,7 @@ pub fn http_api(c: &Value, socket: Option<&str>, command: &str) -> Result<Value>
     } else {
         host.to_string()
     };
-    let port = crate::connectors::port(c)?;
+    let port = crate::driver::port(c)?;
     let mut url = url::Url::parse(&format!("{scheme}://{host}:{port}/"))?;
     let tunnel_client;
     let mut host_header = None;
@@ -846,7 +846,7 @@ fn mongo_options(c: &Value) -> mongodb::options::ClientOptions {
     use mongodb::options::{ClientOptions, Credential, ServerAddress, Tls, TlsOptions};
     // Saving already rejects an out-of-range port; if one is here anyway, dial the default
     // rather than a truncated number that could be some other service.
-    let port = crate::connectors::port(c).unwrap_or(MONGO_DEFAULT_PORT);
+    let port = crate::driver::port(c).unwrap_or(MONGO_DEFAULT_PORT);
     let mut options = ClientOptions::default();
     options.hosts = vec![ServerAddress::Tcp {
         host: text(c, "host").into(),
