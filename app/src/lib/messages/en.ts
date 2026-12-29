@@ -65,6 +65,9 @@ export const uiMessages = {
   accessSshExtraTag: "Extra commands",
   accessSudoTag: "sudo",
   accessNoneActive: "No active connections",
+  // A token row shows only the highest level it has right now; the per-environment breakdown is in the tooltip
+  accessHighest: (level: string) => `Up to: ${level}`,
+  accessTagSeparator: " · ",
   productionSuffix: " (production)",
   stagingSuffix: " (staging)",
   accessSummaryTitle: "What this token can actually do",

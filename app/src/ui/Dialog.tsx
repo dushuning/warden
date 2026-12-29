@@ -82,6 +82,8 @@ window.addEventListener("keydown", (event) => {
 export function Dialog(props: DialogProps) {
   let panel: HTMLDivElement | undefined;
   let body: HTMLDivElement | undefined;
+  // 只有按下和松开都落在背景上才算“点了空白处”：在面板里拖选文字、松手时滑到背景上，不该把面板关掉。
+  let pressedBackdrop = false;
   effect(() => {
     if (props.scrollKey != null && body) body.scrollTop = 0;
   });
@@ -118,8 +120,18 @@ export function Dialog(props: DialogProps) {
     `max(${BODY_MIN_HEIGHT}px, calc(100vh - ${DIALOG_CHROME_HEIGHT + (props.summary ? SUMMARY_HEIGHT_RESERVE : 0)}px))`;
   return (
     <Show when={props.open}>
-      {/* 点背景不关闭：表单里可能有没保存的修改。 */}
-      <div class={`v anim-fade fixed inset-0 z-40 items-center justify-center p-4 ${props.inspector ? "inspector-layer" : ""} ${DIALOG_BACKDROP}`}>
+      {/* 弹窗点背景不关闭：表单里可能有没保存的修改。侧边面板只是查看，没有可丢的东西，点空白处就收回。 */}
+      <div
+        class={`v anim-fade fixed inset-0 z-40 items-center justify-center p-4 ${props.inspector ? "inspector-layer" : ""} ${DIALOG_BACKDROP}`}
+        onMouseDown={(event) => {
+          pressedBackdrop = event.target === event.currentTarget;
+        }}
+        onClick={(event) => {
+          const onBackdrop = pressedBackdrop && event.target === event.currentTarget;
+          pressedBackdrop = false;
+          if (props.inspector && onBackdrop) props.onClose();
+        }}
+      >
         <div
           // 节点一创建就登记为最上面的弹窗，早于里面的输入框自动聚焦：
           // 否则那次聚焦会被当成“跑出了下面那个弹窗”而被拉回去。

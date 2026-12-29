@@ -122,7 +122,7 @@ test("停用已生效但刷新失败，不显示旧状态或重复写入", async
   expect(calls("/enabled")).toHaveLength(1);
 });
 
-test("不同环境按令牌收紧后的权限分别显示，并响应连接停用", () => {
+test("令牌行只标此刻最高的一档权限：按令牌的收紧计算，只读不标，停用的连接不算", () => {
   mount([{ ...base, connectionModes: { prod: "readonly" } }]);
   const db: Connection = {
     id: "prod", createdAt: base.createdAt, name: "订单", type: "mysql", environment: "production",
@@ -130,10 +130,20 @@ test("不同环境按令牌收紧后的权限分别显示，并响应连接停�
     hasPassword: true, hasPrivateKey: false, hasPassphrase: false,
   };
   connections.set([db, { ...db, id: "test", environment: "test" }]);
-  expect(screen.getByText("生产 · 只读")).toBeTruthy();
-  expect(screen.getByText("测试 · 读写")).toBeTruthy();
-  expect(screen.queryByText("生产 · 读写")).toBeNull();
-  connections.set([{ ...db, disabled: true }]);
+  // 生产被令牌收紧成只读，测试库能写：最高是读写，而且只有这一个标签
+  expect(screen.getByText("最高：读写")).toBeTruthy();
   expect(screen.queryByText("生产 · 只读")).toBeNull();
+  expect(screen.queryByText("测试 · 读写")).toBeNull();
+  // 只剩被收紧成只读的那条：全是只读，不标
+  connections.set([db]);
+  expect(screen.queryByText(/^最高：/)).toBeNull();
+  // sudo 比读写更该被看到，哪怕它只是以 root 身份跑查看命令
+  connections.set([
+    { ...db, id: "test", environment: "test" },
+    { ...db, id: "host", type: "ssh", environment: "test", readonly: true, allowSudo: true },
+  ]);
+  expect(screen.getByText("最高：只读 · sudo")).toBeTruthy();
+  connections.set([{ ...db, disabled: true }]);
+  expect(screen.queryByText(/^最高：/)).toBeNull();
   expect(screen.getByText("暂无可用连接")).toBeTruthy();
 });

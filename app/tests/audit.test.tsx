@@ -170,6 +170,14 @@ test("审计详情按任务内的可见顺序切换并保持边界", async () =>
   if (!panel.textContent?.includes("SELECT a3")) throw Error("按钮未更新详情");
   step("ArrowDown");
   if (!panel.textContent?.includes("SELECT b1")) throw Error("未切换至下一个任务");
+  // 在面板里按下、滑到空白处松开（拖选文字）不收回；按下和松开都在空白处才收回
+  const backdrop = panel.parentElement!;
+  panel.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+  backdrop.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  if (!document.querySelector('[role="dialog"]')) throw Error("拖选文字时面板被收回了");
+  backdrop.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+  backdrop.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  if (document.querySelector('[role="dialog"]')) throw Error("点空白处没有收回面板");
 });
 
 test("同任务合成一组，不同令牌的同名 id 不合并", async () => {

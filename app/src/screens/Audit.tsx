@@ -485,7 +485,13 @@ export function Audit() {
                           onCleanup(() => { if (rows.get(a.id) === node) rows.delete(a.id); });
                         }}
                       >
-                        <View class="w-20 shrink-0 items-start self-start pt-0.5">
+                        <View class="flex-1 gap-0.5">
+                          <Text class="font-mono text-xs text-foreground line-clamp-1">
+                            {a.content}
+                          </Text>
+                          {/* 结果放在第二行开头，不单独占一列：绝大多数是“成功”，一列灰字只会把命令挤离行首；
+                              拒绝、失败、结果未知是带色的标签，在一片灰字里自己会跳出来。 */}
+                          <View class="flex-row items-center gap-2">
                             {STATUS_TAG[resultStatus(a)] ? (
                               <Tag
                                 shape="pill"
@@ -499,12 +505,6 @@ export function Audit() {
                                 {resultLabel(a)}
                               </Text>
                             )}
-                        </View>
-                        <View class="flex-1 gap-0.5">
-                          <Text class="font-mono text-xs text-foreground line-clamp-1">
-                            {a.content}
-                          </Text>
-                          <View class="flex-row items-center gap-2">
                             {isSlow(a) ? (
                               <Tag shape="pill" tone="warning" strong>
                                 {m.slowBadge}

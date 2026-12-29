@@ -43,6 +43,9 @@ export const uiMessages = {
   accessSshExtraTag: "额外命令",
   accessSudoTag: "sudo",
   accessNoneActive: "暂无可用连接",
+  // 令牌行上只标它此刻最高的那一档；按环境的明细在悬停提示里
+  accessHighest: (level: string) => `最高：${level}`,
+  accessTagSeparator: " · ",
   productionSuffix: "（生产）",
   stagingSuffix: "（准生产）",
   accessSummaryTitle: "这个令牌实际能做什么",
