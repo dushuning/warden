@@ -65,7 +65,7 @@ AI tools connect over MCP (the common protocol AI tools use to call external fun
 - **12 connection types**: MySQL, MariaDB, PostgreSQL, SQLite, SQL Server, ClickHouse, MongoDB, Redis, Elasticsearch, OpenSearch, HTTP APIs, and Linux servers over SSH
 - **Encrypted vault**: the key is derived from the master password with scrypt, and the whole vault is encrypted with AES-256-GCM. On macOS it can be unlocked through the Keychain
 - **Read-only protection**: Warden checks each statement, and where the database supports it, the database itself also refuses writes (read-only transactions and similar)
-- **SSH command limits**: three modes, namely view only, a custom command allowlist, and unrestricted
+- **SSH command limits**: read-only by default (built-in view commands, with limits on their arguments); specific extra commands can be allowed on top, or commands left unrestricted; whether sudo can be used is a separate switch
 - **Human approval for writes**: for all connections or for individual ones. A request is refused if nobody approves it within 30 seconds
 - **Tokens**: limited to chosen connections, optionally narrowed to read-only, with optional expiry, and can be disabled or revoked
 - **Jump hosts**: up to three hops, without opening a port on your machine
@@ -82,7 +82,7 @@ Please read this section before using Warden.
 
 - **It cannot stop an attacker who already controls your computer.** While the vault is unlocked, the key is in the memory of the Warden process. Malware that can read another process's memory can obtain it.
 - **The audit log is not encrypted and is not tamper-proof.** `audit.db` is an ordinary local file. Local programs, including the AI's own terminal, can modify or delete it.
-- **SSH command limits check the text of the command. They are not system-level isolation.** If a custom allowlist contains programs that can run other commands, such as `find`, `awk`, `sed` or `xargs`, the AI can use them to run commands outside the list. The real limit belongs on the server: a low-privilege account, plus sudo rules that allow only specific commands.
+- **SSH command limits check the text of the command. They are not system-level isolation.** If the extra commands include programs that can run other commands, such as `find`, `awk`, `sed` or `xargs`, the AI can use them to run commands that are not listed. The real limit belongs on the server: a low-privilege account, plus sudo rules that allow only specific commands.
 - **The strength of read-only depends on the connection type.** MySQL, PostgreSQL, SQLite and ClickHouse enforce it in the database, which is stronger. SQL Server is weaker. Redis, MongoDB, Elasticsearch and HTTP APIs rely on Warden's rules alone. The most reliable read-only setup is an account that only has read permission in the first place.
 - **The token is stored in plain text in the AI tool's config file.** If it leaks, the damage is limited to what that token is allowed to do, but it is not zero.
 - **The server fingerprint recorded on the first SSH connection does not prove the server's identity.** Verify it through a trusted channel.

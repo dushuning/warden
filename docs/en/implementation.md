@@ -26,7 +26,7 @@ Clicking "Connect" in the AI token list configures the global MCP for the select
 
 Setup is global by default; the manual command also uses `--scope user`, which applies to all projects of the current user on this machine. An existing project-level configuration of the same name may override the global configuration and needs to be checked in the AI tool. After configuration is added from outside, it is recommended to quit an existing Claude Code session and resume it with `claude --continue`, then check `/mcp`. See the [Claude Code MCP documentation](https://code.claude.com/docs/en/mcp).
 
-SSH offers three policies: default view, custom allowlist and unrestricted; an empty custom list refuses all commands. Command-word prefix matching and the blocking of shell metacharacters are only gateway restrictions and do not make a system sandbox; use them together with a low-privilege remote account.
+SSH is read-only by default: only the built-in view commands run, with limits on their arguments; specific extra commands can be allowed on top (matched by prefix), or commands left unrestricted. Command-word prefix matching and the blocking of shell metacharacters are only gateway restrictions and do not make a system sandbox; use them together with a low-privilege remote account.
 
 ### How global AI tool setup is implemented
 

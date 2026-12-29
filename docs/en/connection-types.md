@@ -170,21 +170,52 @@ A plain, direct `grep`, `/bin/grep` or `/usr/bin/grep` that exits with code 1 an
 "Work review" on the audit page supports choosing a start and end date (both days inclusive) and a token / connection range, and copying Markdown. It summarises the AI execution records in the audit data currently retained, excluding setup and administrative operations; it is not affected by list paging or the other list filters. The same task_id under the same token counts as one goal, and operations without an ID are listed separately; the statistics and titles correspond only to the records within the range. Success means the operation succeeded, not that the whole goal was completed. Goal titles and grouping are still provided by the AI; no extra model is called to analyse the records, and they are not sent out.
 
 
+### Which commands SSH can run
+
+How much a Linux connection hands to the AI comes down to two questions: **which commands it can run**, and **whether it can use root** (sudo, in the next section).
+
+Which commands it can run is set under "AI access" in the connection form:
+
+| Setting | What the AI can run |
+|---|---|
+| Nothing filled in (the default): **read-only** | The built-in view commands (`ls`, `cat`, `grep`, `tail`, `ps`, `systemctl status`, `git log` and so on; the form can show the whole list), with limits on their arguments: `git branch` runs, `git branch -D` does not; `sort` runs, `sort -o file` does not |
+| **Extra commands** filled in | The view commands as before (argument limits unchanged), plus the commands listed. One per line, matched by how they start and without checking arguments: `systemctl restart nginx` allows that command and any further arguments; `git branch` also allows `git branch -D` |
+| **Unrestricted commands** turned on | Any command |
+
+"Read-only" means "no extra commands, and unrestricted is off", the same thing it means for a database connection: approval for writes, tightening by a token and the tag in the list all go by it. Below, a connection that does not have "Unrestricted commands" on is called a **restricted connection**.
+
+Extra commands are added **on top of** the view commands; they do not replace them. Earlier versions had a "custom allowlist" mode whose list replaced the view commands altogether and was matched only by how each entry started: to allow one more restart command, the argument limits of every view command went away with it. That no longer happens.
+
+A token can tighten a connection to read-only: only the view commands are left, and none of the extra commands can be used.
+
+For a restricted connection, `list_connections` returns `allowedCommands` (view commands first, then the extra ones) and `commandSyntax`.
+
+**Upgrading from an earlier version.** At the first unlock, the old settings are turned into the current form by the rules below. Each connection that changes gets an audit record and a "Permissions adjusted" tag in the connection list, and opening it for editing shows what changed:
+
+| Before | After the upgrade |
+|---|---|
+| View only | Read-only (unchanged) |
+| Unrestricted | Unrestricted (unchanged) |
+| Custom allowlist | Read-only. The old list is kept but no longer applies, and one click in the form puts it into "Extra commands". Note that view commands the old list did not include can now be used |
+| Custom allowlist, empty (it meant "refuse everything") | Read-only, and **disabled** |
+| Services granted under "sudo management of systemd services" | No longer apply; kept for reference. If needed, add the commands (such as `systemctl restart nginx`) as extra commands and turn on sudo |
+| "Allowed directories" configured | The feature has been removed. Dropping it widens access, so the connection is **disabled**; enable it again in the list once you have checked it. Places to keep out of can go into the denied paths |
+
 ### Using sudo over SSH
 
-The "Allow sudo" switch in "AI access" in the connection form is off by default. When it is on, the AI can put `sudo` in front of a command, **but which commands can run is still decided by the permission mode**. sudo does not add things that can be done; it only makes the same commands run as root:
+The "Allow sudo" switch in "AI access" in the connection form is off by default. When it is on, the AI can put `sudo` in front of a command, **but which commands can run is still decided by the settings in the previous section**. sudo does not add things that can be done; it only makes the same commands run as root:
 
-| Permission mode | With sudo on |
+| Commands that can run | With sudo on |
 |---|---|
-| View only | View commands can take sudo: `sudo tail /var/log/messages`, `sudo journalctl -u nginx`, `sudo systemctl status nginx` |
-| Custom allowlist | Commands on the list can take sudo. To let the AI restart a service, write a line `systemctl restart nginx` in the list |
+| Read-only | View commands can take sudo: `sudo tail /var/log/messages`, `sudo journalctl -u nginx`, `sudo systemctl status nginx` |
+| Read-only plus extra commands | View commands and extra commands can take sudo. To let the AI restart a service, add a line `systemctl restart nginx` to the extra commands |
 | Unrestricted | sudo with any command, which amounts to handing root to the AI (confirmation is required before saving when it is newly turned on) |
 
-In the restricted modes (View only, Custom allowlist) only the single form `sudo <command>` is accepted: options such as `-u`, `-i` and `-s` are not allowed. Each stage of a pipeline is judged on its own, and sudo can be added to only one of the stages. When a token narrows the connection to read-only, sudo can still be used, but only view commands remain. When approval for writes is on, whether a command needs approval is judged from the command with sudo removed.
+On a restricted connection only the single form `sudo <command>` is accepted: options such as `-u`, `-i` and `-s` are not allowed. Each stage of a pipeline is judged on its own, and sudo can be added to only one of the stages. When a token narrows the connection to read-only, sudo can still be used, but only view commands remain. When approval for writes is on, whether a command needs approval is judged from the command with sudo removed.
 
-**Command length.** In the restricted modes a single command is at most 16 KB, and anything longer is refused outright (view commands never need to be this long; the Unrestricted mode is not affected).
+**Command length.** On a restricted connection a single command is at most 16 KB, and anything longer is refused outright (view commands never need to be this long; a connection with unrestricted commands is not affected).
 
-**Paths refused by default.** In the restricted modes (View only and Custom allowlist, the same with or without sudo), reading these is refused:
+**Paths refused by default.** On a restricted connection (the same with or without sudo, and for extra commands too), reading these is refused:
 
 - Passwords and sudo rules: `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers` and `/etc/sudoers.d`, `/var/backups/shadow.bak`.
 - Private keys: `/etc/ssl/private`, `/etc/pki/tls/private`, `/root/.ssh`, `/root/.gnupg`, files under any `.ssh` / `.gnupg` directory, private key file names such as `id_rsa`, `/etc/ssh/ssh_host_*_key`, and files ending in `.pem`, `.key`, `.p12`, `.pfx` or `.kdbx`.
@@ -203,37 +234,28 @@ Likewise, to keep credentials from being read back:
 - `systemctl status / show / list-units / is-active` accept only options used for viewing. `-H`, `-M` and `-r` would connect to other hosts or containers; `--image` would mount a file read-write before the verb is even checked.
 - `pgrep` cannot take `--env`.
 
-All of these are best-effort checks made on the text of the command, **not a hard boundary**: symlinks, scripts, recursively reading a parent directory (`grep -r … ~`), wildcards that do not contain a protected name (`cat dir/*`), environment variables in the output of `docker inspect`, and passwords in application configuration files are not stopped; reading a named pipe (FIFO) takes away the messages in it, and this cannot be seen from the text either. When a hard limit is needed, give this account only the necessary commands in the server's sudoers, together with "Allowed directories"; for application configuration directories, use the connection's "Denied paths". The Unrestricted mode does not make this check.
+All of these are best-effort checks made on the text of the command, **not a hard boundary**: symlinks, scripts, recursively reading a parent directory (`grep -r … ~`), wildcards that do not contain a protected name (`cat dir/*`), environment variables in the output of `docker inspect`, and passwords in application configuration files are not stopped; reading a named pipe (FIFO) takes away the messages in it, and this cannot be seen from the text either. When a hard limit is needed, use a low-privilege account on the server and give it only the necessary commands in sudoers; for application configuration directories, use the connection's "Denied paths". A connection with unrestricted commands does not make this check.
 
 **Common equivalent forms**: the default view commands recognise a few equivalent ways of writing things, and what may follow is still judged by the rules of the original entry. `ip a`, `ip address`, `ip -4 addr` and `ip -br a` are equivalent to `ip addr`, and `ip r` is equivalent to `ip route` (before the object, only options that change how things are displayed are accepted, such as `-4 -6 -br -o -j -s -d -c -p`; `-batch`, `-n` and `-force` are not); `git --no-pager log` is equivalent to `git log`. A custom allowlist does not do this conversion and matches exactly what the user wrote. The viewing verbs of `systemctl` are `status`, `show`, `list-units`, `list-unit-files`, `list-timers`, `is-active`, `is-enabled` and `is-failed`; `crontab -l` can take `-u <user>`.
 
 **git view commands** (`git status / log / diff / show / branch`): they cannot take `--help` (it runs man), `--show-signature` or `%G` in a format (they run gpg), `--remerge-diff`, `--output` or `--ext-diff`. Limits that still exist: if the repository or user configuration already has an external diff tool, a textconv filter, hooks or `core.fsmonitor` set, `git diff` and `git status` will execute them; a partially cloned repository automatically fetches data from the remote during `git log -p`. In View only mode the AI cannot change these configurations, and cannot use `-C` to switch to another repository, so to exploit this, the repository containing the login directory would have to be configured this way already.
 
-**Generating sudo rules for the server.** For a connection in a restricted mode (View only, Custom allowlist) with sudo turned on, "sudoers rules…" appears next to the result after "Test login" succeeds. Opening it shows a set of rules that can be installed on the server directly (`/etc/sudoers.d/warden-<account>`), whose content corresponds one to one with this connection's command list: an entry with only a program name (such as `tail`) is written as the program's full path, and an entry with a subcommand (such as `systemctl status`) is written as two rules, "this command itself" and "this command followed by further arguments". Once installed, this account can run through sudo only the programs on the list, enforced by the server, without relying on Warden's checks.
+**Generating sudo rules for the server.** For a restricted connection with sudo turned on, "sudoers rules…" appears next to the result after "Test login" succeeds. Opening it shows a set of rules that can be installed on the server directly (`/etc/sudoers.d/warden-<account>`), whose content corresponds one to one with the commands this connection can run (the view commands plus the extra ones): an entry with only a program name (such as `tail`) is written as the program's full path, and an entry with a subcommand (such as `systemctl status`) is written as two rules, "this command itself" and "this command followed by further arguments". Once installed, this account can run through sudo only the programs on the list, enforced by the server, without relying on Warden's checks.
 
 - The program paths are the ones found on this server during the test: they are looked up only in the system directories that sudo itself searches (`/usr/local/sbin`, `/usr/local/bin`, `/usr/sbin`, `/usr/bin`, `/sbin`, `/bin`), and only paths under these directories are accepted. If a rule pointed to a file the account itself can rewrite, that would amount to handing over root. Programs that are not found are left out of the rules and listed in the window.
 - When the connection has no saved sudo password the rules are written as passwordless (`NOPASSWD`); otherwise the requirement to enter a password is kept.
 - Warden only generates the text and does not install it for you; install it with `visudo -f`, and a mistake will not take effect.
-- **What it cannot do**: entries with only a program name do not restrict arguments. Warden's restrictions on arguments in view mode (such as `sort` not being allowed to output to a file, or `journalctl` not being allowed to clean up logs) cannot be expressed in sudoers and are still checked by Warden. Rules only add permissions; if the account is still in the `sudo` / `wheel` group or has another `ALL` rule, that must be removed first for the rules to restrict anything. Entries in the list with quotes or other special syntax are left out of the rules.
-- The Unrestricted mode does not have this entry point: the matching rule could only be `ALL`, which restricts nothing.
+- **What it cannot do**: entries with only a program name do not restrict arguments. Warden's restrictions on the arguments of view commands (such as `sort` not being allowed to output to a file, or `journalctl` not being allowed to clean up logs) cannot be expressed in sudoers and are still checked by Warden. Rules only add permissions; if the account is still in the `sudo` / `wheel` group or has another `ALL` rule, that must be removed first for the rules to restrict anything. Entries in the list with quotes or other special syntax are left out of the rules.
+- A connection with unrestricted commands does not have this entry point: the matching rule could only be `ALL`, which restricts nothing.
 
 **How the password is passed.** The gateway does not hand the login password to the command the AI wants to run. Execution has two steps: first it runs `sudo -S -p '' -v`, which only verifies the password and does not execute any command; then it connects the shell's standard input to the null device (`exec </dev/null`) and runs the real command. So commands that read standard input, such as `cat` and `grep`, cannot read the password. The command is also followed by `exit $?`: most shells replace themselves directly with the last command in a sequence instead of starting another process, and in that case the real sudo and the sudo that verified the password would not be under the same parent process, sudo's credential cache would not match, and it would ask for the password again. In the restricted modes each stage is rewritten as `sudo -n -- <command>`, which never prompts; when the server has turned off sudo's credential cache it fails immediately instead of hanging. When the connection has no saved password, nothing is sent, and it works only if the server has configured passwordless sudo for this account. The command runs in the remote login shell, which is required to be a POSIX-style shell (bash, zsh, sh).
-
-**The old service whitelist.** The earlier "sudo management of systemd services" (`sudoServices`) remains in effect: only `sudo systemctl <action> <one service>` is accepted, and the rules are unchanged. When the new switch is turned on in the form, in Custom allowlist mode it is converted into the matching lines in the list (such as `systemctl restart nginx`), and in the other modes it is already covered by the mode itself; this takes effect after saving, and from then on the new switch governs.
 
 `list_connections` returns `sudo: true` to the AI along with a `sudoUsage` sentence describing the forms that can be used; a connection with sudo carries "· sudo" after its permission tag in the list.
 
 
-### Directories SSH is allowed to access (best-effort check)
+### Pipelines on a restricted connection
 
-In "More options", add directories line by line and choose "View only" (read) or "Can modify" (read_write); adding none means no restriction. Once enabled, every explicit absolute path that appears in a command (including forms such as `--file=/x` and `a:/x`, and program paths such as `/usr/bin/grep`) must be inside one of the authorised directories, and paths are normalised before comparison (`/etc/nginx/../shadow` does not count as inside `/etc/nginx`). A `read` directory allows only commands that pass the default view rules (including pipelines in which every stage is a view command); the remaining commands (including redirection) need `read_write`.
-
-As with denied paths, this is a best-effort check at the lexical level: scripts, symlinks, relative paths, environment variables or encoding may all get around it, and it is no substitute for the permissions of the remote account. Once enabled, commands that cannot be parsed (such as an unclosed quote) are refused. The two can be used together, and denied paths take precedence.
-
-
-### Pipelines in the restricted SSH modes
-
-The "View only" and "Custom allowlist" modes allow several commands to be chained: the line is split into stages at `|`, `;`, `&&` and `||` outside quotes, and each stage is checked separately by the rules of that mode. In View only mode every stage must be a view command and pass the argument rules; in custom mode every stage must be on the list. So `ps -ef | grep java | head -3` and `date; ps -ef | grep java` can run, while `… | sh`, `… | xargs rm`, `… | tee file`, `…; rm file` and `… | sort -o file` are refused. To go with pipelines, the default view commands include `sort` (the arguments that output to a file are forbidden), `cut`, `tr` and `uniq` (only viewing arguments are allowed, with at most one file argument and no wildcards: the second file is the output file).
+A restricted connection allows several commands to be chained: the line is split into stages at `|`, `;`, `&&` and `||` outside quotes, and each stage is checked separately; every one must be a view command (and pass its argument rules) or one of the extra commands. So `ps -ef | grep java | head -3` and `date; ps -ef | grep java` can run, while `… | sh`, `… | xargs rm`, `… | tee file`, `…; rm file` and `… | sort -o file` are refused. To go with pipelines, the default view commands include `sort` (the arguments that output to a file are forbidden), `cut`, `tr` and `uniq` (only viewing arguments are allowed, with at most one file argument and no wildcards: the second file is the output file).
 
 **Content inside quotes is passed to the command as is and is not executed as a command**, so regular expressions can be written as usual:
 
@@ -244,11 +266,11 @@ The "View only" and "Custom allowlist" modes allow several commands to be chaine
 
 Warden splits out the arguments by the rules of a POSIX shell before judging (`'--output=/tmp/x'` and `"--output=/tmp/x"` are both judged as `--output=/tmp/x`, and denied paths can see paths inside quotes too); every word after `--` counts as a file argument; commands with a limit on the number of file arguments (such as `uniq`, `ifconfig`, `hostname`, `mount`) cannot take wildcards, because the remote shell would expand one wildcard into several files.
 
-For SSH connections in View only and Custom allowlist modes, `list_connections` returns `commandSyntax`, which tells the AI the syntax rules above in advance.
+For restricted connections, `list_connections` returns `commandSyntax`, which tells the AI the syntax rules above in advance.
 
 The rules rest on "every shell agrees that each string ends at the same quote". sh, bash, dash, zsh and ksh read quotes the same way; csh / tcsh do not recognise `\"` and process `!` before quotes; in fish, `\'` inside single quotes is an escape. The `\"`, `!` and "ending with a backslash inside single quotes" refused above are exactly these three disagreements. A login shell of any other kind is outside the guarantee. zsh reports an error directly for a wildcard with no match and for `=word` outside quotes, and the command does not run.
 
-A note on custom allowlists: if the list contains programs that can execute other commands, such as `find`, `awk`, `sed`, `xargs` or `perl`, the AI can execute commands outside the list through them (such as `find … -exec`, `awk 'BEGIN{system(…)}'`). Before the characters inside quotes were opened up, these forms happened to be stopped because they contain braces and parentheses; now they are no longer stopped. The default view commands contain no such programs.
+A note on extra commands: if they include programs that can execute other commands, such as `find`, `awk`, `sed`, `xargs` or `perl`, the AI can execute commands that are not listed through them (such as `find … -exec`, `awk 'BEGIN{system(…)}'`). Before the characters inside quotes were opened up, these forms happened to be stopped because they contain braces and parentheses; now they are no longer stopped. The default view commands contain no such programs.
 
 ### Exit codes of SSH commands
 
@@ -286,7 +308,7 @@ The "approval for writes" switch (the global switch in Settings, and the one on 
 
 ### Next-step hints returned to the AI on refusal
 
-Policy refusals (`policy_denied`) and token scope refusals (`out_of_scope`) return, besides the reason `error` and the reason code `code`, a `hint`: it explains that this is a permission limit and not a mistake in the command, and gives workable options depending on the case. When redirection, `$()`, parentheses and similar forms are used outside quotes in restricted SSH, it suggests putting arguments with special characters in single quotes and explains that pipes, `;` and `&&` can be used; when a command is not on the list, it suggests looking at `allowedCommands` and switching to an allowed command; for read-only SQL / Redis it suggests using query statements instead; for sudo it gives the only accepted form; when the token scope is exceeded, it suggests asking the user to grant access in "AI Tokens". Every hint ends with "do not retry it unchanged, and use check_policy to test a rewrite first. If more access is really needed, ask the user to adjust the permission".
+Policy refusals (`policy_denied`) and token scope refusals (`out_of_scope`) return, besides the reason `error` and the reason code `code`, a `hint`: it explains that this is a permission limit and not a mistake in the command, and gives workable options depending on the case. When redirection, `$()`, parentheses and similar forms are used outside quotes in restricted SSH, it suggests putting arguments with special characters in single quotes and explains that pipes, `;` and `&&` can be used; when a command is neither a view command nor one of the extra commands, it suggests looking at `allowedCommands` and switching to an allowed command; for read-only SQL / Redis it suggests using query statements instead; for sudo it gives the only accepted form; when the token scope is exceeded, it suggests asking the user to grant access in "AI Tokens". Every hint ends with "do not retry it unchanged, and use check_policy to test a rewrite first. If more access is really needed, ask the user to adjust the permission".
 
 `hint` appears at the same time in the text block of the MCP tool result (most clients hand only the text block to the model), in `structuredContent`, in the return value of `check_policy` and in the error output of the command line. Audit records still store only the reason, without the hint. A sentence was also added to the MCP handshake instructions: on a refusal, read `hint` and try another way, and do not retry unchanged.
 
