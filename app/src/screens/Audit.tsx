@@ -1,10 +1,11 @@
+import { computed } from "../lib/reactive";
+import { onCleanup } from "solid-js";
 // 审计页：按 AI / 连接 / 结果筛选，分页看每一次访问。
 import { WorkReviewDialog } from "../ui/WorkReview";
 import { reviewMessages as review } from "../lib/messages";
-import { networkErrorSummary } from "../lib/format";
 import { Text, View } from "../ui/View";
 import { unreadDenials, markDenialsRead } from "../lib/auditActivity";
-import { formatTime } from "../lib/format";
+import { formatTime, networkErrorSummary } from "../lib/format";
 import {
   connectionSearch,
   connections,
@@ -95,8 +96,23 @@ export function Audit() {
     toggleCollapsed,
     exportCurrent,
   } = createAuditModel();
+  // 跟随屏幕上的任务顺序，跳过收起的任务，翻看详情不会重排原始列表。
+  const visible = computed(() => !detail() ? [] : groupByDay(items()).flatMap((day) =>
+    groupByTask(day.items).flatMap((group) => collapsedKeys().has(group.key) ? [] : group.items),
+  ));
+  const index = computed(() => visible().findIndex((item) => item.id === detail()?.id));
+  const rows = new Map<ReturnType<typeof items>[number]["id"], HTMLDivElement>();
+  function navigate(step: -1 | 1) {
+    if (index() < 0) return;
+    const next = visible()[index() + step];
+    if (!next) return;
+    detail.set(next);
+    rows.get(next.id)?.scrollIntoView?.({ block: "nearest" });
+  }
   return (
     <Page
+      remember="audit"
+      contentReady={!loading()}
       title={sm.nav.audit}
       search={
         <SearchInput
@@ -348,7 +364,19 @@ export function Audit() {
         ) : null
       }
       {() =>
-        chips().length ? (
+        !chips().length && items().length ? (
+          <View class="flex-row items-center gap-2">
+            {(["denied", "error"] as const).map((value) => (
+              <Button variant="secondary" size="sm" onPress={() => filter(status)(value)}>
+                {value === "denied" ? m.quickDenied : m.quickErrors}
+              </Button>
+            ))}
+            <Button variant="secondary" size="sm" onPress={() => {
+              operation.set("write");
+              void load(1);
+            }}>{m.quickWrites}</Button>
+          </View>
+        ) : chips().length ? (
           <View class="flex-row flex-wrap items-center gap-1.5">
             {chips().map((chip) => (
               <Chip
@@ -450,12 +478,14 @@ export function Audit() {
                     }
                   >
                     {grp.items.map((a) => (
-                      <ListRow compact onPress={() => detail.set(a)}>
-                        <View class="flex-1 gap-0.5">
-                          <Text class="font-mono text-xs text-foreground line-clamp-1">
-                            {a.content}
-                          </Text>
-                          <View class="flex-row items-center gap-2">
+                      <ListRow compact onPress={() => detail.set(a)}
+                        highlighted={detail()?.id === a.id}
+                        rowRef={(node) => {
+                          rows.set(a.id, node);
+                          onCleanup(() => { if (rows.get(a.id) === node) rows.delete(a.id); });
+                        }}
+                      >
+                        <View class="w-20 shrink-0 items-start self-start pt-0.5">
                             {STATUS_TAG[resultStatus(a)] ? (
                               <Tag
                                 shape="pill"
@@ -469,6 +499,12 @@ export function Audit() {
                                 {resultLabel(a)}
                               </Text>
                             )}
+                        </View>
+                        <View class="flex-1 gap-0.5">
+                          <Text class="font-mono text-xs text-foreground line-clamp-1">
+                            {a.content}
+                          </Text>
+                          <View class="flex-row items-center gap-2">
                             {isSlow(a) ? (
                               <Tag shape="pill" tone="warning" strong>
                                 {m.slowBadge}
@@ -533,11 +569,19 @@ export function Audit() {
 
       <Dialog
         open={!!detail()}
+        inspector
+        scrollKey={detail()?.id}
+        onNavigate={navigate}
         title={m.detailTitle}
         size="wide"
         onClose={() => detail.set(null)}
         footer={
           <>
+            <View class="mr-auto flex-row items-center gap-1">
+              <Button variant="secondary" size="sm" label={m.previousEntry} disabled={index() <= 0} onPress={() => navigate(-1)}>↑</Button>
+              <Text class="text-xs text-muted-foreground tabular-nums">{index() + 1} / {visible().length}</Text>
+              <Button variant="secondary" size="sm" label={m.nextEntry} disabled={index() < 0 || index() >= visible().length - 1} onPress={() => navigate(1)}>↓</Button>
+            </View>
             <Button
               variant="secondary"
               onPress={() => {
@@ -620,7 +664,7 @@ export function Audit() {
               <Text class="text-xs text-muted-foreground">{m.detailContent}</Text>
               <View class="rounded-lg border border-border bg-background px-3 py-2">
                 <Text
-                  class="font-mono text-xs leading-5 text-foreground"
+                  class="whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-xs leading-5 text-foreground"
                   style={{ userSelect: "text" }}
                 >
                   {a.content}

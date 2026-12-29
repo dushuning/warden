@@ -26,6 +26,11 @@ const MONTHS = [
 ];
 
 export const uiMessages = {
+  auditIncomplete: "Some audit entries were not saved during this run. Check disk space and the gateway log.",
+  migrationFailed: "SSH permission migration was not saved. Check disk space and the gateway log, then unlock again.",
+  listsFailed: "Some lists could not be loaded. Retry to refresh them.",
+  listsLoading: "Loading lists…",
+  tokenSyncFailed: "Changes saved. The token list is out of date.",
   copied: "Copied",
   clearSelection: (name: string) => `Clear ${name}`,
   environmentLabel: "Environment",
@@ -56,6 +61,10 @@ export const uiMessages = {
   accessDenied: (tables: number, columns: number) =>
     `; ${[tables ? plural(tables, "table") : "", columns ? plural(columns, "column") : ""].filter(Boolean).join(", ")} not readable`,
   accessSshUnrestricted: "Unrestricted",
+  // The permission tags on a token row: space is tight, so no count
+  accessSshExtraTag: "Extra commands",
+  accessSudoTag: "sudo",
+  accessNoneActive: "No active connections",
   productionSuffix: " (production)",
   stagingSuffix: " (staging)",
   accessSummaryTitle: "What this token can actually do",
@@ -231,6 +240,13 @@ export const auditMessages = {
   allEnvironments: "All environments",
   detailEnvironment: "Environment",
   filters: "Filters",
+  // Shortcuts above the list while no filter is set
+  quickDenied: "Denied only",
+  quickErrors: "Errors only",
+  quickWrites: "Writes only",
+  // The two buttons in the detail panel that step to the neighbouring record (names for screen readers)
+  previousEntry: "Previous entry",
+  nextEntry: "Next entry",
   filtersActive: (count: number) => `Filters · ${count}`,
   filterChip: (kind: string, value: string) => `${kind}: ${value}`,
   filterConnection: "Connection",
@@ -397,6 +413,7 @@ export const connectionMessages = {
     "Allowed on top of the view commands. Matched by how they start, without checking arguments: git branch also allows git branch -D. They may change the server, so list only what is needed.",
   sshExtraShort: (count: number) => `Read-only + ${plural(count, "command")}`,
   sshExtraMenu: "Extra commands…",
+  compactView: "Compact view",
   sshRulesText:
     "Commands can be chained with pipes, ; and &&, and every stage must be a view command or one listed above. Text inside quotes is passed to the command as is, so regular expressions work; outside quotes, redirection and command substitution are not allowed. Arguments of view commands that change the system (such as git branch -D or journalctl --vacuum) are denied. If a listed command is a program that can run other commands or write files, such as find, awk or curl, AI can do other things through it; these checks are not a system sandbox, so use a low-privilege remote account.",
   // 升级到“查看命令 + 额外命令”时被停用的内容，在连接表单里提示一次
@@ -669,6 +686,9 @@ export const tokenMessages = {
     `${plural(count, "token")}, no longer able to access any connection`,
   expiryLabel: "Expires",
   durationMinutes: "Minutes valid",
+  // The expiry in the summary at the top of the wizard: "expires: 90 days", "expires: 60 minutes"
+  expirySummary: (text: string) => `expires: ${text}`,
+  expiryMinutes: (minutes: string) => `${minutes} minutes`,
   durationHint: "A whole number of minutes; 60 is one hour, 1440 is one day.",
   expiryInvalid: "Enter a whole number of minutes (ten years at most)",
   expiryItems: [
@@ -1030,6 +1050,7 @@ export const settingsMessages = {
 
 export const requestMessages = {
   offline: "Cannot reach the Warden gateway. Check that it is running and try again.",
+  sessionChanged: "The session changed. Refresh to check the result before submitting again.",
   readTimeout: "Request timed out; the gateway is responding slowly. Try again later.",
   writeTimeout:
     "Request timed out; the operation may already have taken effect. Refresh to confirm the result first, and do not submit again.",
@@ -1205,6 +1226,8 @@ export const shellMessages = {
 } satisfies SameShape<typeof zh.shellMessages>;
 
 export const updateMessages = {
+  lostProgress: "Progress unavailable. Hiding this window will not cancel installation.",
+  hide: "Hide",
   available: (version: string) => `Version ${version} available`,
   title: (version: string) => `Update to Warden ${version}`,
   current: (version: string) => `Current version ${version}`,

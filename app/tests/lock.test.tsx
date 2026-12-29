@@ -235,3 +235,23 @@ test("整表重读：先发的请求后回来时不覆盖新的结果", async ()
   await first;
   expect(tokens().map((token) => token.name)).toEqual(["新状态"]);
 });
+
+test("锁定后旧会话的成功写响应不能重新填充列表", async () => {
+  gateway.reset();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  gateway.handler = async (call) => {
+    if (call.path === "/api/admin/unlock") return ok({ session: "before-lock" });
+    if (call.path === "/api/admin/lock") return ok({ ok: true });
+    if (call.path.endsWith("/enabled")) {
+      await held;
+      return ok({ id: "old", disabled: true });
+    }
+    return undefined;
+  };
+  await admin.unlock(MASTER, false);
+  const pending = admin.setTokenEnabled("old", false);
+  await admin.lock();
+  release();
+  await expect(pending).rejects.toMatchObject({ kind: "session" });
+});

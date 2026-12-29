@@ -17,7 +17,7 @@ export function Checkbox(props: CheckboxProps) {
     >
       <span
         class={`relative flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
-          props.checked ? `${ACCENT_BG} ${ACCENT_BORDER}` : `border-border ${CONTROL_BG}`
+          props.checked ? `${ACCENT_BG} ${ACCENT_BORDER}` : `border-control-border ${CONTROL_BG}`
         }`}
       >
         {/* 真正的复选框盖在方框上：键盘、读屏和点击都走原生行为，外观由外面的方框画。 */}

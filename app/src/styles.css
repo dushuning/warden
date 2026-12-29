@@ -6,33 +6,71 @@
 /* NSH 的 selected: 状态变体：这里由控件自己标 data-selected。 */
 @custom-variant selected (&:where([data-selected]));
 
-/* 主题 token：取值与 NSH 的默认主题一致（中性灰），名字照旧，页面里的 bg-background、
-   text-muted-foreground 等类名不用改。 */
+/* 窗口、控件与交互状态共享语义色。 */
 :root {
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --muted: oklch(0.97 0 0);
-  /* 比 NSH 默认主题的 0.556 深一点：说明文字多在浅灰的窗口底和侧栏上，原值在那里对比度不到 4.5。 */
-  --muted-foreground: oklch(0.52 0 0);
-  --border: oklch(0.922 0 0);
+  --window: #f7f8fa;
+  --sidebar: #eff1f4;
+  --surface: #ffffff;
+  --action: #1763d6;
+  --action-hover: #004e9f;
+  --action-pressed: #003f82;
+  --action-text: #1763d6;
+  --focus-ring: #1763d6;
+  --control-border: #71717a;
+  --success: #11633d;
+  --warning: #854d0e;
+  --danger: #b42318;
+  --danger-fill: #b42318;
+  --background: #ffffff;
+  --foreground: #181d27;
+  --card: var(--surface);
+  --card-foreground: var(--foreground);
+  --popover: #ffffff;
+  --popover-foreground: var(--foreground);
+  --muted: #f0f3f8;
+  /* 辅助文字还要在浅灰窗口底和侧栏上保持可读。 */
+  --muted-foreground: #596273;
+  --border: #e5e7eb;
 }
 [data-theme="dark"] {
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.269 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --border: oklch(1 0 0 / 0.1);
+  --window: #17191d;
+  --sidebar: #1d2025;
+  --surface: #24272d;
+  --action: #0862bd;
+  --action-hover: #0755a5;
+  --action-pressed: #064784;
+  --action-text: #76a9ff;
+  --focus-ring: #93c5fd;
+  --control-border: #a1a1aa;
+  --success: #6ee7b7;
+  --warning: #fcd34d;
+  --danger: #fda29b;
+  --danger-fill: #b42318;
+  --background: #17191d;
+  --foreground: #f0f2f5;
+  --card: var(--surface);
+  --card-foreground: var(--foreground);
+  --popover: #2d323a;
+  --popover-foreground: var(--foreground);
+  --muted: #2d323a;
+  --muted-foreground: #aab2bf;
+  --border: #343941;
 }
 
 @theme inline {
+  --color-window: var(--window);
+  --color-sidebar: var(--sidebar);
+  --color-surface: var(--surface);
+  --color-action: var(--action);
+  --color-action-hover: var(--action-hover);
+  --color-action-pressed: var(--action-pressed);
+  --color-action-text: var(--action-text);
+  --color-focus-ring: var(--focus-ring);
+  --color-control-border: var(--control-border);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+  --color-danger-fill: var(--danger-fill);
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -110,17 +148,11 @@
    按钮、开关、下拉这类控件用键盘走到时画一圈强调色的环（和系统“键盘导航”的焦点环一样）；
    用鼠标点不出现。输入框的焦点样式是蓝色描边加光晕，由 Input 自己画，不在这里。
    这段不放进 @layer：控件类名里的 outline-none 在 utilities 层，分层的规则压不过它。 */
-:root {
-  --focus-ring: #007aff80;
-}
-[data-theme="dark"] {
-  --focus-ring: #0a84ff99;
-}
 button:focus-visible,
 [role="option"]:focus-visible,
 span:has(> input[type="checkbox"]:focus-visible) {
   outline: 3px solid var(--focus-ring);
-  outline-offset: 1px;
+  outline-offset: 2px;
 }
 /* 整块可点的行（列表行、单选行）：环画在里面。它们贴着卡片的边，卡片又裁掉溢出的内容，
    画在外面的环会被裁掉一半。 */
@@ -280,4 +312,42 @@ div[role="radio"]:focus-visible {
 html[data-platform="mac"],
 html[data-platform="mac"] body {
   background: transparent;
+}
+
+/* At the minimum window size the English filters would push Add onto a third row. */
+@media (max-width: 1020px) {
+  .split-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .split-toolbar .page-tools {
+    display: contents;
+  }
+  .split-toolbar .page-search {
+    display: flex;
+    grid-column: 1 / -1;
+    grid-row: 2;
+    gap: 8px;
+  }
+  .split-toolbar .page-search > :first-child {
+    flex: 1 1 auto;
+  }
+}
+
+/* 审计详情沿右侧打开，短窗口保留足够的正文空间。 */
+.inspector-layer {
+  align-items: flex-end;
+  padding: 0;
+}
+.inspector-layer > [role="dialog"] {
+  height: 100%;
+  width: clamp(480px, 46vw, 720px);
+  border-radius: 0;
+}
+@media (max-width: 900px) {
+  .inspector-layer > [role="dialog"] { width: 100%; }
+  /* 全宽时给 macOS 窗口控制按钮留位。 */
+  html[data-platform="mac"] .inspector-layer > [role="dialog"] > :first-child {
+    padding-left: 92px;
+  }
 }

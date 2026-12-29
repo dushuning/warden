@@ -77,6 +77,7 @@ export function ConnectionDialog(props: { model: ConnectionsModel }) {
   return (
     <Dialog
       open={dialogOpen()}
+      onSave={() => { if (!pending()) void save(); }}
       title={
         parentDraft() ? m.newJumpTitle : editing() ? m.editTitle : ui.addConnection
       }

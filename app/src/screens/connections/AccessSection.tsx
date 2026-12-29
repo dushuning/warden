@@ -73,7 +73,13 @@ export function AccessSection(props: { model: ConnectionsModel }) {
                         {m.retiredConfigPaths(old.configPaths.length)}
                       </Text>
                     ) : null}
-                    <View class="flex-row items-center gap-3">
+                    {old.sudoServices?.map((service) => (
+                      <Text class="font-mono text-xs break-all">{service.name} · {service.operations.join(", ")}</Text>
+                    ))}
+                    {old.configPaths?.map((entry) => (
+                      <Text class="font-mono text-xs break-all">{entry.path} · {entry.access}</Text>
+                    ))}
+                    <View class="flex-row flex-wrap items-center gap-3">
                       {old.commands?.length ? (
                         <Button
                           variant="link"

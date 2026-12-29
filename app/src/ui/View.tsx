@@ -141,9 +141,9 @@ export function Text(props: WithChildren<BoxProps>) {
 }
 
 /** 可滚动区域：外层负责滚动，内层放内容（contentClass 写内容的间距和内边距）。 */
-export function Scroll(props: WithChildren<{ class?: string; contentClass?: string; style?: StyleMap }>) {
+export function Scroll(props: WithChildren<{ ref?: (node: HTMLDivElement) => void; class?: string; contentClass?: string; style?: StyleMap }>) {
   return (
-    <div class={`min-h-0 overflow-y-auto ${props.class ?? ""}`} style={cssStyle(props.style)}>
+    <div ref={(node) => props.ref?.(node)} class={`min-h-0 overflow-y-auto ${props.class ?? ""}`} style={cssStyle(props.style)}>
       <div class={`v ${props.contentClass ?? ""}`}><Slot of={props.children} /></div>
     </div>
   );

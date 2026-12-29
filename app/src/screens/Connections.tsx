@@ -1,10 +1,13 @@
+import { compactPreference, connectionView } from "../lib/listView";
+import { Popover } from "../ui/Popover";
+import { Checkbox } from "../ui/Checkbox";
 // 连接页：列表、筛选和行操作。状态在 connections/model.ts，弹窗在 connections/ 下各自的文件里。
-import { byLanguage } from "../lib/language";
 import { Text, View } from "../ui/View";
 import { type Connection, type Environment, isGuardedEnvironment } from "../lib/api";
-import { connectionMessages as m, shellMessages as sm, uiMessages as ui } from "../lib/messages";
+import { auditMessages as audit, connectionMessages as m, shellMessages as sm, uiMessages as ui } from "../lib/messages";
 import {
   connectionActivity,
+  tokenListUnavailable,
   connections,
   page,
   pendingAuditConnection,
@@ -12,7 +15,7 @@ import {
   refreshConnectionActivity,
   tokens,
 } from "../lib/store";
-import { formatTime } from "../lib/format";
+import { formatTime, recentTime } from "../lib/format";
 import { effect } from "../lib/reactive";
 import { tokensWithAccess } from "../lib/permissions";
 import { Button } from "../ui/Button";
@@ -40,22 +43,24 @@ import { SudoersDialog } from "./connections/SudoersDialog";
 
 // “最近使用”只是辅助信息，不需要像审批那样跟得很紧
 const ACTIVITY_POLL_MS = 30000;
-// 时间显示到分钟：yyyy-mm-dd hh:mm
-const MINUTE_PRECISION = 16;
 // 少于这么多条连接时不提供多选：一两条逐个操作更直接
 const MULTI_SELECT_MIN = 2;
-// 标题行里地方不够时，先截断后面那句“谁能访问”，连接名和环境标记保持完整。
-// 连接名不参与收缩（否则哪怕只收不到一个像素也会折行、变成省略号），只在特别长时限制到这一行的六成。
-const NAME_CLASS = "max-w-[60%] shrink-0 text-[14px] font-semibold line-clamp-1";
+// 连接名、环境和权限提醒留在首行。地址与访问记录分行，长名称悬停可读。
+const NAME_CLASS = "min-w-0 max-w-[60%] text-[14px] font-semibold line-clamp-1";
 const ACCESS_NOTE_CLASS = "min-w-0 text-xs text-muted-foreground line-clamp-1";
-// 标题栏里有搜索框、两个筛选和“新增连接”：按窗口最窄（760）时仍能排在一行来定各自的宽度
+// 窄窗口单独一行放搜索和筛选，搜索框占剩余宽度。
 const SEARCH_WIDTH_CLASS = "w-[176px]";
-// 两个筛选框要放得下各自的占位文字（“全部权限 / All permissions”“全部环境 / All environments”）。
-const PERMISSION_FILTER_WIDTH_CLASS = byLanguage("w-32", "w-36");
-const ENVIRONMENT_FILTER_WIDTH_CLASS = byLanguage("w-24", "w-40");
-
 export function Connections() {
   const model = createConnectionsModel();
+  const { compact, change } = compactPreference();
+  const { folded } = connectionView;
+  const toggleGroup = (key: string) => {
+    const next = new Set(folded());
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    folded.set(next);
+  };
+  const filterCount = () => Number(!!model.permission()) + Number(!!model.environmentFilter());
   effect(() => {
     void refreshConnectionActivity();
     const timer = setInterval(refreshConnectionActivity, ACTIVITY_POLL_MS);
@@ -100,6 +105,7 @@ export function Connections() {
   // 名称、地址纵向排列，让长地址获得剩余宽度；单击整行编辑，测试和删除收进「⋯」与右键菜单。
   const renderRow = (c: Connection) => (
     <ListRow
+      compact={compact()}
       label={ui.editItem(c.name)}
       onPress={() => openDialog(c)}
       actionsLabel={ui.itemActions(c.name)}
@@ -163,14 +169,16 @@ export function Connections() {
       ]}
     >
       <TypeIcon type={c.type} />
-      <View class="flex-1 min-w-0 gap-1">
-        <View class="flex-row items-center gap-2">
+      <View class={compact() ? "flex-1 min-w-0 gap-0.5" : "flex-1 min-w-0 gap-1"}>
+        <View class="flex-row flex-wrap items-center gap-2">
           <Text
+            title={c.name}
             class={`${NAME_CLASS} ${c.disabled ? "text-muted-foreground" : "text-foreground"}`}
           >
             {c.name}
           </Text>
           {c.disabled ? <Tag>{m.disabledTag}</Tag> : null}
+          {compact() && !c.disabled && disabledHop(c) ? <Tag tone="warning">{m.disabledByJump}</Tag> : null}
           {/* 升级时改过权限、还没被人看过的连接：打开编辑就能看到改了什么 */}
           {c.sshRetired ? <Tag tone="warning">{m.retiredTag}</Tag> : null}
           {c.environment ? (
@@ -181,6 +189,18 @@ export function Connections() {
           ) : null}
           {/* 只在这条连接单独开了、而且它确实能写的时候标出来；总开关开着时每条都一样，不必逐条标 */}
           {c.requireWriteApproval && !c.readonly ? <Tag>{m.approvalTag}</Tag> : null}
+        </View>
+        <Text
+          class="font-mono text-xs text-muted-foreground line-clamp-1"
+          tooltip={
+            <Tooltip>
+              <Text class="text-xs text-popover-foreground">{address(c)}</Text>
+            </Tooltip>
+          }
+        >
+          {address(c)}
+        </Text>
+        <View class={compact() ? "sr-only" : "flex-row flex-wrap items-center gap-x-2 gap-y-1"}>
           {/* 这条连接交给了谁：新建的连接默认不在任何令牌的范围里，这里一眼能看出来 */}
           {() => {
             // 停用优先于“谁能访问”：授权还在，但现在谁也访问不了
@@ -191,6 +211,7 @@ export function Connections() {
                   {blocked.id === c.id ? m.disabledAccess : m.disabledByJump}
                 </Text>
               );
+            if (tokenListUnavailable()) return null;
             const access = tokensWithAccess(c, tokens());
             return (
               <Text
@@ -219,7 +240,7 @@ export function Connections() {
           {/* 有没有人还在用：授权给了几个令牌说明不了这一点，早就没人用的连接可以收回授权 */}
           {() => {
             const all = connectionActivity();
-            if (!all || disabledHop(c)) return null;
+            if (!all || disabledHop(c) || tokenListUnavailable()) return null;
             const used = all[c.id];
             return (
               <>
@@ -228,23 +249,13 @@ export function Connections() {
                   class={`shrink-0 ${ACCESS_NOTE_CLASS}`}
                   title={used ? m.lastUsedBy(used.client, formatTime(used.lastUsedAt)) : undefined}
                 >
-                  {used ? m.lastUsed(formatTime(used.lastUsedAt).slice(0, MINUTE_PRECISION)) : m.neverUsed}
+                  {used ? m.lastUsed(recentTime(used.lastUsedAt)) : m.neverUsed}
                 </Text>
               </>
             );
           }}
         </View>
-        <Text
-          class="font-mono text-xs text-muted-foreground line-clamp-1"
-          tooltip={
-            <Tooltip>
-              <Text class="text-xs text-popover-foreground">{address(c)}</Text>
-            </Tooltip>
-          }
-        >
-          {address(c)}
-        </Text>
-        {c.description ? (
+        {c.description && !compact() ? (
           <Text class="text-xs text-muted-foreground line-clamp-1">
             {c.description}
           </Text>
@@ -253,9 +264,10 @@ export function Connections() {
         {() => {
           const result = health()[c.id];
           if (result?.state === "testing")
-            return <PendingText label={ui.testing} />;
+            return <span role="status"><PendingText label={ui.testing} /></span>;
           return result ? (
             <Text
+              title={result.message}
               class={`text-xs leading-5 line-clamp-2 ${result.state === "error" ? DANGER_TEXT : result.state === "ok" ? SUCCESS_TEXT : "text-muted-foreground"}`}
             >
               {`${result.state === "ok" ? ui.healthOk : ui.healthError}${result.at ? ` · ${result.at}` : ""}${result.message ? ` · ${result.message}` : ""}`}
@@ -290,6 +302,8 @@ export function Connections() {
 
   return (
     <Page
+      remember="connections"
+      splitToolbar
       title={sm.nav.connections}
       search={
         <>
@@ -299,26 +313,33 @@ export function Connections() {
             placeholder={m.search}
             widthClass={SEARCH_WIDTH_CLASS}
           />
-          <Select
-            items={[
-              { value: "readonly", title: m.readonly },
-              { value: "writable", title: m.writable },
-            ]}
-            value={permission()}
-            onChange={(value) => permission.set(value)}
-            placeholder={m.all}
-            widthClass={PERMISSION_FILTER_WIDTH_CLASS}
-          />
-          <Select
-            items={[
-              ...ui.environmentItems.filter((item) => item.value),
-              { value: UNMARKED_ENVIRONMENT, title: ui.environmentUnmarked },
-            ]}
-            value={environmentFilter()}
-            onChange={(value) => environmentFilter.set(value)}
-            placeholder={m.allEnvironments}
-            widthClass={ENVIRONMENT_FILTER_WIDTH_CLASS}
-          />
+          <Popover
+            label={audit.filters}
+            title={() => filterCount() ? audit.filtersActive(filterCount()) : audit.filters}
+            widthClass="w-56"
+          >
+            <Select
+              items={[
+                { value: "readonly", title: m.readonly },
+                { value: "writable", title: m.writable },
+              ]}
+              value={permission()}
+              onChange={(value) => permission.set(value)}
+              placeholder={m.all}
+              widthClass="w-full"
+            />
+            <Select
+              items={[
+                ...ui.environmentItems.filter((item) => item.value),
+                { value: UNMARKED_ENVIRONMENT, title: ui.environmentUnmarked },
+              ]}
+              value={environmentFilter()}
+              onChange={(value) => environmentFilter.set(value)}
+              placeholder={m.allEnvironments}
+              widthClass="w-full"
+            />
+            <Checkbox checked={compact()} label={m.compactView} onChange={change} />
+          </Popover>
         </>
       }
       actions={<Button onPress={() => openDialog()}>{ui.addConnection}</Button>}
@@ -469,6 +490,14 @@ export function Connections() {
           groups.map((g) => (
             <ListSection
               title={g.title}
+              collapsed={!filtering() && !selecting() && folded().has(g.key)}
+              accessory={g.title && !filtering() && !selecting() ? (
+                <Button variant="link" size="sm"
+                  label={[folded().has(g.key) ? audit.expand : audit.collapse, g.title].join(" ")}
+                  onPress={() => toggleGroup(g.key)}>
+                  {folded().has(g.key) ? audit.expand : audit.collapse}
+                </Button>
+              ) : undefined}
               subtitle={
                 !g.title
                   ? undefined

@@ -4,7 +4,10 @@ import { Show } from "solid-js";
 import { LANGUAGE } from "../lib/language";
 import { updateMessages as m } from "../lib/messages";
 import {
+  checkInFlight,
   installUpdate,
+  observeProgress,
+  progressLost,
   notesFor,
   openDownloadPage,
   updateDialogOpen,
@@ -29,9 +32,9 @@ export function UpdateDialog() {
     const state = running();
     return state?.phase === "failed" ? (m.failed[state.error ?? ""] ?? m.failed.other) : "";
   };
-  // 下载和安装期间不能关：关了也停不下来，只会让人以为已经取消。
+  // 进度失联时允许收起，明确告知用户安装仍可能继续。
   const close = () => {
-    if (!busy()) updateDialogOpen.set(false);
+    if (!busy() || progressLost()) updateDialogOpen.set(false);
   };
   return (
     <Dialog
@@ -57,12 +60,19 @@ export function UpdateDialog() {
                 {m.openPage}
               </Button>
             </Show>
-            <Button variant="secondary" disabled={busy()} onPress={close}>
-              {m.later}
-            </Button>
-            <Button disabled={busy()} onPress={() => void installUpdate()}>
-              {failure() ? m.retry : m.install}
-            </Button>
+            <Show when={!progressLost()} fallback={
+              <>
+                <Button variant="secondary" onPress={close}>{m.hide}</Button>
+                <Button onPress={observeProgress}>{m.retry}</Button>
+              </>
+            }>
+              <Button variant="secondary" disabled={busy()} onPress={close}>
+                {m.later}
+              </Button>
+              <Button disabled={busy() || checkInFlight()} onPress={() => void installUpdate()}>
+                {failure() ? m.retry : m.install}
+              </Button>
+            </Show>
           </Show>
         </View>
       }
@@ -86,6 +96,9 @@ export function UpdateDialog() {
         >
           <Text class="text-xs text-muted-foreground">{m.restartHint}</Text>
           <Text class="text-xs text-muted-foreground">{m.verifyHint}</Text>
+        </Show>
+        <Show when={progressLost()}>
+          <div role="status" class="text-sm text-foreground">{m.lostProgress}</div>
         </Show>
         <Show when={running()?.phase === "downloading"}>
           <Text class="text-xs text-foreground">

@@ -1,3 +1,4 @@
+import type { Connection } from "../src/lib/api";
 // 令牌的重命名与临时停用：直接挂令牌页，网关用替身。
 import { render, screen } from "@solidjs/testing-library";
 import { beforeEach, expect, test } from "vitest";
@@ -110,4 +111,29 @@ test("停用后行上标出已停用、菜单变成启用；再启用恢复", as
   chooseMenuItem("启用");
   await waitFor(() => expect(screen.queryByText("已停用")).toBeNull());
   expect((calls("/enabled")[1].body as { enabled: boolean }).enabled).toBe(true);
+});
+
+test("停用已生效但刷新失败，不显示旧状态或重复写入", async () => {
+  mount([base], (call) => call.path === "/api/admin/tokens" ? rejected(503, "busy") : undefined);
+  pressLabel("操作 Claude Code");
+  chooseMenuItem("停用");
+  await waitFor(() => expect(toasts().some((t) => t.text.includes("尚未同步"))).toBe(true));
+  expect(tokens()[0].disabled).toBe(true);
+  expect(calls("/enabled")).toHaveLength(1);
+});
+
+test("不同环境按令牌收紧后的权限分别显示，并响应连接停用", () => {
+  mount([{ ...base, connectionModes: { prod: "readonly" } }]);
+  const db: Connection = {
+    id: "prod", createdAt: base.createdAt, name: "订单", type: "mysql", environment: "production",
+    host: "db.test", port: 3306, username: "reader", readonly: false,
+    hasPassword: true, hasPrivateKey: false, hasPassphrase: false,
+  };
+  connections.set([db, { ...db, id: "test", environment: "test" }]);
+  expect(screen.getByText("生产 · 只读")).toBeTruthy();
+  expect(screen.getByText("测试 · 读写")).toBeTruthy();
+  expect(screen.queryByText("生产 · 读写")).toBeNull();
+  connections.set([{ ...db, disabled: true }]);
+  expect(screen.queryByText("生产 · 只读")).toBeNull();
+  expect(screen.getByText("暂无可用连接")).toBeTruthy();
 });

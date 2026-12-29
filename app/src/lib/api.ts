@@ -40,7 +40,7 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
-    readonly kind: "http" | "network" | "timeout" = "http",
+    readonly kind: "http" | "network" | "timeout" | "session" = "http",
     /** 网关给的错误代号；界面要按错误种类走不同流程时用它，不解析文字。 */
     readonly code?: string,
     /** 具体原因的代码（比 code 细）；文字已经按它换成当前语言，这里留着给测试和日志用。 */
@@ -119,6 +119,10 @@ export async function api<T>(
       data.reason,
     );
   }
+  // The previous session may have completed a write while the next one was opening.
+  if (sentSession && sentSession !== session && method !== "GET") {
+    throw new ApiError(rm.sessionChanged, 0, "session");
+  }
   return data;
 }
 
@@ -184,6 +188,8 @@ interface SessionResult {
   warning?: string;
 }
 export interface Status {
+  auditIncomplete?: boolean;
+  migrationFailed?: boolean;
   requireWriteApproval: boolean;
   /** 总开关开着，或有连接单独开了写确认：这时界面要轮询待审批的请求 */
   approvalsInUse?: boolean;

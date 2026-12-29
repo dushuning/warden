@@ -139,11 +139,13 @@ test("超长操作按需读取全文后才允许确认", async () => {
   await app.waitFor("text:查看完整内容");
   if (app.enabled("text:允许本次"))
     throw new Error("truncated content can be approved unseen");
+  if (app.enabled("text:复制执行内容")) throw new Error("不能把截断片段当全文复制");
   await app.press("text:查看完整内容");
   await app.waitUntil(() =>
     app.texts().some((t) => t.endsWith("; DELETE hidden_suffix")),
   );
   await app.waitUntil(() => app.enabled("text:允许本次"));
+  await app.waitUntil(() => app.enabled("text:复制执行内容"));
   if (app.requests().filter((r) => r.url.endsWith("/large")).length !== 1)
     throw new Error("full content repeatedly loaded");
 });

@@ -73,9 +73,14 @@ export const HTTP_TYPES: ConnectionType[] = [
 ];
 
 // 权限用标签表达，成功／失败颜色只用于实际测试结果。
-/** 只读用中性灰（默认、安全）；SSH 只读外加几条命令用提醒色；读写和不限制用危险色 */
+/**
+ * 只读用中性灰（默认、安全）；能写的用提醒色：数据库读写、SSH 只读外加几条命令（里面可能有重启服务这类写操作）；
+ * 红色只留给管不住的两种：SSH 不限制命令，或者以 root 身份运行（sudo）。
+ */
 export const permissionTone = (c: Connection): TagTone =>
-  c.readonly ? "neutral" : c.type === "ssh" && !c.sshUnrestricted ? "warning" : "danger";
+  c.allowSudo || (c.type === "ssh" && !c.readonly && c.sshUnrestricted)
+    ? "danger"
+    : c.readonly ? "neutral" : "warning";
 // sudo 让同样的命令以 root 身份运行，列表上要看得出来
 export const permissionLabel = (c: Connection): string =>
   permissionModeLabel(c) + (c.allowSudo ? m.sudoBadge : "");

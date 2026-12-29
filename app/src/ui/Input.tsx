@@ -2,7 +2,6 @@
 import { onMount, Show } from "solid-js";
 import eye from "../assets/icons/eye.svg";
 import eyeOff from "../assets/icons/eye-off.svg";
-import { colorScheme } from "../lib/appearance";
 import { uiMessages as m } from "../lib/messages";
 import { signal } from "../lib/reactive";
 import { Icon } from "./Icon";
@@ -67,7 +66,7 @@ export function Input(props: InputProps) {
     cx(
       `motion-colors min-w-0 flex-1 outline-none ${CONTROL_TEXT} text-foreground placeholder:text-muted-foreground border ${ACCENT_BORDER_FOCUS} px-2.5 ${
         props.plain ? "rounded-md bg-transparent" : `rounded-lg ${CONTROL_BG}`
-      } ${props.masked ? "pr-10" : ""} ${props.invalid ? "border-red-600 dark:border-red-400" : "border-border"} ${
+      } ${props.masked ? "pr-10" : ""} ${props.invalid ? "border-danger" : "border-control-border"} ${
         props.multiline ? `${MULTILINE_HEIGHT_CLASS} resize-none py-1.5` : CONTROL_HEIGHT
       }`,
       props.class,
@@ -89,7 +88,7 @@ export function Input(props: InputProps) {
     <div
       class="motion-colors relative flex min-w-0 flex-1 flex-row items-center rounded-lg"
       style={
-        props.focusHalo && focused() ? { "box-shadow": FOCUS_HALO[colorScheme()] } : undefined
+        props.focusHalo && focused() ? { "box-shadow": FOCUS_HALO } : undefined
       }
     >
       <Show

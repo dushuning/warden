@@ -51,21 +51,30 @@ export function setAutoUpdateCheck(enabled: boolean) {
   }
 }
 
-/** 查一次。manual 为真表示是用户点的：这时把“正在检查”和失败显示出来。 */
-export async function checkForUpdate(manual = false): Promise<void> {
-  if (updateChecking()) return;
+// Manual checks join an automatic check already in flight.
+let checking: Promise<void> | undefined;
+export const checkInFlight = signal(false);
+export function checkForUpdate(manual = false): Promise<void> {
+  if (isInstalling()) return Promise.resolve();
   if (manual) {
     updateChecking.set(true);
     updateCheckFailed.set(false);
   }
-  try {
-    updateStatus.set(await updateCheck());
-  } catch (e) {
-    console.warn("[update] check_failed", String(e));
-    if (manual) updateCheckFailed.set(true);
-  } finally {
-    if (manual) updateChecking.set(false);
+  if (!checking) {
+    checkInFlight.set(true);
+    checking = updateCheck().then((status) => {
+      updateStatus.set(status);
+      updateCheckFailed.set(false);
+    }).catch((error) => {
+      console.warn("[update] check_failed", String(error));
+      if (updateChecking()) updateCheckFailed.set(true);
+    }).finally(() => {
+      checking = undefined;
+      checkInFlight.set(false);
+      updateChecking.set(false);
+    });
   }
+  return checking;
 }
 
 let timer: ReturnType<typeof setInterval> | undefined;
@@ -79,26 +88,49 @@ export function startUpdateChecks() {
   timer = setInterval(tick, CHECK_INTERVAL_MS);
 }
 
-/** 开始下载并安装。成功时应用会退出并重新打开，所以这里只管把进度和失败显示出来。 */
+/** 连续几次读不到进度才提示“暂时无法读取”。升级成功时应用会退出重开，通道必然断一下，不该为这一下提示。 */
+const PROGRESS_LOST_AFTER_FAILURES = 2;
+/** 连续读不到这么多次就不再自己重试，留给弹窗里的“重试”。每次失败后等待时间翻倍。 */
+const PROGRESS_MAX_FAILURES = 4;
+const PROGRESS_BACKOFF_BASE = 2;
+export const progressLost = signal(false);
+const isInstalling = () => ["downloading", "installing"].includes(updateRunning()?.phase ?? "");
+let observer = 0;
+
+/** 同一时间只有一轮在读进度（新的一轮让旧的作废）。读不到进度不等于安装失败：安装在 Rust 侧继续。 */
+export function observeProgress() {
+  const mine = ++observer;
+  progressLost.set(false);
+  let failures = 0;
+  async function poll() {
+    if (mine !== observer || !isInstalling()) return;
+    try {
+      const progress = await updateProgress();
+      if (mine !== observer || !isInstalling()) return;
+      failures = 0;
+      progressLost.set(false);
+      updateRunning.set(progress.phase === "idle" ? null : progress);
+    } catch {
+      if (mine !== observer || !isInstalling()) return;
+      failures++;
+      if (failures >= PROGRESS_LOST_AFTER_FAILURES) progressLost.set(true);
+      if (failures >= PROGRESS_MAX_FAILURES) return;
+    }
+    if (isInstalling()) setTimeout(poll, PROGRESS_POLL_MS * PROGRESS_BACKOFF_BASE ** failures);
+  }
+  setTimeout(poll, PROGRESS_POLL_MS);
+}
+
 export async function installUpdate(): Promise<void> {
-  if (updateRunning() && updateRunning()!.phase !== "failed") return;
+  if (isInstalling() || checking) return;
+  progressLost.set(false);
   updateRunning.set({ phase: "downloading", downloaded: 0, total: null, error: null });
   try {
     await updateInstall();
+    observeProgress();
   } catch (e) {
     updateRunning.set({ phase: "failed", downloaded: 0, total: null, error: String(e) });
-    return;
   }
-  const poll = setInterval(async () => {
-    try {
-      const progress = await updateProgress();
-      updateRunning.set(progress);
-      if (progress.phase === "failed" || progress.phase === "idle") clearInterval(poll);
-    } catch {
-      // 应用正在退出重开时通道会断，属于正常情况。
-      clearInterval(poll);
-    }
-  }, PROGRESS_POLL_MS);
 }
 
 /** 段落之间以空行分隔。 */

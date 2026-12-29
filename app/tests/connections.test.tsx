@@ -1,3 +1,4 @@
+import { connectionView, tokenQuery, scrollPositions } from "../src/lib/listView";
 // 连接页的行为清单。逐条对应 NSH 版的 paths / permissions / data-connections 测试，
 // 以及 ux、experience 里与连接有关的用例；每一条都是修过的问题或定下的交互。
 import { fireEvent, render, screen } from "@solidjs/testing-library";
@@ -9,6 +10,7 @@ import {
   page,
   pendingAuditConnection,
   refreshConnectionActivity,
+  resetSessionData,
   status,
   toasts,
   tokens,
@@ -238,7 +240,9 @@ test("升级时改成只读的连接：列表上有标记，表单里说明改�
   expect(valueOf("额外允许的命令")).toBe("");
   pressText("把原名单填入额外命令");
   expect(valueOf("额外允许的命令")).toBe("rm\ntail");
-  // 处理过就不再提示
+  // 只恢复命令不能同时确认旧服务设置。
+  await waitForText(/mms.service · status, restart/);
+  pressText("知道了");
   await waitFor(() => expect(hasText("这条连接的权限在升级时调整过")).toBe(false));
   pressText("保存");
   const body = await savedBody();
@@ -901,9 +905,11 @@ test("按环境筛选，未标记单独一项；筛选时拖动只在看得见�
   mount(rows, allTypes);
   gateway.handler = (call) =>
     call.path === "/api/admin/connections/order" ? ok({ ok: true }) : undefined;
+  if (!hasLabel("全部环境")) pressLabel("筛选");
   chooseOption("全部环境", "未标记");
   expect(rowNames()).toEqual(["没标的库"]);
   await waitForText("显示 1 / 4 个连接");
+  if (!hasLabel("全部环境")) pressLabel("筛选");
   chooseOption("全部环境", "准生产");
   expect(rowNames()).toEqual(["预发库", "预发缓存"]);
   const restore = layoutRows();
@@ -1029,7 +1035,8 @@ test("停用连接：行上标出已停用和 AI 不可访问，经它跳转的�
   pressLabel("操作 跳板机");
   expect(menuItem("启用")).toBeUndefined();
   chooseMenuItem("停用");
-  await waitFor(() => expect(row("跳板机")).toContain("已停用AI 不可访问"));
+  await waitFor(() => expect(row("跳板机")).toContain("已停用"));
+  expect(row("跳板机")).toContain("AI 不可访问");
   expect(row("内网库")).toContain("跳板机已停用，AI 不可访问");
   expect(toasts().some((item) => item.text.includes("AI 暂时不能访问它"))).toBe(true);
   pressLabel("操作 跳板机");
@@ -1067,6 +1074,7 @@ test("多选：点整行是勾选而不是打开编辑；全选只选筛选后�
   expect(checked("甲")).toBe(true);
   expect(screen.queryByText("编辑连接")).toBeNull();
   await waitForText("已选 1 条");
+  if (!hasLabel("全部环境")) pressLabel("筛选");
   chooseOption("全部环境", "测试");
   pressText("全选");
   await waitForText("已选 2 条");
@@ -1363,4 +1371,31 @@ test("单条连接的写确认：只读时不出现，可写时能开并随保�
   expect(screen.queryAllByText(/设置里已对所有连接开启/)).toHaveLength(1);
   expect(everywhere.getAttribute("aria-checked") ?? String(everywhere.checked)).toBe("true");
   expect(enabled("写操作需人工确认")).toBe(false);
+});
+
+test("折叠分组后搜索自动展开，清除后恢复，锁定清空页面状态", () => {
+  mount([{ ...dbFixture, name: "订单主库", group: "订单系统" }], allTypes);
+  pressLabel("收起 订单系统");
+  expect(hasText("订单主库")).toBe(false);
+  typeInto("搜索名称、地址或类型", "订单");
+  expect(hasText("订单主库")).toBe(true);
+  clearField("搜索名称、地址或类型");
+  expect(hasText("订单主库")).toBe(false);
+  tokenQuery.set("Claude");
+  scrollPositions.set("tokens", 260);
+  resetSessionData();
+  expect(connectionView.folded().size).toBe(0);
+  expect(scrollPositions.size).toBe(0);
+  expect(tokenQuery()).toBe("");
+  expect(connections()).toEqual([]);
+});
+
+test("紧凑视图保留地址并收起备注，切回标准视图恢复", () => {
+  mount([{ ...dbFixture, description: "用于对账" }], allTypes);
+  pressLabel("筛选");
+  pressLabel("紧凑视图");
+  expect(hasText("用于对账")).toBe(false);
+  expect(document.body.textContent).toContain(dbFixture.host);
+  pressLabel("紧凑视图");
+  expect(hasText("用于对账")).toBe(true);
 });

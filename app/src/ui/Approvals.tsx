@@ -1,3 +1,5 @@
+import { copyText } from "../lib/clipboard";
+import { auditMessages as audit } from "../lib/messages";
 // Poll globally, independently of the current page. Stale or disconnected dialogs cannot grant permission.
 import { computed, effect, signal } from "../lib/reactive";
 import { Text, View } from "./View";
@@ -14,7 +16,7 @@ import { ready, gatewayHealth, status, types, toastError } from "../lib/store";
 import { Dialog } from "./Dialog";
 import { Button } from "./Button";
 import { Tag } from "./Tag";
-import { ACCENT_BG, WARNING_DOT, WARNING_TEXT } from "./theme";
+import { MUTED_DOT, WARNING_DOT, WARNING_TEXT } from "./theme";
 const SECOND_MS = 1000;
 const POLL_MS = 1000;
 const MAX_POLL_FAILURES = 3;
@@ -172,7 +174,7 @@ export function Approvals() {
             </Text>
             <View class="h-1 overflow-hidden rounded-full bg-black/10 dark:bg-white/15">
               <View
-                class={`h-1 rounded-full ${urgent() ? WARNING_DOT : ACCENT_BG}`}
+                class={`h-1 rounded-full ${urgent() ? WARNING_DOT : MUTED_DOT}`}
                 style={{
                   width: `${remainingRatio() * 100}%`,
                   // 每秒更新一次，过渡拉满一秒，看起来是匀速缩短而不是一格一格跳
@@ -211,21 +213,31 @@ export function Approvals() {
           <>
             {/* 谁、在哪条连接上：环境单独做成标签，只有受保护的环境才用警示色 */}
             <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">
-              <Text class="text-sm font-semibold text-foreground">{r.token}</Text>
+              <Text class="break-all text-[13px] text-muted-foreground">{r.token}</Text>
               <Text class="text-xs text-muted-foreground">{m.target}</Text>
-              <Text class="text-sm font-semibold text-foreground">
+              <Text class="text-base font-semibold text-foreground break-all">
                 {r.connection}
               </Text>
               <Text class="text-xs text-muted-foreground">
                 {types().find((t) => t.value === r.kind)?.label || r.kind}
               </Text>
-              <Tag tone={guarded ? "warning" : "neutral"}>{environment}</Tag>
+              <Tag strong={guarded} tone={guarded ? "warning" : "neutral"}>{environment}</Tag>
             </View>
             {/* 要判断的就是这条语句：放在最前面，字号比说明文字大一档 */}
             <View class="gap-1.5">
-              <Text class="text-xs text-muted-foreground">
-                {r.kind === SSH_KIND ? m.operationCommand : m.operationStatement}
-              </Text>
+              <View class="flex-row items-center justify-between">
+                <Text class="text-xs text-muted-foreground">
+                  {r.kind === SSH_KIND ? m.operationCommand : m.operationStatement}
+                </Text>
+                <Button variant="link" size="sm" disabled={needsFull() || remaining() <= 0}
+                  onPress={() => {
+                    if (current()?.id !== r.id || needsFull() || remaining() <= 0) return;
+                    const detail = full();
+                    void copyText(detail?.id === r.id ? detail.content : r.content);
+                  }}>
+                  {audit.copy}
+                </Button>
+              </View>
               <View class="rounded-lg border border-border bg-background px-3 py-2.5">
                 <Text
                   class="whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-[13px] leading-5 text-foreground"

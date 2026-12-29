@@ -1,6 +1,8 @@
+import { createEffect, onCleanup } from "solid-js";
+import { scrollPositions } from "../lib/listView";
 // 紧凑页面骨架：可拖动标题、搜索与动作，共享可滚动内容区。
 import { TITLEBAR_INSET } from "../lib/platform";
-import { WINDOW_BG } from "./theme";
+import { cx, WINDOW_BG } from "./theme";
 import { Tooltip } from "./Tooltip";
 import { Scroll, Slot, Text, View, type Children } from "./View";
 
@@ -14,15 +16,33 @@ export interface PageProps {
   search?: Children;
   /** 阅读型页面限制行长；连接、审计等列表继续使用可用宽度。 */
   readable?: boolean;
+  /** Narrow windows keep the primary action on the title row. */
+  splitToolbar?: boolean;
+  remember?: "connections" | "tokens" | "audit";
+  contentReady?: boolean;
 }
 
 const HEADER_MIN_TOP = 20;
 
 export function Page(props: PageProps) {
+  let scroller: HTMLDivElement | undefined;
+  let restored = false;
+  createEffect(() => {
+    const key = props.remember;
+    if (!key || !scroller || props.contentReady === false) return;
+    const node = scroller;
+    if (!restored) {
+      node.scrollTop = scrollPositions.get(key) ?? 0;
+      restored = true;
+    }
+    const remember = () => scrollPositions.set(key, node.scrollTop);
+    node.addEventListener("scroll", remember);
+    onCleanup(() => node.removeEventListener("scroll", remember));
+  });
   return (
     <View class={`flex-1 ${WINDOW_BG}`}>
       <div
-        class="flex shrink-0 flex-row flex-wrap items-center justify-between gap-x-4 gap-y-3 px-6 pb-4"
+        class={cx("flex shrink-0 flex-row flex-wrap items-center justify-between gap-x-4 gap-y-3 px-6 pb-4", props.splitToolbar && "split-toolbar")}
         style={{ "padding-top": `${Math.max(HEADER_MIN_TOP, TITLEBAR_INSET)}px` }}
         // 只有点在这一行本身（空白处）才拖动窗口；点在搜索框和按钮上照常操作。
         data-tauri-drag-region=""
@@ -52,12 +72,12 @@ export function Page(props: PageProps) {
             <Text class="whitespace-nowrap text-[22px] font-semibold text-foreground">{props.title}</Text>
           </View>
         </View>
-        <View class="flex-row flex-wrap items-center gap-2">
-          <Slot of={props.search} />
+        <div class="page-tools flex min-w-0 flex-wrap items-center gap-2">
+          <div class="page-search contents"><Slot of={props.search} /></div>
           <Slot of={props.actions} />
-        </View>
+        </div>
       </div>
-      <Scroll class="flex-1" contentClass="anim-page px-6 pb-6 gap-4">
+      <Scroll ref={(node) => (scroller = node)} class="flex-1" contentClass="anim-page px-6 pb-6 gap-4">
         <View class={`gap-4 ${props.readable ? "w-full max-w-[840px]" : ""}`}><Slot of={props.children} /></View>
       </Scroll>
     </View>

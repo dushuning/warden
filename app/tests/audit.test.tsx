@@ -1,3 +1,6 @@
+import { render, screen, fireEvent } from "@solidjs/testing-library";
+import { expect } from "vitest";
+import { resetSessionData } from "../src/lib/store";
 // 移植自 desktop/tests/audit.test.tsx（NSH 版）：步骤和断言照旧，夹具入口换成夹具函数。
 import { auditFixture } from "./fixtures/audit";
 import { auditActivityFixture } from "./fixtures/auditactivity";
@@ -131,6 +134,43 @@ const taskedPage = {
   status: 200,
   body: JSON.stringify({ total: TASKED.length, items: TASKED }),
 };
+
+test("审计切页保留搜索，直接查看指定连接和锁定后清空旧条件", async () => {
+  const field = () => screen.getByPlaceholderText(auditMessages.search) as HTMLInputElement;
+  const first = render(() => <Audit />);
+  fireEvent.input(field(), { target: { value: "orders" } });
+  first.unmount();
+  const second = render(() => <Audit />);
+  expect(field().value).toBe("orders");
+  second.unmount();
+  pendingAuditConnection.set("生产库");
+  const third = render(() => <Audit />);
+  expect(field().value).toBe("");
+  fireEvent.input(field(), { target: { value: "private" } });
+  third.unmount();
+  resetSessionData();
+  const fourth = render(() => <Audit />);
+  expect(field().value).toBe("");
+  fourth.unmount();
+});
+
+test("审计详情按任务内的可见顺序切换并保持边界", async () => {
+  const app = await open(auditFixture, {
+    platform: "macos", width: 1100, height: 720, network: { "*": taskedPage },
+  });
+  await app.waitFor("text:SELECT a1");
+  await app.press("text:SELECT a1");
+  const panel = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  const step = (key: string) => panel.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+  step("ArrowUp");
+  if (!panel.textContent?.includes("SELECT a1")) throw Error("越过首条");
+  step("ArrowDown");
+  if (!panel.textContent?.includes("SELECT a2")) throw Error("任务内顺序错误");
+  await app.press("label:下一条");
+  if (!panel.textContent?.includes("SELECT a3")) throw Error("按钮未更新详情");
+  step("ArrowDown");
+  if (!panel.textContent?.includes("SELECT b1")) throw Error("未切换至下一个任务");
+});
 
 test("同任务合成一组，不同令牌的同名 id 不合并", async () => {
   const app = await open(auditFixture, {

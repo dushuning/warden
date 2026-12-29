@@ -4,6 +4,11 @@
 import { HOME_LABEL, IS_WINDOWS, MOD_KEY_LABEL, PATH_SEPARATOR } from "../platform";
 
 export const uiMessages = {
+  auditIncomplete: "本次运行中有审计记录写入失败，历史可能不完整。请检查磁盘空间和网关日志。",
+  migrationFailed: "SSH 权限升级未保存。请检查磁盘空间和网关日志，处理后重新解锁。",
+  listsFailed: "部分列表读取失败，请重新读取。",
+  listsLoading: "正在读取列表…",
+  tokenSyncFailed: "已保存，令牌列表尚未同步。",
   copied: "已复制",
   clearSelection: (name: string) => `清除${name}`,
   environmentLabel: "环境",
@@ -34,6 +39,10 @@ export const uiMessages = {
   accessDenied: (tables: number, columns: number) =>
     `；${[tables ? `${tables} 张表` : "", columns ? `${columns} 列` : ""].filter(Boolean).join("、")}不可读`,
   accessSshUnrestricted: "不限制",
+  // 令牌行上的权限标签：地方小，不写条数
+  accessSshExtraTag: "额外命令",
+  accessSudoTag: "sudo",
+  accessNoneActive: "暂无可用连接",
   productionSuffix: "（生产）",
   stagingSuffix: "（准生产）",
   accessSummaryTitle: "这个令牌实际能做什么",
@@ -210,6 +219,13 @@ export const auditMessages = {
   detailEnvironment: "环境",
   // 筛选收在标题栏的面板里；生效的条件在列表上方逐个列出
   filters: "筛选",
+  // 没有任何筛选时列表上方的快捷入口
+  quickDenied: "只看拒绝",
+  quickErrors: "只看失败",
+  quickWrites: "只看写操作",
+  // 详情面板里翻到相邻记录的两个按钮（读屏用的名字）
+  previousEntry: "上一条",
+  nextEntry: "下一条",
   filtersActive: (count: number) => `筛选 · ${count}`,
   filterChip: (kind: string, value: string) => `${kind}：${value}`,
   filterConnection: "连接",
@@ -381,6 +397,7 @@ testShort: "测试",
     "在查看命令之外再放行这些命令。按开头匹配、不检查参数：写了 git branch 就也放行 git branch -D。它们可能改动服务器，只写确实需要的。",
   sshExtraShort: (count: number) => `只读 + ${count} 条命令`,
   sshExtraMenu: "额外允许的命令…",
+  compactView: "紧凑视图",
   sshRulesText:
     "可以用管道、;、&& 串联，每一段都须是查看命令或上面列出的命令。引号里的内容原样交给命令，可以写正则；引号外不允许重定向和子命令。查看命令里会改系统的参数（如 git branch -D、journalctl --vacuum）会被拒绝。列出的命令若是 find、awk、curl 这类能执行其他命令或写文件的程序，AI 也就能通过它们做别的事；这些检查不是系统沙箱，请使用低权限的远程账号。",
   // 升级到“查看命令 + 额外命令”时被停用的内容，在连接表单里提示一次
@@ -652,6 +669,9 @@ export const tokenMessages = {
   revokedHint: (count: number) => `${count} 个，不能再访问任何连接`,
   expiryLabel: "有效期",
   durationMinutes: "有效分钟数",
+  // 向导顶部的授权结论里带上有效期：“有效期 90 天”“有效期 60 分钟”
+  expirySummary: (text: string) => `有效期 ${text}`,
+  expiryMinutes: (minutes: string) => `${minutes} 分钟`,
   durationHint: "正整数分钟；60 为一小时，1440 为一天。",
   expiryInvalid: "请输入正整数分钟数（最长十年）",
   expiryItems: [
@@ -1005,6 +1025,7 @@ export const settingsMessages = {
 
 export const requestMessages = {
   offline: "连不上 Warden 网关，请检查运行状态后重试。",
+  sessionChanged: "会话已变化，操作可能已生效。请刷新确认结果，勿重复提交。",
   readTimeout: "请求超时，网关响应较慢，请稍后重试。",
   writeTimeout: "请求超时，操作可能已经生效。请先刷新确认结果，勿重复提交。",
   invalidResponse: "网关响应格式异常，请重试。",
@@ -1169,6 +1190,8 @@ export const shellMessages = {
 };
 
 export const updateMessages = {
+  lostProgress: "暂时无法读取进度。收起窗口不会取消安装。",
+  hide: "收起",
   // 侧栏底部的提醒，要短
   available: (version: string) => `有新版本 ${version}`,
   title: (version: string) => `升级到 Warden ${version}`,

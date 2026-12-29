@@ -1,9 +1,9 @@
+import { resetListViews } from "./listView";
 // 全局状态：网关状态、当前页、各页共用的数据、Toast 队列。
 // 页面组件只读写这里的信号，接口调用集中在这里，避免每页各自拉一遍。
 import { computed, signal } from "./reactive";
 import {
   admin,
-  ApiError,
   type Connection,
   type ConnectionActivity,
   type ConnectionType,
@@ -11,6 +11,8 @@ import {
   type Token,
   type TypeInfo,
 } from "./api";
+import { batch } from "solid-js";
+import { listResource } from "./listResource";
 import { latestOnly } from "./latest";
 import { workflowMessages as w } from "./messages";
 
@@ -22,7 +24,28 @@ export const gatewayHealth = signal<"checking" | "online" | "offline">(
   "checking",
 );
 export const page = signal<Page>("connections");
-export const types = signal<TypeInfo[]>([]);
+const typeList = listResource<TypeInfo>(() => admin.types());
+const connectionList = listResource<Connection>(() => admin.connections());
+const tokenList = listResource<Token>(() => admin.tokens());
+const lists = [typeList, connectionList, tokenList];
+export const types = typeList.items;
+export const connections = connectionList.items;
+export const tokens = tokenList.items;
+export const reloadConnections = connectionList.read;
+export const reloadTokens = tokenList.read;
+export const listFailure = computed(() => lists.some((list) => list.failed()));
+export const listPending = computed(() => lists.some((list) => list.pending()));
+// “缺”指一次都没读到过（还在读，或读失败了）：这时不能把空列表当成“确实没有”来显示。
+// 读到过之后再刷新失败不算缺，屏幕上留着上一次的结果。
+/** 连接页要用的两份（类型、连接）里有没读到的 */
+export const connectionListsMissing = computed(() => [typeList, connectionList].some(missing));
+/** 令牌列表没读到：连接行上“谁能访问”这类要靠它算的说明先不显示 */
+export const tokenListUnavailable = computed(() => missing(tokenList));
+/** 三份里任意一份没读到：令牌页三份都要用，顶部的读取提示也看它 */
+export const anyListMissing = computed(() => lists.some(missing));
+function missing(list: (typeof lists)[number]) {
+  return !list.loaded() && (list.pending() || list.failed());
+}
 
 /** 别的页面要求打开「接入 AI」向导：令牌页挂载时读到就打开并清掉 */
 export const pendingNewConnection = signal(false);
@@ -43,7 +66,7 @@ export interface IssueResume {
 }
 export const issueResume = signal<IssueResume | null>(null);
 
-export const connections = signal<Connection[]>([]);
+
 // 审计详情跳转时仅带连接名称，不在页面间传递凭据。
 /** One-shot navigation keeps token IDs out of global text searches and handles duplicate names. */
 export const pendingAuditToken = signal<{ id: string; name: string } | null>(
@@ -52,7 +75,7 @@ export const pendingAuditToken = signal<{ id: string; name: string } | null>(
 /** 从连接页跳到审计页并只看这条连接：审计页挂载时读到就用它做筛选并清掉 */
 export const pendingAuditConnection = signal<string | null>(null);
 export const connectionSearch = signal("");
-export const tokens = signal<Token[]>([]);
+
 /** 解锁后的首轮数据是否到齐：首次使用引导要区分“还没拉到”和“确实是空的” */
 export const dataLoaded = signal(false);
 
@@ -80,6 +103,7 @@ export async function refreshStatus() {
     previous.loggedIn &&
     (!next.unlocked || !next.loggedIn)
   ) {
+    resetSessionData();
     lockReason.set(next.unlocked ? w.sessionReason : w.lockedReason);
   }
   if (next.unlocked && next.loggedIn) lockReason.set("");
@@ -94,17 +118,37 @@ export function markGatewayOffline() {
   gatewayHealth.set("offline");
 }
 
-/** 解锁后一次把各页共用的数据拉齐；审计量大，由审计页自己按页拉 */
-export async function loadAll() {
-  const [t, c, k] = await Promise.all([
-    admin.types(),
-    admin.connections(),
-    admin.tokens(),
-  ]);
-  types.set(t);
-  connections.set(c);
-  tokens.set(k);
-  dataLoaded.set(true);
+let sessionGeneration = 0;
+export function resetSessionData() {
+  sessionGeneration++;
+  beginConnectionActivity();
+  batch(() => {
+    for (const list of lists) list.reset();
+    dataLoaded.set(false);
+    connectionActivity.set(null);
+    issueResume.set(null);
+    pendingIssue.set(false);
+    pendingNewConnection.set(false);
+    pendingAuditToken.set(null);
+    pendingAuditConnection.set(null);
+    connectionSearch.set("");
+    resetListViews();
+    toasts.set([]);
+  });
+}
+
+async function readLists(selected: typeof lists) {
+  const generation = sessionGeneration;
+  const results = await Promise.allSettled(selected.map((list) => list.read()));
+  if (generation !== sessionGeneration) return;
+  dataLoaded.set(lists.every((list) => list.loaded()));
+  for (const result of results) if (result.status === "rejected") throw result.reason;
+}
+
+export const loadAll = () => readLists(lists);
+export async function retryFailedLists() {
+  const failed = lists.filter((list) => list.failed() && !list.pending());
+  if (failed.length) await readLists(failed).catch(toastError);
 }
 
 /** 首轮数据没拉到时，隔多久再试、最多试几次。回环请求偶尔失败，几秒内不恢复就不是重试能解决的。 */
@@ -112,20 +156,24 @@ const LOAD_RETRY_DELAY_MS = 1500;
 const LOAD_RETRY_ATTEMPTS = 5;
 
 /**
- * 解锁已经成功、只是列表没读到时在后台补拉。不补的话主界面会带着空列表打开（看起来像“还没有连接”），
- * 而且没有任何入口能重新读取，只能锁定再解锁。会话失效（又锁上了）就停：那时锁屏会重新走一遍。
+ * 解锁已经成功、只是列表没读到时在后台补拉。不补的话主界面会带着空列表打开（看起来像“还没有连接”）。
+ * 只重读失败的那几份，而且只在失败是暂时性的（断线、超时、网关忙）时才重试；别的失败重试也没用，
+ * 留给主界面顶部的“重新读取”。会话换了（又锁上了）就停：那时锁屏会重新走一遍。
  */
 export async function retryLoadAll() {
-  for (let attempt = 0; attempt < LOAD_RETRY_ATTEMPTS; attempt++) {
+  const generation = sessionGeneration;
+  for (let attempt = 1; attempt <= LOAD_RETRY_ATTEMPTS; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, LOAD_RETRY_DELAY_MS));
-    try {
-      await loadAll();
-      console.log("[store] initial_load_recovered", { attempt: attempt + 1 });
+    if (generation !== sessionGeneration) return;
+    const retry = lists.filter((list) => list.retryable() && !list.pending());
+    if (!retry.length) return;
+    await readLists(retry).catch(() => undefined);
+    if (generation !== sessionGeneration) return;
+    if (!listFailure()) {
+      console.log("[store] initial_load_recovered", { attempt });
       return;
-    } catch (e) {
-      console.warn("[store] initial_load_retry_failed", { attempt: attempt + 1 });
-      if (e instanceof ApiError && e.kind === "http") return;
     }
+    console.warn("[store] initial_load_retry_failed", { attempt });
   }
 }
 
@@ -142,22 +190,6 @@ export async function refreshConnectionActivity() {
   } catch {
     console.warn("[store] connection_activity_failed");
   }
-}
-
-// 连续两次操作各触发一次整表重读时，先发的那次可能后回来；只认最后发出的，列表才不会退回旧状态。
-const beginConnectionsReload = latestOnly();
-const beginTokensReload = latestOnly();
-
-export async function reloadConnections() {
-  const isCurrent = beginConnectionsReload();
-  const next = await admin.connections();
-  if (isCurrent()) connections.set(next);
-}
-
-export async function reloadTokens() {
-  const isCurrent = beginTokensReload();
-  const next = await admin.tokens();
-  if (isCurrent()) tokens.set(next);
 }
 
 export const typeLabel = (v: ConnectionType) =>

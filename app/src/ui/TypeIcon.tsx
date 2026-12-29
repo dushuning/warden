@@ -30,7 +30,7 @@ export function TypeIcon(props: { type: string; size?: "md" | "sm" }) {
   const style = () => STYLE[props.type] ?? FALLBACK;
   const size = () => SIZE[props.size ?? "md"];
   return (
-    <div class={`flex shrink-0 items-center justify-center ${size().box} ${style().bg}`}>
+    <div class={`flex shrink-0 saturate-75 items-center justify-center ${size().box} ${style().bg}`}>
       <Icon src={style().icon} class={`${size().icon} text-white`} />
     </div>
   );

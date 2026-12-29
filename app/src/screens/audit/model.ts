@@ -1,3 +1,5 @@
+import { viewSession, scrollPositions } from "../../lib/listView";
+import { onCleanup } from "solid-js";
 // 审计页的全部状态和操作（不含界面）：筛选、分页、自动刷新、任务汇总、导出，以及记录的分组和显示用的纯函数。
 // 界面在 screens/Audit.tsx。
 import { reviewMessages as review } from "../../lib/messages";
@@ -274,43 +276,66 @@ export const DETAIL_CELL = "w-1/2 flex-row items-center gap-2 pr-4";
 export const DETAIL_LABEL = "w-12 text-xs text-muted-foreground";
 export const isSlow = (a: AuditItem) => (a.duration_ms ?? 0) >= SLOW_QUERY_MS;
 
-/** 审计页的全部状态和操作。在页面里创建一次，界面从它取用。 */
-export function createAuditModel() {
-  const reviewOpen = signal(false);
-  const initialToken = pendingAuditToken();
-  pendingAuditToken.set(null);
-  const selectedToken = signal<{ id: string; name: string } | null>(
-    initialToken,
-  );
+function createAuditFilters() {
+  const selectedToken = signal<{ id: string; name: string } | null>(null);
   // 「只看此任务」：带上令牌 id，因为任务 id 跨令牌可能重复
   const selectedTask = signal<{
     id: string;
     title: string;
     tokenId: string;
   } | null>(null);
-  // 只看此任务时顶部的整任务汇总；页面只装得下 50 条，汇总得问后端
-  const taskSummary = signal<TaskSummary | null>(null);
   const collapsedKeys = signal<Set<string>>(new Set());
   const client = signal<string | null>(null);
   const actor = signal<"ai" | "admin" | "all">("ai");
   // 从连接页的「查看审计记录」过来时带着连接名
-  const connection = signal<string | null>(pendingAuditConnection());
-  pendingAuditConnection.set(null);
+  const connection = signal<string | null>(null);
   const status = signal<string | null>(null);
   const slowOnly = signal(false);
   const operation = signal<"read" | "write" | null>(null);
   const pageNo = signal(1);
-  const total = signal(0);
-  const items = signal<AuditItem[]>([]);
-  const loading = signal(false);
   const search = signal("");
-  const appliedSearch = signal("");
+  const showConnectionActivity = signal(false);
   const range = signal<string | null>(null);
   // 指定日期：两个框默认都是今天，改到合法才发请求
   const rangeStart = signal(dateText(new Date()));
   const rangeEnd = signal(dateText(new Date()));
-  const rangeError = signal("");
   const environment = signal<string | null>(null);
+  return {
+    selectedToken, selectedTask, collapsedKeys, client, actor, connection,
+    status, slowOnly, operation, pageNo, search, range, rangeStart, rangeEnd,
+    environment, showConnectionActivity,
+  };
+}
+
+const filters = new WeakMap<object, ReturnType<typeof createAuditFilters>>();
+
+/** 审计页的全部状态和操作。在页面里创建一次，界面从它取用。 */
+export function createAuditModel() {
+  const reviewOpen = signal(false);
+  const initialToken = pendingAuditToken();
+  pendingAuditToken.set(null);
+  const initialConnection = pendingAuditConnection();
+  pendingAuditConnection.set(null);
+  const session = viewSession;
+  if (initialToken || initialConnection) {
+    filters.delete(session);
+    scrollPositions.delete("audit");
+  }
+  const state = filters.get(session) ?? createAuditFilters();
+  filters.set(session, state);
+  const {
+    selectedToken, selectedTask, collapsedKeys, client, actor, connection,
+    status, slowOnly, operation, pageNo, search, range, rangeStart, rangeEnd,
+    environment, showConnectionActivity,
+  } = state;
+  if (initialToken) selectedToken.set(initialToken);
+  if (initialConnection) connection.set(initialConnection);
+  const appliedSearch = signal(search());
+  const taskSummary = signal<TaskSummary | null>(null);
+  const total = signal(0);
+  const items = signal<AuditItem[]>([]);
+  const loading = signal(false);
+  const rangeError = signal("");
   /**
    * 时间筛选换成发给网关的起止时间。指定日期按本地日历算：结束那天整天都算在内。
    * 日期没填对时返回 null——这时不发请求，保留屏幕上已有的结果，等用户改对。
@@ -328,9 +353,8 @@ export function createAuditModel() {
       return null;
     }
   };
-  const showConnectionActivity = signal(false);
   const loadError = signal("");
-  let lastSearch = "";
+  let lastSearch = search();
   const filtering = () =>
     !!(
       showConnectionActivity() ||
@@ -538,7 +562,8 @@ export function createAuditModel() {
       return next;
     });
 
-  load(1);
+  onCleanup(() => { beginRequest(); });
+  void load();
   // 防抖只订阅搜索词，输入过程中不重建原生编辑器，也不对每个字符发请求。
   effect(() => {
     const value = search();
@@ -569,7 +594,7 @@ export function createAuditModel() {
 
   effect(() =>
     keymap.bind("mod+r", () => {
-      if (!loading()) void load();
+      if (!loading() && !detail() && !reviewOpen()) void load();
     }),
   );
 

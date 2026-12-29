@@ -1,3 +1,4 @@
+import { tokenQuery } from "../../lib/listView";
 // 令牌页的全部状态和操作（不含界面）：签发向导、授权范围、再次接入、续期、改名、诊断。
 // 页面和各个弹窗共用同一份，所以放在一处创建；界面在 screens/Tokens.tsx。
 import { signal, effect } from "../../lib/reactive";
@@ -19,13 +20,13 @@ import {
 import { confirm, createDiscardGuard } from "../../lib/confirm";
 import { formatTime } from "../../lib/format";
 import { diagnose, type Diagnosis } from "../../lib/diagnose";
+import { createTokenManagement, syncTokens } from "./management";
 import { BASE } from "../../lib/gateway";
 import {
   connections,
   page,
   issueResume,
   pendingIssue,
-  reloadTokens,
   status,
   toast,
   toastError,
@@ -113,7 +114,7 @@ export type WizardStep = "tool" | "permissions" | "install";
 export const STEPS: WizardStep[] = ["tool", "permissions", "install"];
 
 // 与网关的上限一致：先在界面上拦住，免得提交后才报错
-export const TOKEN_NAME_MAX_CHARS = 60;
+export { TOKEN_NAME_MAX_CHARS } from "./management";
 // 连接达到这么多条，授权范围里才出现搜索框（与连接页开始按类型分组是同一个数）
 export const SCOPE_SEARCH_MIN = FLAT_LIST_LIMIT;
 
@@ -177,7 +178,7 @@ export function createTokensModel() {
   const name = signal("");
   const nameEdited = signal(false);
   const all = signal(false);
-  const query = signal("");
+  const query = tokenQuery;
   const actionError = signal("");
   const canDiscard = createDiscardGuard();
   let originalScope = "";
@@ -190,16 +191,6 @@ export function createTokensModel() {
   const busy = signal(false);
   // 编辑已有令牌的范围
   const editTarget = signal<Token | null>(null);
-  // 续期 / 设置有效期
-  const renewTarget = signal<Token | null>(null);
-  const renewExpirySelection = signal("90");
-  const renewing = signal(false);
-  const renewError = signal("");
-  // 重命名
-  const renameTarget = signal<Token | null>(null);
-  const renameValue = signal("");
-  const renameBusy = signal(false);
-  const renameError = signal("");
   // 再次接入前验证主密码（或粘贴旧令牌原文）
   const accessTarget = signal<Token | null>(null);
   const masterPassword = signal("");
@@ -221,7 +212,7 @@ export function createTokensModel() {
   // 新令牌有效期（天）；"0" 表示永久
   const expiry = signal(DEFAULT_EXPIRY);
   const customMinutes = signal("60");
-  const renewMinutes = signal("60");
+  const management = createTokenManagement();
 
   function resetScope(t?: Token) {
     scopeQuery.set("");
@@ -324,9 +315,12 @@ export function createTokensModel() {
         validity.at,
       );
       console.log("[tokens] 已签发", created.name);
+      // Never put the newly issued secret in the global list.
+      const { token: _secret, ...summary } = created;
+      tokens.update((items) => [summary, ...items.filter((item) => item.id !== summary.id)]);
       issued.set(created);
       step.set("install");
-      await reloadTokens().catch(toastError);
+      await syncTokens();
     } catch (e) {
       actionError.set((e as Error).message);
     } finally {
@@ -486,98 +480,6 @@ export function createTokensModel() {
     }
   }
 
-  function openRenew(t: Token) {
-    renewExpirySelection.set(t.expiresAt ? "90" : "0");
-    renewMinutes.set("60");
-    renewError.set("");
-    renewTarget.set(t);
-  }
-  function closeRenew() {
-    if (!renewing()) renewTarget.set(null);
-  }
-  async function renew() {
-    const t = renewTarget();
-    if (!t || renewing()) return;
-    renewing.set(true);
-    renewError.set("");
-    try {
-      const validity = expiryRequest(renewExpirySelection(), renewMinutes());
-      await admin.renewToken(t.id, validity.days, validity.at);
-      console.log("[tokens] 已修改有效期", t.name);
-      renewTarget.set(null);
-      toast(m.renewed, "success");
-      await reloadTokens().catch(toastError);
-    } catch (e) {
-      renewError.set((e as Error).message);
-    } finally {
-      renewing.set(false);
-    }
-  }
-
-  function openRename(t: Token) {
-    renameValue.set(t.name);
-    renameError.set("");
-    renameTarget.set(t);
-  }
-  function closeRename() {
-    if (!renameBusy()) renameTarget.set(null);
-  }
-  async function rename() {
-    const t = renameTarget();
-    if (!t || renameBusy()) return;
-    const next = renameValue().trim();
-    if (!next) return renameError.set(m.renameEmpty);
-    if ([...next].length > TOKEN_NAME_MAX_CHARS)
-      return renameError.set(m.renameTooLong(TOKEN_NAME_MAX_CHARS));
-    // 没改就不发请求，也不在审计里留一条“改名为自己”
-    if (next === t.name) return renameTarget.set(null);
-    renameBusy.set(true);
-    renameError.set("");
-    try {
-      await admin.renameToken(t.id, next);
-      console.log("[tokens] 已重命名", t.name, next);
-      renameTarget.set(null);
-      toast(m.renamed, "success");
-      await reloadTokens().catch(toastError);
-    } catch (e) {
-      renameError.set((e as Error).message);
-    } finally {
-      renameBusy.set(false);
-    }
-  }
-
-  /** 临时停用或重新启用：和吊销不同，随时可以恢复，所以不需要确认 */
-  async function setEnabled(t: Token, enabled: boolean) {
-    try {
-      await admin.setTokenEnabled(t.id, enabled);
-      console.log("[tokens] 启用状态", t.name, enabled);
-      toast(enabled ? m.enabledToast(t.name) : m.disabledToast(t.name), "success");
-      await reloadTokens();
-    } catch (e) {
-      toastError(e);
-    }
-  }
-
-  async function revoke(t: Token) {
-    if (
-      !(await confirm(
-        m.revokeTitle,
-        m.revokeBody(t.name),
-        m.revokeConfirm,
-        true,
-      ))
-    )
-      return;
-    try {
-      await admin.revokeToken(t.id);
-      console.log("[tokens] 已吊销", t.name);
-      toast(w.revoked, "success");
-      await reloadTokens();
-    } catch (e) {
-      toastError(e);
-    }
-  }
-
   // 接入说明页的「接入 AI…」跳过来时直接打开向导。
   // 必须放在上面所有状态都声明之后：打开向导会用到 scope 等后面才声明的常量，放早了组件一挂载就抛错。
   if (pendingIssue()) {
@@ -624,14 +526,7 @@ export function createTokensModel() {
     scopeState,
     busy,
     editTarget,
-    renewTarget,
-    renewExpirySelection,
-    renewing,
-    renewError,
-    renameTarget,
-    renameValue,
-    renameBusy,
-    renameError,
+    ...management,
     accessTarget,
     masterPassword,
     savedToken,
@@ -648,7 +543,6 @@ export function createTokensModel() {
     showRevoked,
     expiry,
     customMinutes,
-    renewMinutes,
     resetScope,
     openIssue,
     closeWizard,
@@ -669,14 +563,6 @@ export function createTokensModel() {
     revealAccess,
     scanClients,
     installClient,
-    openRenew,
-    closeRenew,
-    renew,
-    openRename,
-    closeRename,
-    rename,
-    setEnabled,
-    revoke,
   };
 }
 

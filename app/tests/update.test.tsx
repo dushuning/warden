@@ -10,6 +10,8 @@ import {
   autoUpdateCheck,
   checkForUpdate,
   notesFor,
+  installUpdate,
+  progressLost,
   setAutoUpdateCheck,
   updateCheckFailed,
   updateDialogOpen,
@@ -29,6 +31,7 @@ beforeEach(() => {
   page.set("connections");
   updateStatus.set(null);
   updateRunning.set(null);
+  progressLost.set(false);
   updateDialogOpen.set(false);
   updateCheckFailed.set(false);
   setAutoUpdateCheck(true);
@@ -172,4 +175,38 @@ test("自动检查失败时不显示任何错误", async () => {
   await checkForUpdate();
   expect(updateCheckFailed()).toBe(false);
   expect(updateStatus()).toBeNull();
+});
+
+test("手动检查复用尚未完成的自动检查", async () => {
+  let resolve!: (value: typeof NEW_VERSION) => void;
+  bridgeDouble.updateCheck.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+  const automatic = checkForUpdate();
+  const manual = checkForUpdate(true);
+  expect(bridgeDouble.updateCheck).toHaveBeenCalledTimes(1);
+  resolve(NEW_VERSION);
+  await Promise.all([automatic, manual]);
+  expect(updateStatus()?.available?.version).toBe(NEW_VERSION.available.version);
+});
+
+test("读取进度瞬断后恢复，不重复安装", async () => {
+  vi.useFakeTimers();
+  try {
+    bridgeDouble.updateProgress
+      .mockRejectedValueOnce(new Error("temporary"))
+      .mockRejectedValueOnce(new Error("temporary"));
+    gateway.update.progress = { phase: "installing", downloaded: 1, total: 1, error: null };
+    await installUpdate();
+    // 断一下不提示：升级成功、应用退出重开时也会断这一下
+    await vi.advanceTimersByTimeAsync(500);
+    expect(progressLost()).toBe(false);
+    // 连着两次读不到才提示；等待时间逐次翻倍
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(progressLost()).toBe(true);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(progressLost()).toBe(false);
+    expect(updateRunning()?.phase).toBe("installing");
+    expect(bridgeDouble.updateInstall).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
 });

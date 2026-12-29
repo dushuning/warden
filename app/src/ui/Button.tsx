@@ -25,13 +25,13 @@ export type ButtonVariant =
 export type ButtonSize = "md" | "sm";
 
 const BOX: Record<ButtonVariant, string> = {
-  primary: `${ACCENT_BG} hover:opacity-90 active:opacity-75`,
+  primary: `${ACCENT_BG} hover:bg-action-hover active:bg-action-pressed`,
   secondary: `border border-border ${CONTROL_BG} ${SUBTLE_BG_HOVER} active:opacity-75`,
-  destructive: "bg-red-600 dark:bg-red-500 hover:opacity-90 active:opacity-75",
+  destructive: "bg-danger-fill hover:brightness-90 active:brightness-75",
   // 文字按钮：表格操作列用，不要背景、不要边框
-  link: "hover:opacity-70 active:opacity-50",
+  link: "hover:underline active:underline",
   // 删除、吊销这类文字按钮：系统里破坏性操作一律红字
-  dangerLink: "hover:opacity-70 active:opacity-50",
+  dangerLink: "hover:underline active:underline",
   // 侧栏项：选中态浅灰圆角底
   ghost: `${SUBTLE_BG_HOVER} ${SUBTLE_BG_SELECTED} active:opacity-75`,
   toggle: `border border-border ${CONTROL_BG} ${SUBTLE_BG_HOVER} active:opacity-75`,
@@ -52,9 +52,8 @@ const SIZE: Record<ButtonSize, { box: string; label: string }> = {
   sm: { box: "h-7 px-2.5 rounded-md", label: "text-xs font-medium" },
 };
 
-// 透明高光叠在主题强调色上，让明暗模式共用同一层轻微立体感。
+// 保留边缘阴影，按钮文字下的填充色保持不变。
 const PRIMARY_SHEEN: JSX.CSSProperties = {
-  "background-image": "linear-gradient(180deg, #ffffff14 0%, #0000000a 100%)",
   "box-shadow": "0 1px 2px #0000001a, inset 0 1px 0 #ffffff26",
 };
 

@@ -20,11 +20,17 @@ import {
   gatewayPort,
   page,
   pendingNewConnection,
+  listFailure,
+  listPending,
+  connectionListsMissing,
+  anyListMissing,
+  retryFailedLists,
   refreshStatus,
   status,
   toastError,
   type Page,
 } from "../lib/store";
+import { Button } from "../ui/Button";
 import { BrandMark } from "../ui/BrandMark";
 import { Icon } from "../ui/Icon";
 import { ACCENT_TEXT,
@@ -246,8 +252,24 @@ export function Shell() {
         </View>
       </View>
       <View class="flex-1">
-        {/* 切页时重建页面组件：每页的筛选、草稿等状态只在本页停留期间有效。 */}
+        <Show when={status()?.auditIncomplete || status()?.migrationFailed}>
+          <div role="alert" class="px-6 pb-2 pt-8 text-sm text-warning">
+            <Show when={status()?.auditIncomplete}><p>{ui.auditIncomplete}</p></Show>
+            <Show when={status()?.migrationFailed}><p>{ui.migrationFailed}</p></Show>
+          </div>
+        </Show>
+        <Show when={listFailure() || anyListMissing()}>
+          <div role="status" aria-busy={listPending()} class="flex items-center gap-3 px-6 pb-2 pt-8 text-sm text-foreground">
+            <span>{listPending() ? ui.listsLoading : ui.listsFailed}</span>
+            <Button size="sm" variant="secondary" disabled={listPending()} onPress={retryFailedLists}>{ui.retry}</Button>
+          </div>
+        </Show>
+        {/* 切页时重建页面组件：弹窗、草稿等状态只在本页停留期间有效。连接、令牌、审计三页的筛选和滚动位置
+            例外，放在 lib/listView.ts 里，保留到锁定为止，切回来还在。 */}
         <Switch>
+          <Match when={(connectionListsMissing() && page() === "connections") || (anyListMissing() && page() === "tokens")}>
+            <View class="flex-1" />
+          </Match>
           <Match when={page() === "connections"}>
             <Connections />
           </Match>

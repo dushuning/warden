@@ -5,7 +5,7 @@ import { Menu, type MenuItem } from "../lib/menu";
 import { Button } from "./Button";
 import { Checkbox } from "./Checkbox";
 import { Icon } from "./Icon";
-import { CARD_BG, SEPARATOR, SUBTLE_BG, SUBTLE_BG_HOVER } from "./theme";
+import { CARD_BG, ROW_HIGHLIGHT, SEPARATOR, SUBTLE_BG, SUBTLE_BG_HOVER } from "./theme";
 import { Slot, Text, View, type Children } from "./View";
 
 export interface ListSectionProps {
@@ -234,6 +234,8 @@ export interface ListRowProps {
   /** 整行的无障碍名（整行可点时用它区分同名行，测试也靠它定位） */
   label?: string;
   compact?: boolean;
+  highlighted?: boolean;
+  rowRef?: (node: HTMLDivElement) => void;
   /** 有就在行尾放「⋯」并支持右键 */
   actions?: () => RowAction[];
   /** 「⋯」按钮的无障碍名 */
@@ -249,15 +251,18 @@ export interface ListRowProps {
 
 /** 一行；传 onPress 就整行可点 */
 export function ListRow(props: ListRowProps) {
+  // 事件触发时只读取当前处理函数，避免在组件作用域外创建响应式计算。
+  const press = () => props.selection?.onToggle ?? props.onPress;
   return (
     <View
-      class={`${props.compact ? "min-h-[48px] py-2" : "min-h-[64px] py-3"} shrink-0 flex-row items-center gap-3 border-b ${SEPARATOR} ${props.actions ? "pl-4 pr-2" : "px-4"} ${props.reorder?.active ? REORDER_ACTIVE : props.selection?.checked ? SUBTLE_BG : props.onPress || props.selection ? `motion-colors ${SUBTLE_BG_HOVER} active:opacity-70` : ""}`}
+      class={`${props.compact ? "min-h-[48px] py-2" : "min-h-[64px] py-3"} shrink-0 flex-row items-center gap-3 border-b ${SEPARATOR} ${props.actions ? "pl-4 pr-2" : "px-4"} ${props.reorder?.active ? REORDER_ACTIVE : props.highlighted ? ROW_HIGHLIGHT : props.selection?.checked ? SUBTLE_BG : props.onPress || props.selection ? `motion-colors ${SUBTLE_BG_HOVER} active:opacity-70` : ""}`}
       ref={(node) => {
+        props.rowRef?.(node);
         if (props.reorder) node.setAttribute(REORDER_ATTRIBUTE, props.reorder.id);
       }}
       accessibilityLabel={props.label}
       radioChecked={props.radioChecked}
-      onPress={props.selection ? props.selection.onToggle : props.onPress}
+      onPress={press()}
       onContextMenu={
         props.actions ? (position) => void Menu.popup(toMenu(props.actions!()), position) : undefined
       }

@@ -18,6 +18,7 @@ interface Asked {
 /** 每个用例之间把全局状态恢复成刚启动的样子，免得上一个用例的连接、令牌、当前页漏到下一个。 */
 export async function resetStores() {
   const store = await import("../src/lib/store");
+  store.resetSessionData();
   store.status.set(null);
   store.gatewayHealth.set("checking");
   store.page.set("connections");

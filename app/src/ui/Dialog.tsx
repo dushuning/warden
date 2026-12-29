@@ -1,3 +1,4 @@
+import { bindKey } from "../lib/keymap";
 // 对话框样式件：居中弹窗 + 标题 + 内容 + 底部按钮。
 //
 // 键盘焦点归弹窗管：打开时焦点进到弹窗里，Tab 只在弹窗内循环，关闭后回到打开前的位置。
@@ -11,6 +12,10 @@ export interface DialogProps {
   open: boolean;
   title: string;
   onClose: () => void;
+  onSave?: () => void;
+  inspector?: boolean;
+  scrollKey?: string | number;
+  onNavigate?: (step: -1 | 1) => void;
   /** Three shared sizes keep compact confirmations and long request previews consistent. */
   size?: "compact" | "standard" | "wide";
   children?: Children;
@@ -76,6 +81,10 @@ window.addEventListener("keydown", (event) => {
 
 export function Dialog(props: DialogProps) {
   let panel: HTMLDivElement | undefined;
+  let body: HTMLDivElement | undefined;
+  effect(() => {
+    if (props.scrollKey != null && body) body.scrollTop = 0;
+  });
   effect(() => {
     if (!props.open) return;
     openDialogCount.update((n) => n + 1);
@@ -83,11 +92,15 @@ export function Dialog(props: DialogProps) {
     const close = () => props.onClose();
     escapeStack.push(close);
     const returnFocus = document.activeElement;
+    const releaseSave = props.onSave ? bindKey("mod+s", () => {
+      if (panel && topPanel() === panel) props.onSave?.();
+    }) : undefined;
     // 等弹窗挂到页面上：里面有自动聚焦的输入框或按钮就随它，没有才把焦点放到弹窗本身。
     const frame = requestAnimationFrame(() => {
       if (panel && !panel.contains(document.activeElement)) panel.focus();
     });
     return () => {
+      releaseSave?.();
       cancelAnimationFrame(frame);
       openDialogCount.update((n) => Math.max(0, n - 1));
       const index = escapeStack.lastIndexOf(close);
@@ -106,13 +119,19 @@ export function Dialog(props: DialogProps) {
   return (
     <Show when={props.open}>
       {/* 点背景不关闭：表单里可能有没保存的修改。 */}
-      <div class={`v anim-fade fixed inset-0 z-40 items-center justify-center p-4 ${DIALOG_BACKDROP}`}>
+      <div class={`v anim-fade fixed inset-0 z-40 items-center justify-center p-4 ${props.inspector ? "inspector-layer" : ""} ${DIALOG_BACKDROP}`}>
         <div
           // 节点一创建就登记为最上面的弹窗，早于里面的输入框自动聚焦：
           // 否则那次聚焦会被当成“跑出了下面那个弹窗”而被拉回去。
           ref={(node) => {
             panel = node;
             panelStack.push(node);
+          }}
+          onKeyDown={(event) => {
+            if (!props.onNavigate || event.isComposing || event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+            if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+            event.preventDefault();
+            props.onNavigate(event.key === "ArrowUp" ? -1 : 1);
           }}
           role="dialog"
           aria-modal="true"
@@ -122,16 +141,16 @@ export function Dialog(props: DialogProps) {
           class={`v anim-dialog max-w-full overflow-hidden outline-none rounded-xl border ${SEPARATOR} ${WINDOW_BG} shadow-lg ${WIDTH_CLASS[props.size ?? "standard"]}`}
         >
           {/* 照 macOS 表单弹窗：没有右上角关闭叉，关闭靠底部「取消/关闭」和 Esc */}
-          <View class={`border-b ${SEPARATOR} ${CARD_BG} px-5 py-4`}>
+          <View class={`shrink-0 border-b ${SEPARATOR} ${CARD_BG} px-5 py-4`}>
             <Text class="text-[15px] font-semibold text-popover-foreground">{props.title}</Text>
           </View>
           <Show when={summary() != null}>
             <View class={`border-b px-5 py-3 ${SEPARATOR}`}>{summary()}</View>
           </Show>
-          <Scroll class="px-5" style={{ maxHeight: bodyMaxHeight() }} contentClass="gap-4 py-4">
+          <Scroll ref={(node) => (body = node)} class={props.inspector ? "px-5 flex-1" : "px-5"} style={{ maxHeight: props.inspector ? undefined : bodyMaxHeight() }} contentClass="gap-4 py-4">
             <Slot of={props.children} />
           </Scroll>
-          <View class={`flex-row justify-end gap-2 border-t ${SEPARATOR} ${CARD_BG} px-5 py-4`}>
+          <View class={`shrink-0 flex-row flex-wrap items-center justify-end gap-2 border-t ${SEPARATOR} ${CARD_BG} px-5 py-4`}>
             <Slot of={props.footer} />
           </View>
         </div>

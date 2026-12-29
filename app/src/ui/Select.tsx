@@ -135,7 +135,7 @@ export function Select(props: SelectProps) {
         class={`flex min-w-0 flex-1 flex-row items-center outline-none ${HEIGHT_CLASS} ${
           props.plain
             ? "justify-end gap-1.5"
-            : `justify-between rounded-lg border border-border ${CONTROL_BG} px-2.5`
+            : `justify-between rounded-lg border border-control-border ${CONTROL_BG} px-2.5`
         }`}
         onClick={() => (open() ? close() : show())}
         onKeyDown={onKeyDown}

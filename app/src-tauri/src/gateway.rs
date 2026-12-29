@@ -19,6 +19,11 @@ const SESSION_HEADER: &str = "X-Warden-Session";
 const JSON_CONTENT_TYPE: &str = "application/json";
 /// 与命令行客户端的管理请求期限一致：测试连接等操作可能要等远端超时。
 const ADMIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(70);
+/// 测试连接要逐跳等远端应答，页面给它留了 90 秒（`app/src/lib/api.ts`）。转发必须等得比页面久：
+/// 否则转发先断，页面报“连不上网关”，而不是测试本身的结果。
+const CONNECTION_TEST_TIMEOUT: Duration = Duration::from_secs(100);
+/// 测试连接的两个接口（未保存的 `connections/test`、已保存的 `connections/<id>/test`）都以它结尾。
+const CONNECTION_TEST_PATH_SUFFIX: &str = "/test";
 /// 钥匙串解锁要等人在系统的验证框里确认。页面给这一步留了 130 秒（`app/src/lib/api.ts` 的
 /// `KEYCHAIN_TIMEOUT_MS`），转发必须等得比页面久：否则 70 秒时转发先断，页面报“连不上网关”，
 /// 而人随后确认，保险箱解锁了，会话却没人接收，界面还停在锁屏。
@@ -249,10 +254,12 @@ fn admin_url(port: u16, path: &str) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
-/// 钥匙串解锁以外的请求用客户端的默认期限。
+/// 转发期限要长于页面对钥匙串解锁和连接测试的等待时间。
 fn request_timeout(url: &reqwest::Url) -> Duration {
     if url.path().ends_with(KEYCHAIN_PATH_SUFFIX) {
         KEYCHAIN_REQUEST_TIMEOUT
+    } else if url.path().ends_with(CONNECTION_TEST_PATH_SUFFIX) {
+        CONNECTION_TEST_TIMEOUT
     } else {
         ADMIN_REQUEST_TIMEOUT
     }
@@ -387,6 +394,14 @@ mod tests {
     #[test]
     fn the_keychain_unlock_waits_longer_than_other_requests() {
         let timeout = |path: &str| request_timeout(&admin_url(7799, path).unwrap());
+        assert_eq!(
+            timeout("/api/admin/connections/test"),
+            CONNECTION_TEST_TIMEOUT
+        );
+        assert_eq!(
+            timeout("/api/admin/connections/c1/test"),
+            CONNECTION_TEST_TIMEOUT
+        );
         assert_eq!(
             timeout("/api/admin/unlock-keychain"),
             KEYCHAIN_REQUEST_TIMEOUT

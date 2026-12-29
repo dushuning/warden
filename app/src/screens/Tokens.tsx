@@ -1,3 +1,5 @@
+import { Show } from "solid-js";
+import { AccessSummary } from "./tokens/AccessSummary";
 // AI 令牌页：签发、验证主密码后再次接入、限定连接范围与吊销。
 import { Text, View } from "../ui/View";
 import {
@@ -13,8 +15,8 @@ import {
   shellMessages as sm,
 } from "../lib/messages";
 import { copyText } from "../lib/clipboard";
-import { formatTime } from "../lib/format";
-import { accessLineText, accessLines, isWideAccess } from "../lib/permissions";
+import { formatTime, recentTime } from "../lib/format";
+import { accessLineText, accessLines, isWideAccess, tokenUsable } from "../lib/permissions";
 import { mcpAddCommand } from "../lib/gateway";
 import {
   connections,
@@ -96,7 +98,7 @@ function ClientList(props: {
               <View
                 class={`h-4 w-4 rounded-full ${chosen ? `border-[5px] ${ACCENT_BORDER}` : "border border-border"}`}
               />
-              <View class="flex-1 min-w-0 gap-0.5">
+              <View class="flex-1 min-w-0 gap-1">
                 <View class="flex-row items-center gap-3">
                   <Text class="text-[13px] font-medium text-foreground">
                     {c.name}
@@ -247,20 +249,25 @@ export function Tokens() {
               ]
         }
       >
-        {/* 一行一条授权：名称在上，范围、使用情况、收紧和到期收成一行副文本，与连接列表的行结构一致 */}
+        {/* 区分配置的范围和此刻实际可用的权限。 */}
         <View
-          class="flex-1 min-w-0 gap-0.5"
+          class="flex-1 min-w-0 gap-1"
           tooltip={
             <Tooltip>
               <Text class="text-xs text-popover-foreground">{m.rowTooltip(t.name, t.prefix, formatTime(t.createdAt))}</Text>
             </Tooltip>
           }
         >
-          <Text
-            class={`text-[13px] font-medium line-clamp-1 ${t.revoked || t.disabled ? "text-muted-foreground" : "text-foreground"}`}
-          >
-            {t.name}
-          </Text>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Text
+              class={`text-[14px] font-semibold line-clamp-1 ${t.revoked || t.disabled ? "text-muted-foreground" : "text-foreground"}`}
+            >
+              {t.name}
+            </Text>
+            <Show when={tokenUsable(t, expiryNow())}>
+              <AccessSummary token={t} />
+            </Show>
+          </View>
           <View class="flex-row flex-wrap items-center gap-x-1.5">
             <Text
               class={`text-xs ${!t.revoked && s.empty ? WARNING_TEXT : "text-muted-foreground"}`}
@@ -271,10 +278,10 @@ export function Tokens() {
             {() => {
               const used = activity()[t.id];
               return (
-                <Text class="text-xs text-muted-foreground">
+                <Text class="text-xs text-muted-foreground" title={formatTime(used?.lastUsedAt)}>
                   {used?.lastUsedAt
                     ? am.recent(
-                        formatTime(used.lastUsedAt).slice(0, 16),
+                        recentTime(used.lastUsedAt, expiryNow()),
                         used.via,
                       )
                     : activityLoaded()
@@ -292,7 +299,9 @@ export function Tokens() {
               </>
             ) : null}
             {() => {
-              const e = t.revoked ? null : expiryLabel(t, expiryNow());
+              const e = t.revoked ? null : expiryLabel(t, expiryNow()) ?? {
+                text: m.permanent, className: "text-muted-foreground",
+              };
               return e ? (
                 <>
                   <Text class="text-xs text-muted-foreground">·</Text>
@@ -303,13 +312,11 @@ export function Tokens() {
           </View>
         </View>
         {/* 行内操作统一放在右侧，紧挨「⋯」；放在名称左边会把过期令牌的名称挤离对齐线 */}
-        {() =>
-          renewalDue(t, expiryNow()) ? (
-            <Button variant="secondary" size="sm" onPress={() => openRenew(t)}>
-              {w.renewedInline}
-            </Button>
-          ) : null
-        }
+        <Show when={renewalDue(t, expiryNow())}>
+          <Button variant="secondary" size="sm" onPress={() => openRenew(t)}>
+            {w.renewedInline}
+          </Button>
+        </Show>
         {t.revoked ? (
           <Badge tone="muted">{m.revokedTitle}</Badge>
         ) : t.disabled ? (
@@ -320,7 +327,7 @@ export function Tokens() {
   };
 
   // 授权结论固定在弹窗顶部：连接一多，列表下方的摘要要滚动才看得到，而它正是确认前最该看的一句
-  const scopeSummaryLine = () => {
+  const scopeSummaryLine = (includeExpiry = false) => {
     const allowed = connections().filter(
       (c) => all() || selected().includes(c.id),
     );
@@ -332,6 +339,16 @@ export function Tokens() {
         class={`text-xs leading-5 ${writable ? WARNING_TEXT : "text-muted-foreground"}`}
       >
         {ui.scopeSummary(allowed.length, writable)}
+        {includeExpiry ? (
+          <span class="text-muted-foreground">
+            {" · "}
+            {m.expirySummary(
+              expiry() === "duration"
+                ? m.expiryMinutes(customMinutes())
+                : (m.expiryItems.find((item) => item.value === expiry())?.title ?? ""),
+            )}
+          </span>
+        ) : null}
       </Text>
     );
   };
@@ -496,6 +513,7 @@ export function Tokens() {
 
   return (
     <Page
+      remember="tokens"
       title={sm.nav.tokens}
       search={
         <SearchInput
@@ -572,7 +590,7 @@ export function Tokens() {
           issuing() ? (
             <View class="gap-1.5">
               <StepBar labels={m.steps} index={STEPS.indexOf(step())} />
-              {() => (step() === "permissions" ? scopeSummaryLine() : null)}
+              {() => (step() === "permissions" ? scopeSummaryLine(true) : null)}
             </View>
           ) : undefined
         }
