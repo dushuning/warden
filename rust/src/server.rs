@@ -31,12 +31,10 @@ const EDITABLE_FIELDS: &[&str] = &[
     "description",
     "environment",
     "via",
-    "commandAllowlist",
-    "sshPolicy",
+    policy::EXTRA_COMMANDS,
+    policy::SSH_UNRESTRICTED,
     "deniedPaths",
-    "sudoServices",
     "allowSudo",
-    "configPaths",
     "basePath",
     "authHeader",
     "httpPaths",
@@ -365,6 +363,123 @@ fn adopt_sealed_settings(s: &mut State) {
         crate::log("settings_save_failed", &e.to_string());
     }
 }
+/// Fields of the SSH permission model before `policy::SshAccess`.
+const RETIRED_SSH_FIELDS: &[&str] = &[
+    "sshPolicy",
+    "commandAllowlist",
+    "sudoServices",
+    "configPaths",
+];
+/// What the migration took out of force, kept on the connection so that the interface can say
+/// what changed and offer the old command list back as extra commands. Nothing reads it to decide
+/// anything.
+const SSH_RETIRED_FIELD: &str = "sshRetired";
+/// Rewrites SSH connections saved under the earlier permission model into the current one. Runs
+/// on every unlock and does nothing once no connection carries the old fields.
+///
+/// The earlier model had three command modes, a list of sudo-managed services and a list of
+/// allowed directories. Two of the modes carry over unchanged:
+/// - view only → read-only;
+/// - unrestricted → unrestricted.
+///
+/// The rest has no counterpart, and the rule for each is "never leave the AI with more than the
+/// user had agreed to without the user seeing it":
+/// - a custom command list (it replaced the view commands) → read-only. Writes it allowed are
+///   gone; the view commands it did not list are now available. The list is kept, out of force.
+/// - an empty custom list meant "refuse everything" → read-only *and disabled*, so that it
+///   still runs nothing until someone looks.
+/// - sudo-managed services → out of force, kept for reference.
+/// - allowed directories were a restriction, so dropping them widens what can be reached →
+///   the connection is disabled until someone has reviewed it.
+///
+/// Each changed connection gets an audit record and a note the interface shows on it.
+fn migrate_ssh_access(s: &mut State) {
+    let mut data = s.vault.data.clone();
+    let mut records: Vec<(Value, reasons::Reason)> = Vec::new();
+    for c in data["connections"].as_array_mut().into_iter().flatten() {
+        let carries_old = RETIRED_SSH_FIELDS.iter().any(|field| !c[*field].is_null());
+        // Older still: saved before the mode field existed, when a connection that was not
+        // read-only ran anything. In the current model "not read-only" is always spelled out by
+        // one of the two access fields, so a connection with neither is one of those.
+        let predates_modes = c["readonly"] != true
+            && c[policy::SSH_UNRESTRICTED] != true
+            && c[policy::EXTRA_COMMANDS].is_null();
+        if c["type"] != "ssh" || !(carries_old || predates_modes) {
+            continue;
+        }
+        let list = |field: &str| c[field].as_array().cloned().unwrap_or_default();
+        let (commands, services, directories) = (
+            list("commandAllowlist"),
+            list("sudoServices"),
+            list("configPaths"),
+        );
+        // Read the old fields the way the old check did: restricted when the flag was set or the
+        // mode was the custom list; a custom list when the mode said so or a list was present.
+        let was_restricted =
+            c["readonly"].as_bool().unwrap_or(false) || c["sshPolicy"] == "allowlist";
+        let had_custom_list =
+            was_restricted && (c["sshPolicy"] == "allowlist" || !commands.is_empty());
+        let mut retired = serde_json::Map::new();
+        let mut disable = false;
+        if had_custom_list {
+            retired.insert("commands".into(), json!(commands));
+            if commands.is_empty() {
+                disable = true;
+                records.push((c.clone(), reasons::event_ssh_empty_list_disabled()));
+            } else {
+                records.push((
+                    c.clone(),
+                    reasons::event_ssh_custom_list_retired(commands.len()),
+                ));
+            }
+        }
+        if !services.is_empty() {
+            retired.insert("sudoServices".into(), json!(services));
+            records.push((
+                c.clone(),
+                reasons::event_ssh_sudo_services_retired(services.len()),
+            ));
+        }
+        if !directories.is_empty() {
+            retired.insert("configPaths".into(), json!(directories));
+            disable = true;
+            records.push((
+                c.clone(),
+                reasons::event_ssh_directories_retired(directories.len()),
+            ));
+        }
+        let fields = c.as_object_mut().unwrap();
+        for field in RETIRED_SSH_FIELDS {
+            fields.remove(*field);
+        }
+        fields.remove(policy::EXTRA_COMMANDS);
+        if was_restricted {
+            fields.remove(policy::SSH_UNRESTRICTED);
+        } else {
+            fields.insert(policy::SSH_UNRESTRICTED.into(), json!(true));
+        }
+        fields.insert("readonly".into(), json!(was_restricted));
+        if disable {
+            fields.insert("disabled".into(), json!(true));
+        }
+        if !retired.is_empty() {
+            fields.insert(SSH_RETIRED_FIELD.into(), Value::Object(retired));
+        }
+    }
+    if data == s.vault.data {
+        return;
+    }
+    // Until this is written the old fields are still in the vault and the check, which no longer
+    // reads them, treats those connections as read-only: failing here narrows, never widens.
+    if let Err(e) = s.vault.commit(data) {
+        crate::log("ssh_access_migration_failed", &format!("{e:#}"));
+        return;
+    }
+    for (connection, what) in records {
+        crate::log("ssh_access_migrated", text(&connection, "id"));
+        admin_record(&s.audit, "connection_migrated", &connection, what);
+    }
+}
 fn seal_write_approval(s: &mut State, required: bool) -> Result<()> {
     let mut data = s.vault.data.clone();
     data[SEALED_SETTINGS][SEALED_WRITE_APPROVAL] = json!(required);
@@ -374,6 +489,7 @@ fn seal_write_approval(s: &mut State, required: bool) -> Result<()> {
 /// route can hand out a session while the switch still holds what the file said.
 fn session(s: &mut State) -> Value {
     adopt_sealed_settings(s);
+    migrate_ssh_access(s);
     let token = crate::random_token();
     s.sessions.insert(token.clone());
     json!({"ok":true,"session":token})
@@ -653,12 +769,10 @@ fn confirm_move(s: &mut State, body: &Value) -> Result<bool> {
 /// the point is that a human later sees *that* the rules changed, when, and on what.
 const POLICY_FIELDS: &[(&str, &str)] = &[
     ("readonly", "read-only"),
-    ("sshPolicy", "command mode"),
-    ("commandAllowlist", "command list"),
+    (policy::SSH_UNRESTRICTED, "unrestricted commands"),
+    (policy::EXTRA_COMMANDS, "extra commands"),
     ("allowSudo", "sudo"),
-    ("sudoServices", "sudo services"),
     ("deniedPaths", "denied paths"),
-    ("configPaths", "allowed directories"),
     (crate::sql_rules::DENIED_TABLES, "table restrictions"),
     (crate::sql_rules::DENIED_COLUMNS, "column restrictions"),
     ("maskSecrets", "masking of sensitive columns"),
@@ -791,21 +905,11 @@ fn list(s: &State, t: &Value) -> Result<Value> {
                 if !text(c, "basePath").is_empty() { value["basePath"] = c["basePath"].clone(); }
             }
             "redis" => value["db"] = json!(c["database"].as_u64().or_else(||text(c,"database").parse::<u64>().ok()).unwrap_or(0)),
-            "ssh" if effective["readonly"] == true || c["sshPolicy"] == "allowlist" => {
-                let original: Vec<&str> = match c["commandAllowlist"].as_array().filter(|a| c["sshPolicy"] == "allowlist" || !a.is_empty()) {
-                    Some(a) => a.iter().filter_map(Value::as_str).collect(),
-                    None if c["sshPolicy"] == "allowlist" => vec![],
-                    None => policy::DEFAULT_READ_COMMANDS.to_vec(),
-                };
+            "ssh" if policy::SshAccess::of(&effective).restricted() => {
                 value["commandSyntax"] = json!(policy::RESTRICTED_SYNTAX);
-                // Describe exactly the intersection enforced by the two execution checks.
-                value["allowedCommands"] = if t["connectionModes"][text(c, "id")] == "readonly" {
-                    json!(original.iter().flat_map(|original| policy::DEFAULT_READ_COMMANDS.iter().filter_map(move |read| {
-                        let a: Vec<_> = original.split_whitespace().collect();
-                        let b: Vec<_> = read.split_whitespace().collect();
-                        if a.starts_with(&b) { Some(*original) } else if b.starts_with(&a) && !a.is_empty() { Some(*read) } else { None }
-                    })).collect::<Vec<_>>())
-                } else { json!(original) };
+                // View commands first (they also limit arguments), then whatever the user added.
+                // A token tightened to read-only sees no extra entries: `effective` has none.
+                value["allowedCommands"] = json!(policy::SshAccess::of(&effective).entries());
             }
             _ => {}
         }
@@ -825,25 +929,13 @@ fn list(s: &State, t: &Value) -> Result<Value> {
             value["deniedPaths"] = c["deniedPaths"].as_array().map(|a| json!(a)).unwrap_or(json!([]));
             value["pathRestrictionMode"] = json!("auxiliary");
             // The AI needs the exact accepted form, otherwise it guesses sudo variants that are all denied.
-            if let Some(grants) = c["sudoServices"].as_array().filter(|g| !g.is_empty()) {
-                let inspect_only = effective["readonly"] == true;
-                value["sudoServices"] = json!(grants);
-                value["sudoUsage"] = json!(if inspect_only {
-                    "Only sudo systemctl <action> <service> is accepted, and with the current read-only permission only actions that view state can be used"
-                } else {
-                    "Only sudo systemctl <action> <service> (or sudo systemctl daemon-reload) is accepted, with no options, extra services or other commands"
-                });
-            }
             if policy::sudo_allowed(c) {
                 value["sudo"] = json!(true);
-                value["sudoUsage"] = json!(if effective["readonly"] == true || effective["sshPolicy"] == "allowlist" {
+                value["sudoUsage"] = json!(if policy::SshAccess::of(&effective).restricted() {
                     "An allowed command can be prefixed with sudo to run as root (for example sudo tail -n 100 /var/log/messages). Only \"sudo <command>\" is accepted, without options such as -u or -i; each stage of a pipe, ; or && chain can take its own sudo. It cannot be used to read account passwords, sudo rules or private keys."
                 } else {
                     "sudo can be used to run commands as root."
                 });
-            }
-            if let Some(paths) = c["configPaths"].as_array().filter(|p| !p.is_empty()) {
-                value["allowedPaths"] = json!(paths);
             }
         }
         value
@@ -851,7 +943,7 @@ fn list(s: &State, t: &Value) -> Result<Value> {
 }
 /// Compare only permission fields so a stale menu cannot overwrite a newer permission change.
 fn permission_snapshot(c: &Value) -> Value {
-    json!({"readonly":c["readonly"].as_bool().unwrap_or(false),"sshPolicy":c["sshPolicy"],"commandAllowlist":c["commandAllowlist"]})
+    json!({"readonly":c["readonly"].as_bool().unwrap_or(false),"sshUnrestricted":c[policy::SSH_UNRESTRICTED] == true,"extraCommands":c[policy::EXTRA_COMMANDS].as_array().cloned().unwrap_or_default()})
 }
 fn types() -> Value {
     crate::catalog::types()
@@ -888,19 +980,17 @@ fn normalize_modes(body: &Value, s: &State) -> Result<Value> {
     }
     Ok(Value::Object(modes))
 }
-/// Keep the original policy check as well, so SSH custom lists are intersected, never replaced.
+/// The connection as this token sees it. A token can only tighten, and only to read-only: for
+/// SSH that leaves the view commands and nothing the user added on top of them.
 fn effective_connection(t: &Value, c: &Value) -> Value {
-    let mut effective = c.clone();
-    if t["connectionModes"][text(c, "id")] == "readonly" {
-        effective["readonly"] = json!(true);
-        if c["type"] == "ssh" {
-            effective["sshPolicy"] = json!("readonly");
-            effective
-                .as_object_mut()
-                .unwrap()
-                .remove("commandAllowlist");
-        }
+    if t["connectionModes"][text(c, "id")] != "readonly" {
+        return c.clone();
     }
+    if c["type"] == "ssh" {
+        return policy::ssh_view_only(c);
+    }
+    let mut effective = c.clone();
+    effective["readonly"] = json!(true);
     effective
 }
 fn private_key(body: &mut Value) -> Result<()> {
@@ -1046,34 +1136,7 @@ fn draft(body: &mut Value, s: &State) -> Result<Value> {
             }
         }
     }
-    if let Some(value) = next.get("commandAllowlist").filter(|v| !v.is_null()) {
-        let items = value
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!(reasons::allowlist_shape()))?;
-        let mut seen = HashSet::new();
-        let commands: Vec<String> = items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|v| !v.is_empty() && seen.insert(v.to_string()))
-            .map(str::to_string)
-            .collect();
-        next["commandAllowlist"] = if commands.is_empty() && next["sshPolicy"] != "allowlist" {
-            Value::Null
-        } else {
-            json!(commands)
-        };
-    }
-    if text(&next, "type") == "ssh" && !next["sshPolicy"].is_null() {
-        ensure!(
-            ["readonly", "allowlist", "unrestricted"].contains(&text(&next, "sshPolicy")),
-            reasons::ssh_policy_invalid()
-        );
-        next["readonly"] = json!(next["sshPolicy"] == "readonly");
-        if next["sshPolicy"] == "readonly" {
-            next["commandAllowlist"] = Value::Null;
-        }
-    }
+    normalize_ssh_access(&mut next, body)?;
     next["readonly"] = json!(next["readonly"].as_bool().unwrap_or(false));
     if text(&next, "via").is_empty() {
         next["via"] = Value::Null;
@@ -1118,18 +1181,72 @@ fn draft(body: &mut Value, s: &State) -> Result<Value> {
 const MAX_DENIED_PATHS: usize = 50;
 /// The date part of an RFC 3339 timestamp (`2027-02-01`).
 const DATE_CHARS: usize = 10;
-/// Capability grants are enforced by exact comparison at execution time, so malformed or
-/// unknown entries are rejected on save instead of silently never matching. Empty means off.
+/// What an SSH connection lets the AI run, put into the one shape the policy reads (see
+/// `policy::SshAccess`). `readonly` is not a setting of its own for SSH: it is worked out here
+/// from the two access fields, so the three can never disagree in a saved connection.
+fn normalize_ssh_access(next: &mut Value, body: &Value) -> Result<()> {
+    let fields = next.as_object_mut().unwrap();
+    // Left over from the permission model before this one. `migrate_ssh_access` has already
+    // turned them into the fields below; a connection is never saved with both.
+    for retired in RETIRED_SSH_FIELDS {
+        fields.remove(*retired);
+    }
+    if next["type"] != "ssh" {
+        let fields = next.as_object_mut().unwrap();
+        fields.remove(policy::SSH_UNRESTRICTED);
+        fields.remove(policy::EXTRA_COMMANDS);
+        fields.remove(SSH_RETIRED_FIELD);
+        return Ok(());
+    }
+    let unrestricted = &next[policy::SSH_UNRESTRICTED];
+    ensure!(
+        unrestricted.is_null() || unrestricted.is_boolean(),
+        reasons::ssh_unrestricted_shape()
+    );
+    let unrestricted = unrestricted == true;
+    let mut extra: Vec<String> = Vec::new();
+    if !next[policy::EXTRA_COMMANDS].is_null() {
+        let items = next[policy::EXTRA_COMMANDS]
+            .as_array()
+            .filter(|items| items.iter().all(Value::is_string))
+            .ok_or_else(|| anyhow::anyhow!(reasons::extra_commands_shape()))?;
+        for entry in items.iter().filter_map(Value::as_str).map(str::trim) {
+            // One entry is one command prefix; a line break would read as two in the interface.
+            ensure!(
+                !entry.contains(['\n', '\r', '\0']),
+                reasons::extra_commands_shape()
+            );
+            if !entry.is_empty() && !extra.iter().any(|known| known == entry) {
+                extra.push(entry.to_string());
+            }
+        }
+    }
+    ensure!(
+        extra.len() <= policy::MAX_EXTRA_COMMANDS,
+        reasons::extra_commands_limit(policy::MAX_EXTRA_COMMANDS)
+    );
+    next["readonly"] = json!(!unrestricted && extra.is_empty());
+    // Stored only when they say something, so a read-only connection carries neither field.
+    let fields = next.as_object_mut().unwrap();
+    if unrestricted {
+        fields.insert(policy::SSH_UNRESTRICTED.into(), json!(true));
+    } else {
+        fields.remove(policy::SSH_UNRESTRICTED);
+    }
+    if extra.is_empty() {
+        fields.remove(policy::EXTRA_COMMANDS);
+    } else {
+        fields.insert(policy::EXTRA_COMMANDS.into(), json!(extra));
+    }
+    // The note left by the migration can only be dismissed, never written, by a caller.
+    if body.get(SSH_RETIRED_FIELD).is_some_and(Value::is_null) {
+        fields.remove(SSH_RETIRED_FIELD);
+    }
+    Ok(())
+}
+/// The sudo switch is the only SSH capability left besides the command fields.
 fn normalize_ssh_capabilities(next: &mut Value) -> Result<()> {
     let is_ssh = next["type"] == "ssh";
-    let list = |value: &Value, malformed: fn() -> reasons::Reason| -> Result<Vec<Value>> {
-        match value {
-            Value::Null => Ok(vec![]),
-            Value::Array(items) if is_ssh => Ok(items.clone()),
-            Value::Array(items) if items.is_empty() => Ok(vec![]),
-            _ => bail!(malformed()),
-        }
-    };
     // The switch only means something for SSH; other types never store it.
     ensure!(
         next[policy::ALLOW_SUDO].is_null() || next[policy::ALLOW_SUDO].is_boolean(),
@@ -1138,81 +1255,6 @@ fn normalize_ssh_capabilities(next: &mut Value) -> Result<()> {
     if !is_ssh || next[policy::ALLOW_SUDO] != true {
         next[policy::ALLOW_SUDO] = Value::Null;
     }
-    let services = list(&next["sudoServices"], reasons::sudo_services_shape)?;
-    ensure!(
-        services.len() <= policy::MAX_SUDO_SERVICES,
-        reasons::sudo_services_limit(policy::MAX_SUDO_SERVICES)
-    );
-    let mut grants: Vec<Value> = Vec::new();
-    for service in &services {
-        let name = text(service, "name").trim();
-        ensure!(
-            policy::valid_unit_name(name),
-            reasons::sudo_service_name(name)
-        );
-        let mut operations: Vec<&str> = Vec::new();
-        for op in service["operations"].as_array().into_iter().flatten() {
-            let op = op.as_str().unwrap_or_default();
-            ensure!(
-                policy::SUDO_SYSTEMCTL_VERBS.contains(&op),
-                reasons::sudo_service_operation(
-                    name,
-                    op,
-                    policy::SUDO_SYSTEMCTL_VERBS
-                        .iter()
-                        .map(|verb| verb.to_string())
-                        .collect::<Vec<_>>()
-                )
-            );
-            if !operations.contains(&op) {
-                operations.push(op);
-            }
-        }
-        ensure!(
-            !operations.is_empty(),
-            reasons::sudo_service_no_operations(name)
-        );
-        ensure!(
-            grants.iter().all(|g| g["name"] != name),
-            reasons::sudo_service_duplicate(name)
-        );
-        grants.push(json!({"name":name,"operations":operations}));
-    }
-    next["sudoServices"] = if grants.is_empty() {
-        Value::Null
-    } else {
-        json!(grants)
-    };
-    let paths = list(&next["configPaths"], reasons::config_paths_shape)?;
-    ensure!(
-        paths.len() <= policy::MAX_CONFIG_PATHS,
-        reasons::config_paths_limit(policy::MAX_CONFIG_PATHS)
-    );
-    let mut dirs: Vec<Value> = Vec::new();
-    for entry in &paths {
-        let raw = text(entry, "path").trim();
-        ensure!(
-            raw.starts_with('/') && !raw.contains(['\n', '\r', '\0']),
-            reasons::config_path_relative()
-        );
-        let path = policy::normalize_remote_path(raw);
-        ensure!(path != "/", reasons::config_path_root());
-        let access = text(entry, "access");
-        ensure!(
-            [policy::CONFIG_ACCESS_READ, policy::CONFIG_ACCESS_READ_WRITE].contains(&access),
-            reasons::config_path_access(path)
-        );
-        ensure!(
-            dirs.iter().all(|d| d["path"] != path),
-            reasons::config_path_duplicate(path)
-        );
-        dirs.push(json!({"path":path,"access":access}));
-    }
-    next["configPaths"] = if dirs.is_empty() {
-        Value::Null
-    } else {
-        json!(dirs)
-    };
     Ok(())
 }
 fn ssh_keys() -> Value {
@@ -2021,29 +2063,16 @@ fn admin(
             ensure!(body["readonly"].is_boolean(), reasons::readonly_shape());
             patch["readonly"] = body["readonly"].clone();
             if current["type"] == "ssh" {
-                ensure!(
-                    ["readonly", "allowlist", "unrestricted"].contains(&text(&body, "sshPolicy")),
-                    reasons::ssh_policy_invalid()
-                );
-                ensure!(
-                    body["readonly"] == (body["sshPolicy"] == "readonly"),
-                    reasons::ssh_permission_inconsistent()
-                );
-                ensure!(
-                    body["sshPolicy"] != "allowlist"
-                        || body["commandAllowlist"]
-                            .as_array()
-                            .is_some_and(|a| a.iter().all(Value::is_string)),
-                    reasons::command_list_shape()
-                );
-                patch["sshPolicy"] = body["sshPolicy"].clone();
-                patch["commandAllowlist"] = if body["sshPolicy"] == "allowlist" {
-                    body["commandAllowlist"].clone()
-                } else {
-                    Value::Null
-                };
+                // The menu sends the access fields; `readonly` is what they add up to and is
+                // compared only so that a caller with a different idea of it is told.
+                patch[policy::SSH_UNRESTRICTED] = body[policy::SSH_UNRESTRICTED].clone();
+                patch[policy::EXTRA_COMMANDS] = body[policy::EXTRA_COMMANDS].clone();
             }
             let mut next = draft(&mut patch, &s)?;
+            ensure!(
+                next["readonly"] == body["readonly"],
+                reasons::ssh_permission_inconsistent()
+            );
             next["updatedAt"] = json!(now());
             let before = permission_snapshot(&current);
             let after = permission_snapshot(&next);
@@ -3716,6 +3745,175 @@ mod authorization_races {
             assert!(answer(&malformed).is_none(), "{malformed}");
         }
     }
+    /// Connections saved under the earlier SSH permission model are rewritten at the first unlock.
+    /// What must hold: the two modes that carry over run exactly what they ran before; whatever has
+    /// no counterpart ends up read-only, and disabled wherever dropping it would have widened access.
+    #[test]
+    fn ssh_connections_of_the_earlier_model_are_migrated_at_unlock() {
+        const MASTER: &str = "ssh-migration-master";
+        let dir = std::env::temp_dir().join(format!("warden-sshmig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vault = Vault::new(dir.clone());
+        vault.setup(MASTER).unwrap();
+        let old = |id: &str, rest: Value| {
+            let mut c = json!({"id":id,"name":id,"type":"ssh","host":"h","port":22});
+            for (key, value) in rest.as_object().unwrap() {
+                c[key] = value.clone();
+            }
+            c
+        };
+        let services = json!([{"name":"nginx","operations":["restart","status"]}]);
+        let directories = json!([{"path":"/etc/nginx","access":"read_write"}]);
+        vault
+            .commit(json!({"tokens":[],"connections":[
+                old("view", json!({"readonly":true,"sshPolicy":"readonly"})),
+                old("open", json!({"readonly":false,"sshPolicy":"unrestricted","allowSudo":true})),
+                // Saved before the mode field existed: the flag alone decided.
+                old("ancient-view", json!({"readonly":true})),
+                old("ancient-open", json!({"readonly":false})),
+                old("custom", json!({"readonly":false,"sshPolicy":"allowlist","commandAllowlist":["tail","systemctl restart nginx"]})),
+                old("empty", json!({"readonly":false,"sshPolicy":"allowlist","commandAllowlist":[]})),
+                old("services", json!({"readonly":true,"sshPolicy":"readonly","sudoServices":services})),
+                old("fenced", json!({"readonly":false,"sshPolicy":"unrestricted","configPaths":directories})),
+                {"id":"db","name":"db","type":"mysql","host":"h","port":3306,"readonly":false},
+            ]}))
+            .unwrap();
+        let before = vault.data.clone();
+        drop(vault);
+        let mut s = test_state(Vault::new(dir.clone()), &dir);
+        s.vault.unlock(MASTER).unwrap();
+        session(&mut s);
+        let get = |s: &State, id: &str| {
+            connections(s)
+                .iter()
+                .find(|c| c["id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        // No connection keeps a field of the earlier model.
+        for c in connections(&s) {
+            for field in RETIRED_SSH_FIELDS {
+                assert!(c[*field].is_null(), "{} {field}", c["id"]);
+            }
+        }
+        // Carried over unchanged.
+        let view = get(&s, "view");
+        assert_eq!(view["readonly"], true);
+        assert!(view[SSH_RETIRED_FIELD].is_null() && view["disabled"].is_null());
+        assert!(policy::check(&view, "ls").is_ok() && policy::check(&view, "rm x").is_err());
+        let open = get(&s, "open");
+        assert_eq!(open["readonly"], false);
+        assert_eq!(open[policy::SSH_UNRESTRICTED], true);
+        assert_eq!(open["allowSudo"], true);
+        assert!(policy::check(&open, "sudo rm -rf /tmp/x > /dev/null").is_ok());
+        // Never rewritten: it had nothing to convert and already reads as read-only.
+        assert_eq!(get(&s, "ancient-view"), before["connections"][2]);
+        assert_eq!(get(&s, "db"), before["connections"][8]);
+        // The same age, but it ran anything: it still does.
+        let ancient_open = get(&s, "ancient-open");
+        assert_eq!(ancient_open[policy::SSH_UNRESTRICTED], true);
+        assert!(policy::check(&ancient_open, "rm x").is_ok());
+        assert!(ancient_open[SSH_RETIRED_FIELD].is_null());
+        // A custom list: read-only, the list kept out of force.
+        let custom = get(&s, "custom");
+        assert_eq!(custom["readonly"], true);
+        assert!(custom["disabled"].is_null());
+        assert_eq!(
+            custom[SSH_RETIRED_FIELD]["commands"],
+            json!(["tail", "systemctl restart nginx"])
+        );
+        assert!(policy::check(&custom, "tail -n 5 /var/log/syslog").is_ok());
+        assert!(policy::check(&custom, "systemctl restart nginx").is_err());
+        // An empty list refused everything; it still runs nothing.
+        let empty = get(&s, "empty");
+        assert_eq!(empty["readonly"], true);
+        assert_eq!(empty["disabled"], true);
+        assert_eq!(empty[SSH_RETIRED_FIELD]["commands"], json!([]));
+        // The service list no longer grants its restart.
+        let with_services = get(&s, "services");
+        assert_eq!(with_services[SSH_RETIRED_FIELD]["sudoServices"], services);
+        assert!(with_services["disabled"].is_null());
+        assert!(policy::check(&with_services, "sudo systemctl restart nginx").is_err());
+        // Allowed directories were a limit: without them the connection waits for a person.
+        let fenced = get(&s, "fenced");
+        assert_eq!(fenced["disabled"], true);
+        assert_eq!(fenced[policy::SSH_UNRESTRICTED], true);
+        assert_eq!(fenced[SSH_RETIRED_FIELD]["configPaths"], directories);
+        // It is written to the vault, and a second unlock finds nothing left to do.
+        let migrated = s.vault.data.clone();
+        drop(s);
+        let mut s = test_state(Vault::new(dir.clone()), &dir);
+        s.vault.unlock(MASTER).unwrap();
+        assert_eq!(s.vault.data, migrated);
+        session(&mut s);
+        assert_eq!(s.vault.data, migrated);
+        // Saving the connection again keeps the note; only an explicit null dismisses it.
+        let mut resave = public(get(&s, "custom"));
+        resave[policy::EXTRA_COMMANDS] = json!(["systemctl restart nginx"]);
+        let saved = draft(&mut resave, &s).unwrap();
+        assert_eq!(saved["readonly"], false);
+        assert!(!saved[SSH_RETIRED_FIELD].is_null());
+        let mut dismissed = resave.clone();
+        dismissed[SSH_RETIRED_FIELD] = Value::Null;
+        assert!(draft(&mut dismissed, &s).unwrap()[SSH_RETIRED_FIELD].is_null());
+        // A caller cannot write the note, or bring a field of the earlier model back.
+        let mut forged = public(get(&s, "view"));
+        forged[SSH_RETIRED_FIELD] = json!({"commands":["rm"]});
+        forged["sshPolicy"] = json!("unrestricted");
+        forged["commandAllowlist"] = json!(["rm"]);
+        let saved = draft(&mut forged, &s).unwrap();
+        assert!(saved[SSH_RETIRED_FIELD].is_null() && saved["sshPolicy"].is_null());
+        assert_eq!(saved["readonly"], true);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn ssh_access_fields_are_normalized_on_save() {
+        const MASTER: &str = "ssh-access-master";
+        let dir = std::env::temp_dir().join(format!("warden-sshacc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vault = Vault::new(dir.clone());
+        vault.setup(MASTER).unwrap();
+        let s = test_state(vault, &dir);
+        let save = |extra: Value| {
+            let mut body = json!({"name":"box","type":"ssh","host":"h","port":22,"username":"u","password":"p"});
+            for (key, value) in extra.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            draft(&mut body, &s)
+        };
+        // Nothing said: read-only, and neither access field is stored.
+        let plain = save(json!({})).unwrap();
+        assert_eq!(plain["readonly"], true);
+        assert!(
+            plain[policy::SSH_UNRESTRICTED].is_null() && plain[policy::EXTRA_COMMANDS].is_null()
+        );
+        // `readonly` is worked out, not taken from the caller.
+        let claimed =
+            save(json!({"readonly":true,"extraCommands":[" rm ","rm","","ls -l"]})).unwrap();
+        assert_eq!(claimed["readonly"], false);
+        assert_eq!(claimed[policy::EXTRA_COMMANDS], json!(["rm", "ls -l"]));
+        let open = save(json!({"readonly":true,"sshUnrestricted":true})).unwrap();
+        assert_eq!(open["readonly"], false);
+        assert_eq!(open[policy::SSH_UNRESTRICTED], true);
+        for malformed in [
+            json!({"extraCommands":"rm"}),
+            json!({"extraCommands":[1]}),
+            json!({"extraCommands":["a\nb"]}),
+            json!({"sshUnrestricted":"yes"}),
+        ] {
+            assert!(save(malformed.clone()).is_err(), "{malformed}");
+        }
+        let many: Vec<String> = (0..=policy::MAX_EXTRA_COMMANDS)
+            .map(|i| format!("tool{i}"))
+            .collect();
+        assert!(save(json!({"extraCommands":many})).is_err());
+        // Other types never store the SSH fields.
+        let mut db = json!({"name":"db","type":"mysql","host":"h","port":3306,"username":"u","password":"p","readonly":false,"sshUnrestricted":true,"extraCommands":["rm"]});
+        let db = draft(&mut db, &s).unwrap();
+        assert!(db[policy::SSH_UNRESTRICTED].is_null() && db[policy::EXTRA_COMMANDS].is_null());
+        assert_eq!(db["readonly"], false);
+        std::fs::remove_dir_all(&dir).ok();
+    }
     /// settings.json is a plain file the AI's own shell can rewrite; the approval switch must
     /// not be something it can turn off there.
     #[test]
@@ -3865,7 +4063,7 @@ mod authorization_races {
         // Rules are compared as they take effect: saving a form that spells out the defaults
         // of a connection that never stored them is not a change of rules.
         let bare = json!({"readonly":true});
-        let spelled = json!({"readonly":true,"allowSudo":false,"sudoServices":[],"deniedPaths":null,"environment":"","maskSecrets":true});
+        let spelled = json!({"readonly":true,"allowSudo":false,"sshUnrestricted":false,"extraCommands":[],"deniedPaths":null,"environment":"","maskSecrets":true});
         for (field, _) in POLICY_FIELDS {
             assert_eq!(
                 rule_value(&bare, field),
@@ -4094,15 +4292,24 @@ mod narrowed_grants {
         assert_eq!(write["readonly"], false);
     }
     #[test]
-    fn ssh_narrowing_requires_both_command_policies() {
+    fn ssh_narrowing_leaves_the_view_commands_and_drops_the_extra_ones() {
         let token = json!({"connectionModes":{"ssh":"readonly"}});
-        let original = json!({"id":"ssh","type":"ssh","readonly":false,"sshPolicy":"allowlist","commandAllowlist":["rm", "ls -l"]});
-        let effective = effective_connection(&token, &original);
-        assert!(policy::check(&original, "rm file").is_ok());
-        assert!(policy::check(&effective, "rm file").is_err());
-        assert!(policy::check(&original, "ls -l /tmp").is_ok());
-        assert!(policy::check(&effective, "ls -l /tmp").is_ok());
-        assert!(policy::check(&original, "cat file").is_err());
+        for original in [
+            json!({"id":"ssh","type":"ssh","extraCommands":["rm", "git branch"]}),
+            json!({"id":"ssh","type":"ssh","sshUnrestricted":true}),
+        ] {
+            let effective = effective_connection(&token, &original);
+            assert!(policy::check(&original, "rm file").is_ok());
+            assert!(policy::check(&effective, "rm file").is_err());
+            assert!(policy::check(&effective, "ls -l /tmp").is_ok());
+            assert_eq!(effective["readonly"], true);
+            // The extra entry lifted the argument rule; narrowed, the rule is back.
+            assert!(policy::check(&original, "git branch -D main").is_ok());
+            assert!(policy::check(&effective, "git branch -D main").is_err());
+        }
+        // A token that does not narrow sees the connection as it is.
+        let plain = json!({"id":"ssh","type":"ssh","extraCommands":["rm"]});
+        assert_eq!(effective_connection(&json!({}), &plain), plain);
     }
     #[test]
     fn tool_arguments_only_describe_their_fields() {

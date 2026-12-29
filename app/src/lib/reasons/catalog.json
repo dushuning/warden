@@ -143,33 +143,6 @@
     "template": "A read-only connection does not allow calling {name}"
   },
   {
-    "code": "sudo_systemctl_shape",
-    "params": [],
-    "template": "sudo is accepted only as \"sudo systemctl <action> <one service>\", with no options, extra services or other commands"
-  },
-  {
-    "code": "sudo_systemctl_verb",
-    "params": [
-      "verb"
-    ],
-    "template": "sudo systemctl does not support the {verb} action"
-  },
-  {
-    "code": "sudo_unit_name",
-    "params": [],
-    "template": "The service name contains unsupported characters"
-  },
-  {
-    "code": "sudo_service_not_granted",
-    "params": [],
-    "template": "This service or action is not in the sudo service list of the connection"
-  },
-  {
-    "code": "sudo_systemctl_readonly",
-    "params": [],
-    "template": "With read-only permission, sudo systemctl allows only actions that view state"
-  },
-  {
     "code": "sudo_not_enabled",
     "params": [],
     "template": "sudo is not enabled on this connection; if root is needed, ask the user to turn on \"Allow sudo\" for the connection in Warden"
@@ -197,16 +170,6 @@
     "code": "path_denied",
     "params": [],
     "template": "The command touches a denied path (best-effort check), so the request was refused"
-  },
-  {
-    "code": "path_outside_allowed",
-    "params": [],
-    "template": "The path is outside the directories this connection allows (best-effort check), so the request was refused"
-  },
-  {
-    "code": "path_view_only",
-    "params": [],
-    "template": "Only view commands are allowed in this directory (best-effort check), so the request was refused"
   },
   {
     "code": "clickhouse_settings",
@@ -1043,16 +1006,6 @@
     "template": "The field {name} cannot be cleared"
   },
   {
-    "code": "allowlist_shape",
-    "params": [],
-    "template": "The command allowlist is not in a valid format"
-  },
-  {
-    "code": "ssh_policy_invalid",
-    "params": [],
-    "template": "The SSH command policy is not valid"
-  },
-  {
     "code": "denied_paths_shape",
     "params": [],
     "template": "The denied paths are not in a valid format"
@@ -1075,87 +1028,26 @@
     "template": "The whole root directory cannot be denied"
   },
   {
-    "code": "sudo_services_shape",
-    "params": [],
-    "template": "The sudo service list is not in a valid format"
-  },
-  {
-    "code": "config_paths_shape",
-    "params": [],
-    "template": "The allowed directories are not in a valid format"
-  },
-  {
     "code": "allow_sudo_shape",
     "params": [],
     "template": "Allow sudo can only be on or off"
   },
   {
-    "code": "sudo_services_limit",
+    "code": "ssh_unrestricted_shape",
+    "params": [],
+    "template": "Unrestricted commands can only be on or off"
+  },
+  {
+    "code": "extra_commands_shape",
+    "params": [],
+    "template": "The extra command list is not in a valid format"
+  },
+  {
+    "code": "extra_commands_limit",
     "params": [
       "limit"
     ],
-    "template": "At most {limit} sudo services can be set"
-  },
-  {
-    "code": "sudo_service_name",
-    "params": [
-      "name"
-    ],
-    "template": "The service name is not valid: {name} (only letters, digits and _ . @ : - are allowed)"
-  },
-  {
-    "code": "sudo_service_operation",
-    "params": [
-      "name",
-      "op",
-      "allowed"
-    ],
-    "template": "The action {op} of the service {name} is not supported; available: {allowed}"
-  },
-  {
-    "code": "sudo_service_no_operations",
-    "params": [
-      "name"
-    ],
-    "template": "The service {name} has no allowed actions"
-  },
-  {
-    "code": "sudo_service_duplicate",
-    "params": [
-      "name"
-    ],
-    "template": "The service {name} is listed more than once"
-  },
-  {
-    "code": "config_paths_limit",
-    "params": [
-      "limit"
-    ],
-    "template": "At most {limit} allowed directories can be set"
-  },
-  {
-    "code": "config_path_relative",
-    "params": [],
-    "template": "An allowed directory must be an absolute path"
-  },
-  {
-    "code": "config_path_root",
-    "params": [],
-    "template": "An allowed directory cannot be the root directory; leave the list empty when no limit is needed"
-  },
-  {
-    "code": "config_path_access",
-    "params": [
-      "path"
-    ],
-    "template": "The permission of the directory {path} must be read or read_write"
-  },
-  {
-    "code": "config_path_duplicate",
-    "params": [
-      "path"
-    ],
-    "template": "The directory {path} is listed more than once"
+    "template": "At most {limit} extra commands can be set"
   },
   {
     "code": "mac_asleep",
@@ -1216,11 +1108,6 @@
     "code": "ssh_permission_inconsistent",
     "params": [],
     "template": "The SSH permission settings contradict each other"
-  },
-  {
-    "code": "command_list_shape",
-    "params": [],
-    "template": "The command list is not in a valid format"
   },
   {
     "code": "permission_not_changed",
@@ -1772,11 +1659,6 @@
     "template": "The result is larger than 16 MB; narrow the query"
   },
   {
-    "code": "sudo_password_missing",
-    "params": [],
-    "template": "This connection has no saved login password, so sudo cannot be verified; enter the password in the connection, or set up passwordless sudo on the server"
-  },
-  {
     "code": "command_timed_out",
     "params": [
       "seconds"
@@ -1920,6 +1802,32 @@
     "code": "event_connection_enabled",
     "params": [],
     "template": "Re-enabled the connection"
+  },
+  {
+    "code": "event_ssh_custom_list_retired",
+    "params": [
+      "count"
+    ],
+    "template": "Custom command lists are no longer supported: the connection is now read-only, and its {count} listed commands are kept so they can be added back as extra commands"
+  },
+  {
+    "code": "event_ssh_empty_list_disabled",
+    "params": [],
+    "template": "Custom command lists are no longer supported: this one was empty (everything refused), so the connection is now read-only and disabled"
+  },
+  {
+    "code": "event_ssh_sudo_services_retired",
+    "params": [
+      "count"
+    ],
+    "template": "The sudo service list is no longer supported: its {count} services no longer apply and are kept for reference"
+  },
+  {
+    "code": "event_ssh_directories_retired",
+    "params": [
+      "count"
+    ],
+    "template": "Allowed directories are no longer supported: the connection had {count} and is disabled until it has been reviewed"
   },
   {
     "code": "event_connection_disabled",

@@ -80,27 +80,72 @@ pub const DEFAULT_READ_COMMANDS: &[&str] = &[
     "git branch",
     "git show",
 ];
-/// systemctl verbs that Warden may run through sudo; anything else needs a human on the server.
-pub const SUDO_SYSTEMCTL_VERBS: &[&str] = &[
-    "status",
-    "is-active",
-    "is-enabled",
-    "show",
-    "start",
-    "stop",
-    "restart",
-    "reload",
-    "daemon-reload",
-];
-/// The subset that only inspects state, so view-only connections and tokens may still use it.
-const SUDO_SYSTEMCTL_READ_VERBS: &[&str] = &["status", "is-active", "is-enabled", "show"];
-/// Not tied to one unit: granted when any service grant lists it.
-const SUDO_DAEMON_RELOAD: &str = "daemon-reload";
-const DEFAULT_UNIT_SUFFIX: &str = ".service";
-pub const MAX_SUDO_SERVICES: usize = 50;
-/// Connection switch for the sudo model that follows the command mode: the AI may put `sudo`
-/// in front of a command, but which commands run is still decided by the mode. It adds no new
-/// kind of capability, only who the allowed commands run as.
+/// What the AI may run over an SSH connection is two questions, each stored in its own field so
+/// that neither can change the meaning of the other.
+///
+/// Which commands: the built-in view commands (`DEFAULT_READ_COMMANDS`, with their argument
+/// rules) are always the base. `extraCommands` adds entries on top of them, matched by prefix
+/// the way the user wrote them. `sshUnrestricted` drops the question altogether. With no extra
+/// entries and the switch off the connection is read-only, the same word the databases use.
+///
+/// As whom: `allowSudo`, below.
+///
+/// There used to be a third mode in which a custom list *replaced* the view commands and was
+/// matched by prefix only. Granting one write command that way silently removed the argument
+/// rules from every view command. Extra entries never do that: a stage that is not on the extra
+/// list is still judged as a view command, arguments included.
+pub const SSH_UNRESTRICTED: &str = "sshUnrestricted";
+pub const EXTRA_COMMANDS: &str = "extraCommands";
+/// A list this long is no longer a few named exceptions; it also bounds the work done per stage.
+pub const MAX_EXTRA_COMMANDS: usize = 100;
+/// The answer to "which commands" for one connection, read in one place. Everything that needs
+/// to know (the check itself, sudo, sudoers rules, what the AI is told) asks this instead of
+/// reading the fields.
+pub struct SshAccess<'a> {
+    pub unrestricted: bool,
+    pub extra: Vec<&'a str>,
+}
+impl<'a> SshAccess<'a> {
+    pub fn of(conn: &'a Value) -> Self {
+        Self {
+            unrestricted: conn[SSH_UNRESTRICTED] == true,
+            extra: conn[EXTRA_COMMANDS]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default(),
+        }
+    }
+    /// Every stage of a command is checked against the view rules and the extra entries.
+    pub fn restricted(&self) -> bool {
+        !self.unrestricted
+    }
+    /// Nothing but the view commands: what "read-only" means for SSH.
+    pub fn readonly(&self) -> bool {
+        self.restricted() && self.extra.is_empty()
+    }
+    /// The command prefixes a restricted connection accepts, view commands first.
+    pub fn entries(&self) -> Vec<&'a str> {
+        DEFAULT_READ_COMMANDS
+            .iter()
+            .copied()
+            .chain(self.extra.iter().copied())
+            .collect()
+    }
+}
+/// The same connection with only the view commands left: what a token tightened to read-only
+/// sees, and what "provably read-only" is judged against. Path rules and sudo stay as they are.
+pub fn ssh_view_only(conn: &Value) -> Value {
+    let mut view = conn.clone();
+    view["readonly"] = json!(true);
+    if let Some(fields) = view.as_object_mut() {
+        fields.remove(SSH_UNRESTRICTED);
+        fields.remove(EXTRA_COMMANDS);
+    }
+    view
+}
+/// As whom: with this on the AI may put `sudo` in front of a command. Which commands run is still
+/// decided by the fields above. It adds no new kind of capability, only who the allowed commands
+/// run as.
 pub const ALLOW_SUDO: &str = "allowSudo";
 const SUDO: &str = "sudo";
 /// Paths a restricted connection never reads as root, even when the command itself is allowed:
@@ -137,9 +182,6 @@ const SUDO_PROTECTED_NAMES: &[&str] = &[
 const CREDENTIAL_DOTFILES: &[&str] = &[".git-credentials", ".netrc", ".pgpass", ".my.cnf"];
 /// Credential files recognized by their last two components.
 const CREDENTIAL_TAILS: &[&str] = &[".aws/credentials", ".docker/config.json", ".kube/config"];
-pub const MAX_CONFIG_PATHS: usize = 50;
-pub const CONFIG_ACCESS_READ: &str = "read";
-pub const CONFIG_ACCESS_READ_WRITE: &str = "read_write";
 const REDIS_READ: &str = "PING ECHO INFO DBSIZE TIME LASTSAVE ROLE EXISTS TYPE TTL PTTL EXPIRETIME PEXPIRETIME SCAN RANDOMKEY OBJECT MEMORY DUMP GET MGET STRLEN GETRANGE SUBSTR LCS HGET HMGET HGETALL HKEYS HVALS HLEN HEXISTS HSTRLEN HSCAN HRANDFIELD LRANGE LLEN LINDEX LPOS SMEMBERS SCARD SISMEMBER SMISMEMBER SSCAN SRANDMEMBER SINTER SUNION SDIFF SINTERCARD ZRANGE ZRANGEBYSCORE ZREVRANGE ZREVRANGEBYSCORE ZRANGEBYLEX ZCARD ZSCORE ZMSCORE ZRANK ZREVRANK ZCOUNT ZLEXCOUNT ZSCAN ZRANDMEMBER XRANGE XREVRANGE XLEN XINFO XPENDING PFCOUNT GETBIT BITCOUNT BITPOS GEOPOS GEODIST GEOHASH GEOSEARCH";
 pub fn tokenize(line: &str) -> Result<Vec<String>> {
     let mut args = Vec::new();
@@ -789,74 +831,7 @@ pub fn normalize_remote_path(raw: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
-/// Unit names are restricted to characters that are inert in a shell, because the
-/// accepted command is sent to the remote shell with the login password on stdin.
-pub fn valid_unit_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('-')
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_.@:-".contains(c))
-}
-/// systemctl itself treats `nginx` as `nginx.service`; grants must not depend on which form was typed.
-fn canonical_unit(name: &str) -> String {
-    if name.contains('.') {
-        name.to_string()
-    } else {
-        format!("{name}{DEFAULT_UNIT_SUFFIX}")
-    }
-}
-/// Decides whether a command is a granted `sudo systemctl <verb> <unit>` call and returns the
-/// exact argv to run. Policy and execution both call this, so the login password can only ever
-/// be forwarded to a command made of validated words: no extra units, options or shell syntax.
-/// `None` means the feature is off or the command does not start with sudo (ordinary rules apply).
-pub fn sudo_systemctl(conn: &Value, command: &str) -> Result<Option<Vec<String>>> {
-    // The mode-following switch supersedes the service whitelist: with it on, sudo obeys the
-    // command mode and this narrower form no longer decides anything.
-    if sudo_allowed(conn) {
-        return Ok(None);
-    }
-    let Some(grants) = conn["sudoServices"].as_array().filter(|g| !g.is_empty()) else {
-        return Ok(None);
-    };
-    if command.split_whitespace().next() != Some("sudo") {
-        return Ok(None);
-    }
-    let words = tokenize(command)?;
-    let shape_ok = words.len() >= 3
-        && words[0] == "sudo"
-        && words[1] == "systemctl"
-        && words.len() == if words[2] == SUDO_DAEMON_RELOAD { 3 } else { 4 };
-    ensure!(shape_ok, reasons::sudo_systemctl_shape());
-    let verb = words[2].as_str();
-    ensure!(
-        SUDO_SYSTEMCTL_VERBS.contains(&verb),
-        reasons::sudo_systemctl_verb(verb)
-    );
-    let grants_verb = |grant: &Value| {
-        grant["operations"]
-            .as_array()
-            .is_some_and(|ops| ops.iter().any(|op| op == verb))
-    };
-    let granted = match words.get(3) {
-        Some(unit) => {
-            ensure!(valid_unit_name(unit), reasons::sudo_unit_name());
-            let unit = canonical_unit(unit);
-            grants
-                .iter()
-                .any(|g| canonical_unit(text(g, "name")) == unit && grants_verb(g))
-        }
-        None => grants.iter().any(grants_verb),
-    };
-    ensure!(granted, reasons::sudo_service_not_granted());
-    // View-only connections and tokens tightened to read-only keep inspection, never state changes.
-    ensure!(
-        !conn["readonly"].as_bool().unwrap_or(false) || SUDO_SYSTEMCTL_READ_VERBS.contains(&verb),
-        reasons::sudo_systemctl_readonly()
-    );
-    Ok(Some(words[1..].to_vec()))
-}
-/// Whether this connection lets the AI elevate with sudo under the mode-following model.
+/// Whether this connection lets the AI elevate with sudo.
 pub fn sudo_allowed(conn: &Value) -> bool {
     conn[ALLOW_SUDO] == true
 }
@@ -1159,23 +1134,16 @@ fn check_protected_reads(command: &str, elevated: bool) -> Result<()> {
 pub enum SudoPlan {
     /// No sudo involved (or not permitted to matter): run the command as written.
     Plain,
-    /// Legacy service whitelist: the validated `systemctl <verb> <unit>` argv.
-    Systemctl(Vec<String>),
-    /// Mode-following sudo: run this command text after priming sudo's credential cache.
+    /// Run this command text after priming sudo's credential cache.
     Elevated(String),
 }
 /// Decides how to execute a command that policy already accepted. Policy and execution share
 /// this so the password can only ever meet a command shape that was checked.
 pub fn sudo_plan(conn: &Value, command: &str) -> Result<SudoPlan> {
-    if let Some(argv) = sudo_systemctl(conn, command)? {
-        return Ok(SudoPlan::Systemctl(argv));
-    }
     if !sudo_allowed(conn) {
         return Ok(SudoPlan::Plain);
     }
-    let restricted =
-        conn["readonly"].as_bool().unwrap_or(false) || conn["sshPolicy"] == "allowlist";
-    if !restricted {
+    if !SshAccess::of(conn).restricted() {
         // Unrestricted connections accept any shell text, so sudo may sit anywhere in it.
         let mentions = command
             .split(|c: char| !(c.is_alphanumeric() || c == '_'))
@@ -1238,16 +1206,15 @@ fn sudoers_entry_words(entry: &str) -> Option<Vec<&str>> {
         .then_some(words)
 }
 /// Program names whose paths must be found on the server before sudoers rules can be written.
-/// Empty when rules make no sense for this connection: sudo is off, or the mode is unrestricted
+/// Empty when rules make no sense for this connection: sudo is off, or commands are unrestricted
 /// (the only matching rule would be ALL, which narrows nothing).
 pub fn sudoers_programs(conn: &Value) -> Vec<String> {
-    let restricted =
-        conn["readonly"].as_bool().unwrap_or(false) || conn["sshPolicy"] == "allowlist";
-    if !sudo_allowed(conn) || !restricted {
+    let access = SshAccess::of(conn);
+    if !sudo_allowed(conn) || !access.restricted() {
         return vec![];
     }
     let mut programs: Vec<String> = Vec::new();
-    for entry in restricted_allowlist(conn).0 {
+    for entry in access.entries() {
         if let Some(words) = sudoers_entry_words(entry)
             && !programs.iter().any(|known| known == words[0])
         {
@@ -1271,8 +1238,9 @@ pub fn sudoers_rules(
     if sudoers_programs(conn).is_empty() || !SUDOERS_ACCOUNT.is_match(account) {
         return None;
     }
+    let access = SshAccess::of(conn);
     let (mut specs, mut missing, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
-    for entry in restricted_allowlist(conn).0 {
+    for entry in access.entries() {
         let Some(words) = sudoers_entry_words(entry) else {
             skipped.push(entry.to_string());
             continue;
@@ -1309,13 +1277,13 @@ pub fn sudoers_rules(
     let passwordless = text(conn, "password").is_empty();
     // sudo skips files in sudoers.d whose names contain a dot.
     let file = format!("{SUDOERS_FILE_PREFIX}{}", account.replace('.', "_"));
-    let mode = if restricted_allowlist(conn).1 {
-        "custom commands"
+    let mode = if access.readonly() {
+        "read-only"
     } else {
-        "view only"
+        "read-only plus extra commands"
     };
     let rules = format!(
-        "# Generated by Warden for the account {account} (permission mode: {mode}). Save as {file}\n\
+        "# Generated by Warden for the account {account} (permission: {mode}). Save as {file}\n\
          # Effect: through sudo, this account can run only the programs listed below.\n\
          # Note: an entry that names only a program does not limit its arguments; Warden still checks those.\n\
          # Note: these rules only add permissions. An account in the sudo / wheel group, or with another ALL rule, can still run any command.\n\
@@ -1331,15 +1299,6 @@ pub fn sudoers_rules(
         "missing": missing,
         "skipped": skipped,
     }))
-}
-/// Whether the default view rules accept a command, independent of any connection's own lists.
-/// Used to decide if a read-only config directory grant is enough.
-fn ssh_view_only(command: &str) -> bool {
-    check(
-        &json!({"type":"ssh","readonly":true,"sshPolicy":"readonly"}),
-        command,
-    )
-    .is_ok()
 }
 /// Explicit absolute paths written in a command, normalized. Lexical only: scripts, symlinks,
 /// relative paths and encodings are invisible here, so this assists and never replaces OS permissions.
@@ -1371,33 +1330,6 @@ fn check_denied_paths(conn: &Value, command: &str) -> Result<()> {
                 reasons::path_denied()
             );
         }
-    }
-    Ok(())
-}
-/// Optional directory allowlist (auxiliary, same lexical limits as denied paths): once set,
-/// every explicit absolute path must sit inside a granted directory, and anything the default
-/// view rules cannot prove read-only needs a read_write grant.
-fn check_config_paths(conn: &Value, command: &str) -> Result<()> {
-    let Some(grants) = conn["configPaths"].as_array().filter(|p| !p.is_empty()) else {
-        return Ok(());
-    };
-    let candidates = lexical_paths(command)?;
-    if candidates.is_empty() {
-        return Ok(());
-    }
-    let view_only = ssh_view_only(command);
-    for candidate in candidates {
-        let grant = grants
-            .iter()
-            .filter(|g| within(&candidate, &normalize_remote_path(text(g, "path"))))
-            .max_by_key(|g| g["access"] == CONFIG_ACCESS_READ_WRITE);
-        let Some(grant) = grant else {
-            bail!(reasons::path_outside_allowed());
-        };
-        ensure!(
-            view_only || grant["access"] == CONFIG_ACCESS_READ_WRITE,
-            reasons::path_view_only()
-        );
     }
     Ok(())
 }
@@ -1437,12 +1369,13 @@ pub fn audit_rows_kind(kind: &str, content: &str, operation: &str) -> &'static s
 }
 /// Unknown operations require review too; only the existing restrictive read policy can bypass it.
 pub fn provably_readonly(conn: &Value, command: &str) -> bool {
-    let mut read = conn.clone();
-    read["readonly"] = json!(true);
-    if read["type"] == "ssh" {
-        read["sshPolicy"] = json!("readonly");
-        read.as_object_mut().unwrap().remove("commandAllowlist");
-    }
+    let read = if conn["type"] == "ssh" {
+        ssh_view_only(conn)
+    } else {
+        let mut read = conn.clone();
+        read["readonly"] = json!(true);
+        read
+    };
     check(&read, command).is_ok()
 }
 // These affect server configuration, authentication, database scope or arbitrary code, even on writable grants.
@@ -1455,12 +1388,6 @@ pub fn check(conn: &Value, command: &str) -> Result<()> {
     let readonly = conn["readonly"].as_bool().unwrap_or(false);
     let kind = text(conn, "type");
     if kind == "ssh" {
-        // A granted sudo call is a complete, validated argv: it carries no paths and is an
-        // explicit capability on top of the command mode, so the remaining SSH rules do not apply.
-        if sudo_systemctl(conn, command)?.is_some() {
-            return Ok(());
-        }
-        check_config_paths(conn, command)?;
         check_denied_paths(conn, command)?;
     }
     if crate::catalog::sql(kind) {
@@ -1545,7 +1472,9 @@ pub fn check(conn: &Value, command: &str) -> Result<()> {
                 );
             }
         }
-        "ssh" if readonly || conn["sshPolicy"] == "allowlist" => {
+        // `readonly` is honoured as well as the access fields: a connection whose fields say
+        // nothing (or a caller that only set the flag) must fall on the restricted side.
+        "ssh" if readonly || SshAccess::of(conn).restricted() => {
             ensure!(
                 command.len() <= RESTRICTED_COMMAND_MAX_BYTES,
                 reasons::restricted_command_too_long(RESTRICTED_COMMAND_MAX_BYTES / BYTES_PER_KB)
@@ -1556,7 +1485,13 @@ pub fn check(conn: &Value, command: &str) -> Result<()> {
                 // sudo changes who runs the stage, not what may run: the stage without it must
                 // pass the same rules it would pass unelevated.
                 let (elevated, inner) = sudo_stage(conn, &stage.text)?;
-                check_restricted_stage(conn, inner)?;
+                // The flag alone means view commands only, whatever the extra list holds.
+                let extra = if readonly {
+                    vec![]
+                } else {
+                    SshAccess::of(conn).extra
+                };
+                check_restricted_stage(&extra, inner)?;
                 check_protected_reads(inner, elevated)?;
             }
         }
@@ -1576,11 +1511,11 @@ pub fn denial_hint(effective: &Value, content: &str) -> String {
     let kind = text(effective, "type");
     let readonly = effective["readonly"].as_bool().unwrap_or(false);
     let specific = if kind == "ssh" {
-        let restricted = readonly || effective["sshPolicy"] == "allowlist";
+        let restricted = readonly || SshAccess::of(effective).restricted();
         if content.split_whitespace().any(|word| word == SUDO) && sudo_allowed(effective) {
             "This connection allows sudo, but only as \"sudo <command>\": the command itself must be one this connection allows (see allowedCommands from list_connections), sudo cannot take options such as -u or -i, and it cannot be used to read account passwords, sudo rules or private keys.".to_string()
         } else if content.split_whitespace().next() == Some(SUDO) {
-            "General sudo is not enabled on this connection. If list_connections returned sudoServices, only \"sudo systemctl <action> <one service>\" is accepted, and the service and action must be listed there; otherwise sudo is unavailable, and if root is needed, ask the user to turn on \"Allow sudo\" for the connection.".to_string()
+            "sudo is not enabled on this connection. If root is needed, ask the user to turn on \"Allow sudo\" for the connection.".to_string()
         } else if restricted && restricted_stages(content).is_err() {
             "Commands on this connection are restricted: outside quotes there can be no redirection, background &, $(), backticks, parentheses or backslashes. Put arguments with special characters, such as regular expressions, entirely in single quotes (for example grep -E '^\\s*(a|b)$' file), and do the same when the argument itself contains double quotes; ! may only be followed by a space or =. Pipes, ;, && and || can chain commands, but every stage must be an allowed command.".to_string()
         } else if restricted {
@@ -1589,11 +1524,11 @@ pub fn denial_hint(effective: &Value, content: &str) -> String {
                 if readonly {
                     "view commands"
                 } else {
-                    "the commands on its allowlist"
+                    "view commands and the extra commands the user listed"
                 }
             )
         } else {
-            "This connection has path or sudo restrictions (see deniedPaths / allowedPaths / sudoServices from list_connections). Use a path or form that is within them.".to_string()
+            "This connection denies some paths (see deniedPaths from list_connections). Use a path that is not under them.".to_string()
         }
     } else if crate::catalog::sql(kind) && crate::sql_rules::check(effective, content).is_err() {
         "This connection restricts access to some tables or columns (see deniedTables / deniedColumns from list_connections). A denied table must not appear in the statement; a denied column must not appear in statements that involve its table, and other columns can be queried as usual. For whole rows, use SELECT * in the outermost query, where denied columns come back as ******; in subqueries, CTEs and UNIONs list the columns by name.".to_string()
@@ -1802,47 +1737,36 @@ fn canonical_view_words(mut tokens: Vec<&str>) -> Vec<&str> {
     }
     tokens
 }
-/// The command prefixes a restricted connection accepts, and whether they are the user's own
-/// list (true) or the built-in view commands (false). Policy checks and the generated sudoers
-/// rules both read it here, so the server-side rules cannot drift from what Warden allows.
-fn restricted_allowlist(conn: &Value) -> (Vec<&str>, bool) {
-    let custom = conn["commandAllowlist"]
-        .as_array()
-        .filter(|a| conn["sshPolicy"] == "allowlist" || !a.is_empty());
-    match custom {
-        Some(a) => (a.iter().filter_map(Value::as_str).collect(), true),
-        None if conn["sshPolicy"] == "allowlist" => (vec![], true),
-        None => (DEFAULT_READ_COMMANDS.to_vec(), false),
-    }
-}
-/// One pipeline stage under the view-only or custom-list rules.
-fn check_restricted_stage(conn: &Value, command: &str) -> Result<()> {
-    // Default "view" entries also constrain arguments: a prefix match alone lets
-    // `git branch -D` or `journalctl --vacuum-time=1s` through. Custom lists are the user's call.
+/// One pipeline stage of a restricted connection. `extra` is the user's own list (empty when the
+/// connection, or the token, is read-only).
+fn check_restricted_stage(extra: &[&str], command: &str) -> Result<()> {
     // Match on shell words, not whitespace splits: the remote shell strips quotes, so
     // `'--output=/tmp/x'` must be judged as `--output=/tmp/x`.
     let words = shell_words(command)?;
-    let (allow, custom) = restricted_allowlist(conn);
     let written: Vec<&str> = words.iter().map(String::as_str).collect();
-    // A custom list is matched as the user wrote it; only the built-in entries know synonyms.
-    let tokens = if custom {
-        written
-    } else {
-        canonical_view_words(written)
-    };
-    let matched = allow.iter().find(|entry| {
+    let starts_with = |tokens: &[&str], entry: &str| {
         let want: Vec<_> = entry.split_whitespace().collect();
         !want.is_empty() && tokens.starts_with(&want)
-    });
+    };
+    // An extra entry is the user's explicit grant, matched as written and without argument
+    // rules: listing `git branch` is how one allows `git branch -D`. It is looked at first so
+    // that such a grant is not then refused by the view rule for the same command.
+    if extra.iter().any(|entry| starts_with(&written, entry)) {
+        return Ok(());
+    }
+    // Everything else is a view command or nothing. View entries also constrain arguments: a
+    // prefix match alone would let `git branch -D` or `journalctl --vacuum-time=1s` through.
+    // Only they know synonyms (`ip a`); the extra list is matched as the user wrote it.
+    let tokens = canonical_view_words(written);
+    let matched = DEFAULT_READ_COMMANDS
+        .iter()
+        .find(|entry| starts_with(&tokens, entry));
     let Some(entry) = matched else {
         bail!(reasons::command_not_allowed(
             tokens.first().copied().unwrap_or_default()
         ));
     };
-    if !custom {
-        check_default_view_args(entry, &tokens)?;
-    }
-    Ok(())
+    check_default_view_args(entry, &tokens)
 }
 /// A structured operation API prevents arbitrary MongoDB commands and cursor/transaction bypasses.
 /// Aggregation joins must obey the same namespace boundary as the primary collection.
@@ -3080,7 +3004,7 @@ mod tests {
     }
     #[test]
     fn quoted_punctuation_is_data_and_unquoted_punctuation_is_still_refused() {
-        let c = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly"});
+        let c = json!({"type":"ssh","readonly":true});
         // The denials that prompted this: regular expressions in grep.
         for ok in [
             r#"grep -n -A6 "log_format\|access_log\|real_ip" /etc/nginx/nginx.conf"#,
@@ -3150,18 +3074,18 @@ mod tests {
             shell_words("a\u{a0}b\tc  d").unwrap(),
             ["a\u{a0}b", "c", "d"]
         );
-        // A custom list keeps its own boundary: quoting does not add commands.
-        let custom = json!({"type":"ssh","readonly":false,"sshPolicy":"allowlist","commandAllowlist":["grep"]});
-        assert!(check(&custom, "grep -E '(a|b)' /etc/hosts").is_ok());
-        assert!(check(&custom, "grep a /etc/hosts; cat /etc/hosts").is_err());
+        // Extra commands keep the same boundary: quoting does not add commands.
+        let extra = json!({"type":"ssh","extraCommands":["mytool"]});
+        assert!(check(&extra, "mytool -E '(a|b)' /etc/hosts").is_ok());
+        assert!(check(&extra, "mytool a /etc/hosts; othertool /etc/hosts").is_err());
         // Denied paths still see a path inside quotes.
-        let fenced = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly","deniedPaths":["/etc/nginx/ssl"]});
+        let fenced = json!({"type":"ssh","readonly":true,"deniedPaths":["/etc/nginx/ssl"]});
         assert!(check(&fenced, r#"grep -E "(a|b)" "/etc/nginx/ssl/site.conf""#).is_err());
         assert!(check(&fenced, "date; cat '/etc/nginx/ssl/site.conf'").is_err());
     }
     #[test]
     fn the_syntax_told_to_the_ai_matches_the_rules() {
-        let c = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly"});
+        let c = json!({"type":"ssh","readonly":true});
         // The example it gives must run, and each thing it says is refused must be refused.
         assert!(RESTRICTED_SYNTAX.contains(r"grep -E '^\s*(a|b)$' file"));
         assert!(
@@ -3191,7 +3115,7 @@ mod tests {
     }
     #[test]
     fn restricted_connections_do_not_print_key_material() {
-        let view = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly"});
+        let view = json!({"type":"ssh","readonly":true});
         for denied in [
             "cat ~/.ssh/id_rsa",
             "cat /home/deploy/.ssh/id_ed25519",
@@ -3255,14 +3179,15 @@ mod tests {
             );
         }
         assert!(check(&view, "journalctl -b -1 --rotate").is_err());
-        // A custom list has the same default; an unrestricted connection is not read at all.
-        let custom = json!({"type":"ssh","readonly":false,"sshPolicy":"allowlist","commandAllowlist":["cat"]});
-        assert!(check(&custom, "cat ~/.ssh/id_rsa").is_err());
-        assert!(check(&custom, "cat /etc/hosts").is_ok());
-        let open = json!({"type":"ssh","readonly":false,"sshPolicy":"unrestricted"});
+        // An extra command does not lift this: listing `cat` allows cat, not reading keys with
+        // it. An unrestricted connection is not read at all.
+        let extra = json!({"type":"ssh","extraCommands":["cat"]});
+        assert!(check(&extra, "cat ~/.ssh/id_rsa").is_err());
+        assert!(check(&extra, "cat /etc/hosts").is_ok());
+        let open = json!({"type":"ssh","sshUnrestricted":true});
         assert!(check(&open, "cat ~/.ssh/id_rsa").is_ok());
         // With sudo the rule also covers relative paths and patterns now.
-        let root = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly","allowSudo":true});
+        let root = json!({"type":"ssh","readonly":true,"allowSudo":true});
         for denied in [
             "sudo cat .ssh/id_rsa",
             "sudo cat /root/.s*/id_rsa",
@@ -3363,7 +3288,7 @@ mod tests {
         // minutes. The whole check of such a command has to come back at once.
         const MANY_STARS: usize = 4000;
         const PROMPT: std::time::Duration = std::time::Duration::from_secs(2);
-        let view = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly"});
+        let view = json!({"type":"ssh","readonly":true});
         let stars = "*".repeat(MANY_STARS);
         let started = std::time::Instant::now();
         for command in [format!("cat .{stars}zz"), format!("cat /tmp/zz{stars}")] {
@@ -3375,7 +3300,7 @@ mod tests {
         // Longer than any command that only looks at things: refused before it is taken apart.
         let oversized = format!("cat {}", "a".repeat(RESTRICTED_COMMAND_MAX_BYTES));
         assert!(check(&view, &oversized).is_err());
-        let open = json!({"type":"ssh","readonly":false,"sshPolicy":"unrestricted"});
+        let open = json!({"type":"ssh","sshUnrestricted":true});
         assert!(check(&open, &oversized).is_ok());
     }
     /// Found by the November 2026 audit: four reviewers, each with a group of the default view
@@ -3383,8 +3308,8 @@ mod tests {
     /// connection write, execute or leak. Every line was reproduced there before it was fixed.
     #[test]
     fn audit_findings_stay_fixed() {
-        let view = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly"});
-        let root = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly","allowSudo":true});
+        let view = json!({"type":"ssh","readonly":true});
+        let root = json!({"type":"ssh","readonly":true,"allowSudo":true});
         for denied in [
             // git: a listing flag swallowed as another option's value lists nothing.
             "git branch --format --list evil",
@@ -3558,7 +3483,7 @@ mod tests {
     /// the real ps, of which 2,162 leaked, and it refuses all of those.
     #[test]
     fn ps_never_prints_environments() {
-        let view = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly"});
+        let view = json!({"type":"ssh","readonly":true});
         for leaked in [
             "ps --cols=200 -ex",
             "ps --cols=200 ew1",
@@ -3740,8 +3665,8 @@ mod tests {
     }
     #[test]
     fn common_spellings_of_view_commands_are_understood() {
-        let view = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly"});
-        let root = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly","allowSudo":true});
+        let view = json!({"type":"ssh","readonly":true});
+        let root = json!({"type":"ssh","readonly":true,"allowSudo":true});
         for ok in [
             "ip a",
             "ip r",
@@ -3797,10 +3722,11 @@ mod tests {
         ] {
             assert!(check(&view, denied).is_err(), "{denied}");
         }
-        // A custom list is matched literally.
-        let custom = json!({"type":"ssh","readonly":false,"sshPolicy":"allowlist","commandAllowlist":["ip addr"]});
-        assert!(check(&custom, "ip addr show").is_ok());
-        assert!(check(&custom, "ip a").is_err());
+        // An extra entry is matched as the user wrote it: synonyms are a property of the view
+        // commands, so an entry never grants a short form of itself.
+        let extra = json!({"type":"ssh","extraCommands":["mytool list"]});
+        assert!(check(&extra, "mytool list all").is_ok());
+        assert!(check(&extra, "mytool l all").is_err());
     }
     #[test]
     fn redis_cluster_allows_inspection_only() {
@@ -3835,16 +3761,16 @@ mod tests {
     }
     #[test]
     fn denial_hints_name_the_boundary_and_a_way_forward() {
-        let view = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly"});
+        let view = json!({"type":"ssh","readonly":true});
         let chained = denial_hint(&view, "ps | grep java; ls /proc/$(pgrep java)");
         assert!(
             chained.contains("single quotes") && chained.contains("Pipes"),
             "{chained}"
         );
         assert!(denial_hint(&view, "rm -rf /tmp/x").contains("view commands"));
-        let custom = json!({"type":"ssh","readonly":false,"sshPolicy":"allowlist"});
-        assert!(denial_hint(&custom, "apt install x").contains("allowlist"));
-        assert!(denial_hint(&view, "sudo cat /etc/shadow").contains("sudo systemctl"));
+        let extra = json!({"type":"ssh","extraCommands":["systemctl restart nginx"]});
+        assert!(denial_hint(&extra, "apt install x").contains("extra commands"));
+        assert!(denial_hint(&view, "sudo cat /etc/shadow").contains("Allow sudo"));
         let db = json!({"type":"mysql","readonly":true});
         assert!(denial_hint(&db, "DELETE FROM t").contains("read-only"));
         let redis = json!({"type":"redis","readonly":true});
@@ -3862,7 +3788,7 @@ mod tests {
     }
     #[test]
     fn view_only_pipelines_are_judged_stage_by_stage() {
-        let c = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly"});
+        let c = json!({"type":"ssh","readonly":true});
         for ok in [
             "ps -eo pid,lstart,cmd | grep -i app-manager | grep -v grep | head -3",
             "grep -rh ERROR /var/log/app | sort | wc -l",
@@ -3937,107 +3863,10 @@ mod tests {
         ] {
             assert!(check(&c, denied).is_err(), "{denied}");
         }
-        // Custom lists get the same treatment: every stage must be on the list.
-        let custom = json!({"type":"ssh","readonly":false,"sshPolicy":"allowlist","commandAllowlist":["ps","grep"]});
-        assert!(check(&custom, "ps aux | grep java").is_ok());
-        assert!(check(&custom, "ps aux | head -3").is_err());
-    }
-    #[test]
-    fn sudo_grants_accept_only_the_exact_validated_form() {
-        let c = json!({
-            "type":"ssh", "readonly":false, "sshPolicy":"unrestricted",
-            "sudoServices":[{"name":"mms.service","operations":["restart","status","daemon-reload"]}]
-        });
-        for ok in [
-            "sudo systemctl restart mms.service",
-            "sudo systemctl status mms",
-            "sudo  systemctl restart 'mms.service'",
-            "sudo systemctl daemon-reload",
-        ] {
-            assert!(check(&c, ok).is_ok(), "{ok}");
-        }
-        assert_eq!(
-            sudo_systemctl(&c, "sudo  systemctl restart 'mms.service'").unwrap(),
-            Some(vec![
-                "systemctl".into(),
-                "restart".into(),
-                "mms.service".into()
-            ])
-        );
-        for denied in [
-            "sudo systemctl stop mms.service",
-            "sudo systemctl restart sshd.service",
-            "sudo systemctl restart mms.service sshd.service",
-            "sudo systemctl restart mms.service ; cat",
-            "sudo systemctl restart mms.service;cat",
-            "sudo systemctl restart $(cat)",
-            "sudo systemctl -H root@other restart mms.service",
-            "sudo systemctl restart --root=/x",
-            "sudo systemctl edit mms.service",
-            "sudo cat /etc/shadow",
-            "sudo -u root systemctl restart mms.service",
-            "sudo systemctl daemon-reload extra",
-        ] {
-            assert!(check(&c, denied).is_err(), "{denied}");
-        }
-        // Other spellings never reach the password path; unrestricted mode treats them as before.
-        assert_eq!(
-            sudo_systemctl(&c, "/usr/bin/sudo systemctl restart mms.service").unwrap(),
-            None
-        );
-        // Without grants the feature is off and nothing about sudo changes.
-        let plain =
-            json!({"type":"ssh","readonly":false,"sshPolicy":"unrestricted","sudoServices":[]});
-        assert!(check(&plain, "sudo anything 'unclosed").is_ok());
-        assert_eq!(
-            sudo_systemctl(&plain, "sudo systemctl restart mms.service").unwrap(),
-            None
-        );
-    }
-    #[test]
-    fn sudo_grants_extend_restricted_modes_but_readonly_keeps_inspection_only() {
-        let mut c = json!({
-            "type":"ssh", "readonly":false, "sshPolicy":"allowlist", "commandAllowlist":["ls"],
-            "sudoServices":[{"name":"mms","operations":["restart","status"]}]
-        });
-        assert!(check(&c, "sudo systemctl restart mms.service").is_ok());
-        assert!(check(&c, "sudo ls").is_err());
-        assert!(provably_readonly(&c, "sudo systemctl status mms"));
-        assert!(!provably_readonly(&c, "sudo systemctl restart mms"));
-        c["readonly"] = json!(true);
-        c["sshPolicy"] = json!("readonly");
-        assert!(check(&c, "sudo systemctl status mms").is_ok());
-        assert!(check(&c, "sudo systemctl restart mms").is_err());
-    }
-    #[test]
-    fn config_paths_limit_explicit_paths_and_separate_viewing_from_changes() {
-        let c = json!({
-            "type":"ssh", "readonly":false, "sshPolicy":"unrestricted",
-            "configPaths":[{"path":"/etc/nginx","access":"read_write"},{"path":"/var/log","access":"read"}]
-        });
-        for ok in [
-            "cat /etc/nginx/nginx.conf",
-            "sed -i s/a/b/ /etc/nginx/nginx.conf",
-            "echo x > /etc/nginx/conf.d/a.conf",
-            "tail -n 20 /var/log/syslog",
-            "uptime",
-        ] {
-            assert!(check(&c, ok).is_ok(), "{ok}");
-        }
-        for denied in [
-            "cat /etc/hosts",
-            "cat /etc/nginx/../shadow",
-            "cat /etc/nginx-old/nginx.conf",
-            "tool --config=/etc/shadow",
-            "echo x > /var/log/syslog",
-            "rm /var/log/syslog",
-        ] {
-            assert!(check(&c, denied).is_err(), "{denied}");
-        }
-        // An empty list means the feature is off, including for commands the tokenizer rejects.
-        let off = json!({"type":"ssh","readonly":false,"configPaths":[]});
-        assert!(check(&off, "cat /etc/hosts").is_ok());
-        assert!(check(&off, "echo 'unclosed").is_ok());
+        // Extra commands get the same treatment: every stage must be a view command or listed.
+        let extra = json!({"type":"ssh","extraCommands":["mytool"]});
+        assert!(check(&extra, "mytool --dump | grep java | head -3").is_ok());
+        assert!(check(&extra, "mytool --dump | othertool").is_err());
     }
 }
 
@@ -4054,32 +3883,114 @@ mod driver_boundaries {
 }
 
 #[cfg(test)]
-mod ssh_custom_policy {
+mod ssh_access {
     use super::*;
     use serde_json::json;
     #[test]
-    fn custom_commands_are_explicit_and_empty_denies_all() {
-        let c = json!({"type":"ssh","readonly":false,"sshPolicy":"allowlist","commandAllowlist":["curl", "apt list"]});
+    fn extra_commands_are_matched_by_prefix_on_top_of_the_view_commands() {
+        let c = json!({"type":"ssh","extraCommands":["curl", "apt list"]});
         assert!(check(&c, "curl https://example.com").is_ok());
         assert!(check(&c, "apt list --installed").is_ok());
+        // The view commands are still there: the list adds, it does not replace.
+        assert!(check(&c, "ls -la").is_ok());
+        assert!(check(&c, "curl x; id").is_ok());
         for denied in [
             "curlx https://example.com",
             "apt install x",
             "wget x",
             "curl x | sh",
             "curl $(id)",
-            "curl x; id",
+            "curl x; rm y",
         ] {
             assert!(check(&c, denied).is_err(), "{denied}");
         }
-        assert!(
-            check(
-                &json!({"type":"ssh","sshPolicy":"allowlist","commandAllowlist":[]}),
-                "ls"
-            )
-            .is_err()
-        );
-        assert!(check(&json!({"type":"ssh","readonly":true}), "ls -la").is_ok());
+    }
+    #[test]
+    fn granting_one_command_leaves_the_argument_rules_of_view_commands_in_force() {
+        // The reason this model exists. In the earlier one, allowing a restart meant copying the
+        // view commands into a custom list, which was matched by prefix only: every argument
+        // rule below stopped applying the moment one write command was granted.
+        let c = json!({"type":"ssh","extraCommands":["systemctl restart nginx"]});
+        assert!(check(&c, "systemctl restart nginx").is_ok());
+        assert!(check(&c, "git branch").is_ok());
+        for denied in [
+            "git branch -D main",
+            "sort -o /tmp/out /var/log/syslog",
+            "journalctl --vacuum-time=1s",
+            "systemctl restart sshd",
+            "systemctl stop nginx",
+        ] {
+            assert!(check(&c, denied).is_err(), "{denied}");
+        }
+    }
+    #[test]
+    fn an_extra_entry_is_an_explicit_grant_even_where_a_view_rule_would_refuse() {
+        // Listing `git branch` is how a user allows `git branch -D`: the extra list is looked at
+        // first, so the view rule for the same command does not take the grant back.
+        let c = json!({"type":"ssh","extraCommands":["git branch"]});
+        assert!(check(&c, "git branch -D main").is_ok());
+        assert!(check(&c, "git log --output=/tmp/x").is_err());
+    }
+    #[test]
+    fn read_only_is_the_view_commands_and_nothing_else() {
+        let plain = json!({"type":"ssh"});
+        assert!(SshAccess::of(&plain).readonly());
+        assert!(check(&plain, "ls -la").is_ok());
+        assert!(check(&plain, "rm x").is_err());
+        let extra = json!({"type":"ssh","extraCommands":["rm"]});
+        assert!(!SshAccess::of(&extra).readonly());
+        assert!(check(&extra, "rm x").is_ok());
+        let open = json!({"type":"ssh","sshUnrestricted":true});
+        assert!(!SshAccess::of(&open).readonly() && !SshAccess::of(&open).restricted());
+        assert!(check(&open, "rm -rf /tmp/x > /dev/null").is_ok());
+    }
+    #[test]
+    fn a_token_tightened_to_read_only_loses_every_extra_command() {
+        for conn in [
+            json!({"type":"ssh","extraCommands":["rm","systemctl restart nginx"]}),
+            json!({"type":"ssh","sshUnrestricted":true,"extraCommands":["rm"]}),
+            json!({"type":"ssh","sshUnrestricted":true}),
+        ] {
+            let narrowed = ssh_view_only(&conn);
+            assert!(SshAccess::of(&narrowed).readonly(), "{conn}");
+            assert!(check(&narrowed, "ls -la").is_ok(), "{conn}");
+            for denied in ["rm x", "systemctl restart nginx", "git branch -D main"] {
+                assert!(check(&narrowed, denied).is_err(), "{conn} {denied}");
+            }
+        }
+    }
+    #[test]
+    fn the_read_only_flag_alone_also_means_view_commands_only() {
+        // A caller that only sets the flag (or a connection whose access fields were lost) must
+        // land on the restricted side, and without the extra list.
+        let c = json!({"type":"ssh","readonly":true,"sshUnrestricted":true,"extraCommands":["rm"]});
+        assert!(check(&c, "ls").is_ok());
+        assert!(check(&c, "rm x").is_err());
+    }
+    #[test]
+    fn fields_of_the_earlier_model_grant_nothing() {
+        // If the migration has not run, an old connection is read-only: never wider than before.
+        for old in [
+            json!({"type":"ssh","readonly":false,"sshPolicy":"unrestricted"}),
+            json!({"type":"ssh","readonly":false,"sshPolicy":"allowlist","commandAllowlist":["rm"]}),
+            json!({"type":"ssh","sudoServices":[{"name":"nginx","operations":["restart"]}]}),
+        ] {
+            assert!(check(&old, "ls").is_ok(), "{old}");
+            assert!(check(&old, "rm x").is_err(), "{old}");
+            assert!(
+                check(&old, "sudo systemctl restart nginx").is_err(),
+                "{old}"
+            );
+        }
+    }
+    #[test]
+    fn provably_read_only_ignores_what_the_connection_adds() {
+        let c = json!({"type":"ssh","extraCommands":["systemctl restart nginx"]});
+        assert!(provably_readonly(&c, "systemctl status nginx"));
+        assert!(!provably_readonly(&c, "systemctl restart nginx"));
+        let open = json!({"type":"ssh","sshUnrestricted":true});
+        assert!(provably_readonly(&open, "ls"));
+        assert!(!provably_readonly(&open, "rm x"));
     }
 }
 
@@ -5018,9 +4929,9 @@ mod default_view_args_tests {
         }
     }
     #[test]
-    fn custom_allowlists_are_prefix_only_by_design() {
-        let custom = json!({"type":"ssh","readonly":false,"sshPolicy":"allowlist","commandAllowlist":["git branch"]});
-        assert!(check(&custom, "git branch -D feature").is_ok());
+    fn extra_commands_are_prefix_only_by_design() {
+        let extra = json!({"type":"ssh","extraCommands":["git branch"]});
+        assert!(check(&extra, "git branch -D feature").is_ok());
     }
 }
 
@@ -5029,7 +4940,7 @@ mod approval_path_tests {
     use super::*;
     #[test]
     fn readonly_detection_and_explicit_paths_are_conservative() {
-        let c = json!({"type":"ssh","readonly":false,"deniedPaths":["/secrets"]});
+        let c = json!({"type":"ssh","sshUnrestricted":true,"deniedPaths":["/secrets"]});
         for cmd in [
             "cat /secrets/key",
             "cat /x/../secrets/key",
@@ -5042,7 +4953,13 @@ mod approval_path_tests {
         }
         assert!(check(&c, "cat /secrets-old/key").is_ok());
         assert!(check(&c, "echo 'unclosed").is_err());
-        assert!(check(&json!({"type":"ssh","readonly":false}), "echo 'unclosed").is_ok());
+        assert!(
+            check(
+                &json!({"type":"ssh","sshUnrestricted":true}),
+                "echo 'unclosed"
+            )
+            .is_ok()
+        );
         assert!(provably_readonly(&c, "ls /tmp"));
         assert!(!provably_readonly(&c, "rm /tmp/x"));
         let db = json!({"type":"sqlite","readonly":false});
@@ -5080,7 +4997,7 @@ mod mode_following_sudo {
 
     #[test]
     fn sudo_follows_the_command_mode_and_never_widens_it() {
-        let view = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly","allowSudo":true});
+        let view = json!({"type":"ssh","readonly":true,"allowSudo":true});
         // Root-only logs and service state are the point of the switch.
         for ok in [
             "sudo tail -n 50 /var/log/messages",
@@ -5128,7 +5045,7 @@ mod mode_following_sudo {
         assert!(check(&view, "cat /etc/nginx/ssl/site.key").is_err());
         assert!(check(&view, "cat /etc/nginx/nginx.conf").is_ok());
         // Without the switch a restricted connection refuses sudo outright.
-        let plain = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly"});
+        let plain = json!({"type":"ssh","readonly":true});
         assert!(check(&plain, "sudo tail /var/log/messages").is_err());
     }
 
@@ -5140,13 +5057,14 @@ mod mode_following_sudo {
                 .map(|(name, path)| (name.to_string(), path.to_string()))
                 .collect()
         };
-        let custom = json!({"type":"ssh","readonly":false,"sshPolicy":"allowlist","allowSudo":true,
-            "password":"saved",
-            "commandAllowlist":["systemctl restart nginx","tail","mytool","evil","grep 'a b'"]});
-        assert_eq!(
-            sudoers_programs(&custom),
-            ["systemctl", "tail", "mytool", "evil"]
-        );
+        let extra = json!({"type":"ssh","allowSudo":true,"password":"saved",
+            "extraCommands":["systemctl restart nginx","mytool","evil","grep 'a b'"]});
+        let programs = sudoers_programs(&extra);
+        // The view commands come first, then what the user added; each program once.
+        assert_eq!(programs.iter().filter(|p| *p == "systemctl").count(), 1);
+        for program in ["cat", "tail", "systemctl", "mytool", "evil"] {
+            assert!(programs.iter().any(|p| p == program), "{program}");
+        }
         let found = paths(&[
             ("systemctl", "/usr/bin/systemctl"),
             ("tail", "/usr/bin/tail"),
@@ -5154,30 +5072,26 @@ mod mode_following_sudo {
             ("mytool", "/home/deploy/bin/mytool"),
             ("evil", "/usr/bin/bash"),
         ]);
-        let rules = sudoers_rules(&custom, "deploy", &found).unwrap();
-        assert_eq!(
-            rules["rules"]
-                .as_str()
-                .unwrap()
-                .lines()
-                .skip(4)
-                .collect::<Vec<_>>(),
-            [
-                "Cmnd_Alias WARDEN_CMDS = \\",
-                "    /usr/bin/systemctl restart nginx, \\",
-                "    /usr/bin/systemctl restart nginx *, \\",
-                "    /usr/bin/tail",
-                // A saved password keeps the password requirement.
-                "deploy ALL=(root) WARDEN_CMDS",
-            ]
-        );
+        let rules = sudoers_rules(&extra, "deploy", &found).unwrap();
+        let body = rules["rules"].as_str().unwrap();
+        // A view command and an extra one sit side by side in the same alias.
+        assert!(body.contains("    /usr/bin/tail, \\\n"), "{body}");
+        assert!(body.contains("/usr/bin/systemctl status, \\\n    /usr/bin/systemctl status *"));
+        assert!(body.contains(
+            "/usr/bin/systemctl restart nginx, \\\n    /usr/bin/systemctl restart nginx *"
+        ));
+        assert!(body.contains("read-only plus extra commands"));
+        // A saved password keeps the password requirement.
+        assert!(body.ends_with("deploy ALL=(root) WARDEN_CMDS\n"));
         assert_eq!(rules["file"], "/etc/sudoers.d/warden-deploy");
-        assert_eq!(rules["missing"], json!(["mytool", "evil"]));
+        let missing = rules["missing"].as_array().unwrap();
+        assert!(missing.contains(&json!("mytool")) && missing.contains(&json!("evil")));
+        assert!(!missing.contains(&json!("tail")));
         // Quoting means something in both the probe loop and sudoers: left out, and said so.
         assert_eq!(rules["skipped"], json!(["grep 'a b'"]));
 
-        // View mode uses the built-in list; no saved password means only NOPASSWD can work.
-        let view = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly","allowSudo":true});
+        // Read-only uses the built-in list alone; no saved password means only NOPASSWD can work.
+        let view = json!({"type":"ssh","readonly":true,"allowSudo":true});
         let rules = sudoers_rules(
             &view,
             "ops.bot",
@@ -5194,60 +5108,62 @@ mod mode_following_sudo {
         // Nothing to narrow: sudo off, unrestricted mode, an account name that is not plain,
         // or no program found.
         for conn in [
-            json!({"type":"ssh","readonly":true,"sshPolicy":"readonly"}),
-            json!({"type":"ssh","readonly":false,"sshPolicy":"unrestricted","allowSudo":true}),
+            json!({"type":"ssh","readonly":true}),
+            json!({"type":"ssh","sshUnrestricted":true,"allowSudo":true}),
         ] {
             assert!(sudoers_programs(&conn).is_empty());
             assert!(sudoers_rules(&conn, "deploy", &found).is_none());
         }
-        assert!(sudoers_rules(&custom, "deploy ALL=(ALL) ALL\n#", &found).is_none());
-        assert!(sudoers_rules(&custom, "deploy", &paths(&[])).is_none());
+        assert!(sudoers_rules(&extra, "deploy ALL=(ALL) ALL\n#", &found).is_none());
+        assert!(sudoers_rules(&extra, "deploy", &paths(&[])).is_none());
     }
     #[test]
-    fn sudo_in_custom_mode_runs_only_listed_commands() {
-        let custom = json!({"type":"ssh","readonly":false,"sshPolicy":"allowlist","allowSudo":true,
-            "commandAllowlist":["systemctl restart nginx","tail"]});
-        assert!(check(&custom, "sudo systemctl restart nginx").is_ok());
-        assert!(check(&custom, "sudo tail -f /var/log/nginx/error.log").is_ok());
-        assert!(check(&custom, "sudo systemctl stop nginx").is_err());
-        assert!(check(&custom, "sudo cat /var/log/messages").is_err());
+    fn sudo_runs_view_commands_and_extra_commands_and_nothing_else() {
+        let c = json!({"type":"ssh","allowSudo":true,
+            "extraCommands":["systemctl restart nginx"]});
+        assert!(check(&c, "sudo systemctl restart nginx").is_ok());
+        assert!(check(&c, "sudo tail -f /var/log/nginx/error.log").is_ok());
+        assert!(check(&c, "sudo systemctl stop nginx").is_err());
+        assert!(check(&c, "sudo rm /var/log/messages").is_err());
         // A restart is a change: approval must still see it as one.
-        assert!(!provably_readonly(&custom, "sudo systemctl restart nginx"));
-        // The old service whitelist no longer decides once the switch is on.
-        let both = json!({"type":"ssh","readonly":false,"sshPolicy":"allowlist","allowSudo":true,
-            "commandAllowlist":["tail"],"sudoServices":[{"name":"nginx","operations":["restart"]}]});
-        assert!(check(&both, "sudo systemctl restart nginx").is_err());
-        assert!(check(&both, "sudo tail /var/log/messages").is_ok());
+        assert!(!provably_readonly(&c, "sudo systemctl restart nginx"));
+        // sudo changes who runs the command, not which arguments a view command may take.
+        assert!(check(&c, "sudo journalctl --vacuum-time=1s").is_err());
+        // Without the switch the same extra command runs, but not as root.
+        let no_sudo = json!({"type":"ssh","extraCommands":["systemctl restart nginx"]});
+        assert!(check(&no_sudo, "systemctl restart nginx").is_ok());
+        assert!(check(&no_sudo, "sudo systemctl restart nginx").is_err());
     }
 
     #[test]
     fn sudo_plan_rebuilds_restricted_commands_and_leaves_plain_ones_alone() {
         let plan = |conn: &Value, command: &str| match sudo_plan(conn, command).unwrap() {
             SudoPlan::Plain => "plain".to_string(),
-            SudoPlan::Systemctl(argv) => format!("systemctl:{}", argv.join(" ")),
             SudoPlan::Elevated(script) => format!("elevated:{script}"),
         };
-        let view = json!({"type":"ssh","readonly":true,"sshPolicy":"readonly","allowSudo":true});
+        let view = json!({"type":"ssh","readonly":true,"allowSudo":true});
         assert_eq!(
             plan(&view, "sudo  tail -n 5 /var/log/messages | grep err"),
             "elevated:sudo -n -- tail -n 5 /var/log/messages | grep err"
         );
         assert_eq!(plan(&view, "tail -n 5 /var/log/messages"), "plain");
-        let open =
-            json!({"type":"ssh","readonly":false,"sshPolicy":"unrestricted","allowSudo":true});
+        let open = json!({"type":"ssh","sshUnrestricted":true,"allowSudo":true});
         assert_eq!(
             plan(&open, "cd /srv && sudo ./deploy.sh"),
             "elevated:cd /srv && sudo ./deploy.sh"
         );
         assert_eq!(plan(&open, "echo pseudo-sudoku"), "plain");
         // Switch off: nothing is primed, the command runs as written and sudo gets no password.
-        let off = json!({"type":"ssh","readonly":false,"sshPolicy":"unrestricted"});
+        let off = json!({"type":"ssh","sshUnrestricted":true});
         assert_eq!(plan(&off, "sudo id"), "plain");
-        let legacy = json!({"type":"ssh","readonly":false,"sshPolicy":"allowlist","commandAllowlist":["ls"],
-            "sudoServices":[{"name":"nginx","operations":["restart"]}]});
+        let extra =
+            json!({"type":"ssh","allowSudo":true,"extraCommands":["systemctl restart nginx"]});
         assert_eq!(
-            plan(&legacy, "sudo systemctl restart nginx"),
-            "systemctl:systemctl restart nginx"
+            plan(
+                &extra,
+                "sudo systemctl restart nginx && tail -n 3 /var/log/nginx/error.log"
+            ),
+            "elevated:sudo -n -- systemctl restart nginx && tail -n 3 /var/log/nginx/error.log"
         );
     }
 }

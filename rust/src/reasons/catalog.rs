@@ -28,18 +28,11 @@ reasons! {
     sqlite_readonly_statements() => "A read-only connection allows only SELECT, WITH, EXPLAIN and PRAGMAs that show structure";
     readonly_statements() => "A read-only connection allows only SELECT, SHOW, DESCRIBE, EXPLAIN and WITH";
     readonly_function(name) => "A read-only connection does not allow calling {name}";
-    sudo_systemctl_shape() => "sudo is accepted only as \"sudo systemctl <action> <one service>\", with no options, extra services or other commands";
-    sudo_systemctl_verb(verb) => "sudo systemctl does not support the {verb} action";
-    sudo_unit_name() => "The service name contains unsupported characters";
-    sudo_service_not_granted() => "This service or action is not in the sudo service list of the connection";
-    sudo_systemctl_readonly() => "With read-only permission, sudo systemctl allows only actions that view state";
     sudo_not_enabled() => "sudo is not enabled on this connection; if root is needed, ask the user to turn on \"Allow sudo\" for the connection in Warden";
     sudo_shape() => "sudo is accepted only as \"sudo <command>\", without options such as -u, -i or -s";
     sudo_protected_file(path) => "Reading account passwords, sudo rules or private keys as root is not allowed ({path})";
     restricted_protected_file(path) => "A restricted connection does not allow reading private keys, keyrings, process environments or device files ({path}); if it is really needed, ask the user to log in and look themselves";
     path_denied() => "The command touches a denied path (best-effort check), so the request was refused";
-    path_outside_allowed() => "The path is outside the directories this connection allows (best-effort check), so the request was refused";
-    path_view_only() => "Only view commands are allowed in this directory (best-effort check), so the request was refused";
     clickhouse_settings() => "A ClickHouse query must not override the output format, export to a file or change settings";
     redis_blocking(name) => "{name} holds the connection open or affects the server, so it cannot be run through Warden";
     redis_cluster_subcommand(allowed, sub) => "CLUSTER allows only subcommands that view state ({allowed}), not {sub}";
@@ -192,25 +185,14 @@ reasons! {
     connection_missing() => "The connection does not exist";
     clear_secrets_shape() => "The list of credential fields to clear is not in a valid format";
     clear_secret_unknown(name) => "The field {name} cannot be cleared";
-    allowlist_shape() => "The command allowlist is not in a valid format";
-    ssh_policy_invalid() => "The SSH command policy is not valid";
     denied_paths_shape() => "The denied paths are not in a valid format";
     denied_paths_limit(limit) => "At most {limit} denied paths can be set";
     denied_path_relative() => "A denied path must be absolute";
     denied_path_root() => "The whole root directory cannot be denied";
-    sudo_services_shape() => "The sudo service list is not in a valid format";
-    config_paths_shape() => "The allowed directories are not in a valid format";
     allow_sudo_shape() => "Allow sudo can only be on or off";
-    sudo_services_limit(limit) => "At most {limit} sudo services can be set";
-    sudo_service_name(name) => "The service name is not valid: {name} (only letters, digits and _ . @ : - are allowed)";
-    sudo_service_operation(name, op, allowed) => "The action {op} of the service {name} is not supported; available: {allowed}";
-    sudo_service_no_operations(name) => "The service {name} has no allowed actions";
-    sudo_service_duplicate(name) => "The service {name} is listed more than once";
-    config_paths_limit(limit) => "At most {limit} allowed directories can be set";
-    config_path_relative() => "An allowed directory must be an absolute path";
-    config_path_root() => "An allowed directory cannot be the root directory; leave the list empty when no limit is needed";
-    config_path_access(path) => "The permission of the directory {path} must be read or read_write";
-    config_path_duplicate(path) => "The directory {path} is listed more than once";
+    ssh_unrestricted_shape() => "Unrestricted commands can only be on or off";
+    extra_commands_shape() => "The extra command list is not in a valid format";
+    extra_commands_limit(limit) => "At most {limit} extra commands can be set";
 
     // Managing Warden from the app: unlocking, tokens, permissions, settings, and the HTTP layer.
     mac_asleep() => "The Mac is asleep; wake it and unlock again";
@@ -225,7 +207,6 @@ reasons! {
     permission_changed() => "The permission has changed; refresh and try again";
     readonly_shape() => "The read-only setting is not in a valid format";
     ssh_permission_inconsistent() => "The SSH permission settings contradict each other";
-    command_list_shape() => "The command list is not in a valid format";
     permission_not_changed() => "The connection or the admin session changed, so the permission was not modified";
     name_and_type_required() => "A name and a type are required";
     connection_name_taken() => "A connection with this name already exists";
@@ -330,7 +311,6 @@ reasons! {
     mysql_tls_via_jump() => "MySQL / MariaDB with TLS cannot go through an SSH jump host yet: the driver cannot verify the server certificate inside the tunnel. Connect directly, or turn TLS off and make sure the network between the jump host and the target is trusted";
     query_timed_out() => "The query ran longer than the timeout of the connection and was stopped; narrow the query";
     result_too_large() => "The result is larger than 16 MB; narrow the query";
-    sudo_password_missing() => "This connection has no saved login password, so sudo cannot be verified; enter the password in the connection, or set up passwordless sudo on the server";
     command_timed_out(seconds) => "The command timed out ({seconds} seconds)";
     redis_tls_failed(detail) => "The Redis TLS handshake failed: {detail}";
     redis_reply_too_deep() => "The Redis reply is nested too deeply";
@@ -358,6 +338,10 @@ reasons! {
     event_ssh_trust_removed() => "Removed trust in an SSH fingerprint after verifying the master password";
     event_permissions_changed(before, after) => "Changed the connection permission: {before} → {after}";
     event_connection_enabled() => "Re-enabled the connection";
+    event_ssh_custom_list_retired(count) => "Custom command lists are no longer supported: the connection is now read-only, and its {count} listed commands are kept so they can be added back as extra commands";
+    event_ssh_empty_list_disabled() => "Custom command lists are no longer supported: this one was empty (everything refused), so the connection is now read-only and disabled";
+    event_ssh_sudo_services_retired(count) => "The sudo service list is no longer supported: its {count} services no longer apply and are kept for reference";
+    event_ssh_directories_retired(count) => "Allowed directories are no longer supported: the connection had {count} and is disabled until it has been reviewed";
     event_connection_disabled() => "Disabled the connection: the AI cannot access it for now";
     event_secret_viewed() => "Viewed a saved password";
     event_token_setup_viewed() => "Viewed the setup details of a token";

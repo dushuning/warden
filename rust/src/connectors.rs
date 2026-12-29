@@ -466,7 +466,8 @@ const PROBE_IDENTITY: &str = "id -un; id -Gn";
 const PROBE_SUDO_PASSWORDLESS: &str = "sudo -n true";
 /// Validates a password against sudo and runs no command.
 const PROBE_SUDO_PASSWORD: &str = "sudo -S -p '' -v";
-// Sized for the program-path probe: a full custom list is a few dozen short lines.
+// Sized for the program-path probe: the view commands and a full extra list are a couple of
+// hundred short lines.
 const PROBE_OUTPUT_LIMIT: usize = 16 * 1024;
 
 /// Runs one probe command on an authenticated session. Nothing from the AI reaches this
@@ -776,19 +777,7 @@ fn ssh_run(c: &Value, e: &mut Endpoint, command: &str, verify: VerifyHost) -> Re
     let password = text(c, "password");
     match policy::sudo_plan(c, command)? {
         policy::SudoPlan::Plain => channel.exec(command)?,
-        // Legacy service whitelist. The login password is forwarded only to an argv that policy
-        // rebuilt from validated words, never to the caller's text. The argv stays exactly
-        // `systemctl <verb> <unit>` so precise sudoers entries still match.
-        policy::SudoPlan::Systemctl(argv) => {
-            ensure!(!password.is_empty(), reasons::sudo_password_missing());
-            crate::log(
-                "ssh_sudo_forwarded",
-                &format!("connection={} argv={}", text(c, "name"), argv.join(" ")),
-            );
-            channel.exec(&format!("sudo -S -p '' -- {}", argv.join(" ")))?;
-            send_password(&mut channel, password)?;
-        }
-        // Mode-following sudo. The password must never reach the command itself: `cat` or
+        // The password must never reach the command itself: `cat` or
         // `grep` reading stdin would print it back to the AI. So sudo is primed in a first
         // step that only validates (`sudo -v` reads the password and runs nothing), then the
         // shell's stdin is pointed at /dev/null before the real command starts. That also

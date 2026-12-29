@@ -416,6 +416,32 @@ try {
         password: "old-secret",
         readonly: true,
       },
+      // Saved under the earlier SSH permission model: a custom command list, and allowed
+      // directories on a connection that ran anything.
+      {
+        id: "legacy-ssh-custom",
+        name: "Legacy SSH custom list",
+        type: "ssh",
+        host: "127.0.0.1",
+        port: sshPort,
+        username: "test",
+        password: "secret",
+        readonly: false,
+        sshPolicy: "allowlist",
+        commandAllowlist: ["rm", "tail"],
+      },
+      {
+        id: "legacy-ssh-fenced",
+        name: "Legacy SSH fenced",
+        type: "ssh",
+        host: "127.0.0.1",
+        port: sshPort,
+        username: "test",
+        password: "secret",
+        readonly: false,
+        sshPolicy: "unrestricted",
+        configPaths: [{ path: "/etc/nginx", access: "read_write" }],
+      },
     ],
     tokens: [
       {
@@ -464,6 +490,30 @@ try {
   await req("/api/admin/ai-clients", undefined, undefined, 401);
   await req("/api/admin/unlock", { password: "wrong" }, undefined, 400);
   session = (await req("/api/admin/unlock", { password: MASTER })).session;
+  // The unlock rewrote the two old SSH connections. Nothing they could not do before is possible
+  // now without a person looking first: the custom list is read-only, and the one that loses its
+  // directory limit is disabled.
+  const migrated = await req("/api/admin/connections");
+  const oldCustom = migrated.find((c) => c.id === "legacy-ssh-custom");
+  assert.equal(oldCustom.readonly, true);
+  assert.equal(oldCustom.disabled ?? false, false);
+  assert.deepEqual(oldCustom.sshRetired, { commands: ["rm", "tail"] });
+  const oldFenced = migrated.find((c) => c.id === "legacy-ssh-fenced");
+  assert.equal(oldFenced.sshUnrestricted, true);
+  assert.equal(oldFenced.disabled, true);
+  assert.deepEqual(oldFenced.sshRetired, {
+    configPaths: [{ path: "/etc/nginx", access: "read_write" }],
+  });
+  for (const c of [oldCustom, oldFenced])
+    for (const field of ["sshPolicy", "commandAllowlist", "sudoServices", "configPaths"])
+      assert.equal(c[field] ?? null, null, `${c.id} ${field}`);
+  const migrationRecords = (
+    await req("/api/admin/audit?actor=admin&q=" + encodeURIComponent("no longer supported"))
+  ).items.filter((r) => r.action === "connection_migrated");
+  assert.equal(migrationRecords.length, 2);
+  assert(migrationRecords.every((r) => r.status === "ok" && r.summary?.code));
+  for (const c of [oldCustom, oldFenced])
+    await req("/api/admin/connections/" + c.id, undefined, undefined, 200, "DELETE");
   const legacy = (await req("/api/admin/connections"))[0];
   assert.equal(legacy.hasPassword, true);
   assert.equal(legacy.password, undefined);
@@ -1087,36 +1137,43 @@ try {
   ])
     await refused(command);
 
-  const custom = await save({
+  // Extra commands are added on top of the view commands; they never replace them.
+  const extra = await save({
     ...s,
     id: undefined,
-    name: "SSH custom policy",
+    name: "SSH extra commands",
     password: "secret",
-    readonly: false,
-    sshPolicy: "allowlist",
-    commandAllowlist: ["curl", "apt list"],
+    extraCommands: ["curl", " apt list ", "curl"],
   });
-  assert.equal(custom.sshPolicy, "allowlist");
-  assert.equal(custom.readonly, false);
-  assert.equal(
-    (
-      await ai("ssh_exec", {
-        connection: custom.name,
-        command: "curl https://example.com",
-      })
-    ).code,
-    0,
+  assert.deepEqual(extra.extraCommands, ["curl", "apt list"]);
+  // Not a setting of its own for SSH: it follows from the access fields.
+  assert.equal(extra.readonly, false);
+  const describedExtra = (await ai("list_connections")).find(
+    (c) => c.name === extra.name,
   );
+  assert.equal(describedExtra.readonly, false);
+  for (const listed of ["ls", "curl", "apt list"])
+    assert(describedExtra.allowedCommands.includes(listed), listed);
+  for (const command of ["curl https://example.com", "ls /etc/nginx"])
+    assert.equal(
+      (await ai("ssh_exec", { connection: extra.name, command })).code,
+      0,
+      command,
+    );
+  // A view command keeps its argument rules next to the extra ones.
+  for (const command of ["apt install anything", "sort -o /tmp/out /etc/hosts"])
+    await ai(
+      "ssh_exec",
+      { connection: extra.name, command },
+      token,
+      "policy_denied",
+    );
+  const viewOnly = await save({ ...extra, extraCommands: [] });
+  assert.equal(viewOnly.readonly, true);
+  assert.equal(viewOnly.extraCommands ?? null, null);
   await ai(
     "ssh_exec",
-    { connection: custom.name, command: "apt install anything" },
-    token,
-    "policy_denied",
-  );
-  await save({ ...custom, commandAllowlist: [] });
-  await ai(
-    "ssh_exec",
-    { connection: custom.name, command: "ls" },
+    { connection: extra.name, command: "curl https://example.com" },
     token,
     "policy_denied",
   );
@@ -1189,8 +1246,7 @@ try {
     ...s,
     id: undefined,
     name: "SSH nonzero fixture",
-    readonly: false,
-    sshPolicy: "unrestricted",
+    sshUnrestricted: true,
     password: "secret",
   });
   assert.equal(
@@ -1263,87 +1319,49 @@ try {
     token,
     400,
   );
-  // sudo: the password reaches only the rebuilt systemctl argv, and nothing else is forwarded.
-  const sudoSsh = await save({
+  // Fields of the earlier permission model are not taken back: a caller that still sends them
+  // gets a read-only connection, not what the fields used to mean.
+  const retiredFields = await save({
     ...s,
     id: undefined,
-    name: "SSH sudo fixture",
-    readonly: false,
-    sshPolicy: "allowlist",
-    commandAllowlist: ["ls"],
+    name: "SSH retired fields",
     password: "secret",
-    sudoServices: [
-      { name: "mms", operations: ["restart", "status", "status"] },
-    ],
-    configPaths: [{ path: "/etc/nginx/../nginx/", access: "read" }],
+    readonly: false,
+    sshPolicy: "unrestricted",
+    commandAllowlist: ["rm"],
+    sudoServices: [{ name: "mms", operations: ["restart"] }],
+    configPaths: [{ path: "/etc/nginx", access: "read_write" }],
   });
-  assert.deepEqual(sudoSsh.sudoServices, [
-    { name: "mms", operations: ["restart", "status"] },
-  ]);
-  assert.deepEqual(sudoSsh.configPaths, [
-    { path: "/etc/nginx", access: "read" },
-  ]);
-  const describedSudo = (await ai("list_connections")).find(
-    (c) => c.name === sudoSsh.name,
-  );
-  assert.deepEqual(describedSudo.sudoServices, sudoSsh.sudoServices);
-  assert.deepEqual(describedSudo.allowedPaths, sudoSsh.configPaths);
-  const sudoResult = await ai("ssh_exec", {
-    connection: sudoSsh.name,
-    command: "sudo  systemctl restart 'mms.service'",
-  });
-  assert.equal(sudoResult.code, 0);
-  assert(!JSON.stringify(sudoResult).includes("secret"));
-  assert.deepEqual(sudoSeen, [
-    {
-      command: "sudo -S -p '' -- systemctl restart mms.service",
-      stdin: "secret\n",
-    },
-  ]);
-  for (const command of [
-    "sudo systemctl stop mms.service",
-    "sudo systemctl restart mms.service ; cat",
-    "sudo systemctl restart mms.service sshd.service",
-    "sudo cat /etc/shadow",
-    "ls /etc/hosts",
-  ])
+  assert.equal(retiredFields.readonly, true);
+  for (const field of ["sshPolicy", "commandAllowlist", "sudoServices", "configPaths"])
+    assert.equal(retiredFields[field] ?? null, null, field);
+  for (const command of ["rm /tmp/x", "sudo systemctl restart mms.service"])
     await ai(
       "ssh_exec",
-      { connection: sudoSsh.name, command },
+      { connection: retiredFields.name, command },
       token,
       "policy_denied",
     );
-  assert.equal(
-    (await ai("ssh_exec", { connection: sudoSsh.name, command: "ls /etc/nginx" }))
-      .code,
-    0,
-  );
-  assert.equal(sudoSeen.length, 1);
+  assert.equal(sudoSeen.length, 0);
   for (const invalid of [
-    { sudoServices: [{ name: "mms;id", operations: ["restart"] }] },
-    { sudoServices: [{ name: "mms", operations: ["edit"] }] },
-    { sudoServices: [{ name: "mms", operations: [] }] },
-    { configPaths: [{ path: "etc/nginx", access: "read" }] },
-    { configPaths: [{ path: "/etc/nginx", access: "write" }] },
+    { extraCommands: "rm" },
+    { extraCommands: [1] },
+    { extraCommands: ["a\nb"] },
+    { sshUnrestricted: "yes" },
   ])
     await req(
       "/api/admin/connections",
-      { ...sudoSsh, ...invalid },
+      { ...retiredFields, ...invalid },
       token,
       400,
     );
-  const cleared = await save({ ...sudoSsh, sudoServices: [], configPaths: [] });
-  assert.equal(cleared.sudoServices ?? null, null);
-  assert.equal(cleared.configPaths ?? null, null);
-  // Mode-following sudo: the password meets only `sudo -v`; the allowed command runs after stdin
+  // sudo: the password meets only `sudo -v`; the allowed command runs after stdin
   // is pointed at /dev/null, so a command that reads stdin can never print the password back.
   const SUDO_PRIME = "sudo -S -p '' -v || exit 1; exec </dev/null; ";
   const rootView = await save({
     ...s,
     id: undefined,
     name: "SSH root view fixture",
-    readonly: true,
-    sshPolicy: "readonly",
     password: "secret",
     allowSudo: true,
   });
@@ -2543,8 +2561,8 @@ try {
   // Shortcut patches never overwrite credentials/address and reject stale permission snapshots.
   const snapshot = (c) => ({
     readonly: !!c.readonly,
-    sshPolicy: c.sshPolicy ?? null,
-    commandAllowlist: c.commandAllowlist ?? null,
+    sshUnrestricted: !!c.sshUnrestricted,
+    extraCommands: c.extraCommands ?? [],
   });
   const shortcut = await save({
     name: "Shortcut permission fixture",
@@ -2639,38 +2657,45 @@ try {
     port: sshPort,
     username: "test",
     password: "secret",
-    readonly: true,
-    sshPolicy: "readonly",
   });
-  const shortcutCustom = await req(
+  assert.equal(shortcutSsh.readonly, true);
+  const shortcutExtra = await req(
     "/api/admin/connections/" + shortcutSsh.id + "/permissions",
     {
       expected: snapshot(shortcutSsh),
       readonly: false,
-      sshPolicy: "allowlist",
-      commandAllowlist: ["git status", "curl"],
+      extraCommands: ["git status", "curl"],
     },
   );
-  assert.deepEqual(shortcutCustom.commandAllowlist, ["git status", "curl"]);
+  assert.deepEqual(shortcutExtra.extraCommands, ["git status", "curl"]);
+  assert.equal(shortcutExtra.readonly, false);
   const unrestrictedShortcut = await req(
     "/api/admin/connections/" + shortcutSsh.id + "/permissions",
     {
-      expected: snapshot(shortcutCustom),
+      expected: snapshot(shortcutExtra),
       readonly: false,
-      sshPolicy: "unrestricted",
+      sshUnrestricted: true,
     },
   );
-
-  await req(
+  assert.equal(unrestrictedShortcut.sshUnrestricted, true);
+  // What the caller calls it and what the fields add up to must agree.
+  for (const contradiction of [
+    { readonly: true, sshUnrestricted: true },
+    { readonly: true, extraCommands: ["rm"] },
+    { readonly: false },
+  ])
+    await req(
+      "/api/admin/connections/" + shortcutSsh.id + "/permissions",
+      { expected: snapshot(unrestrictedShortcut), ...contradiction },
+      token,
+      400,
+    );
+  const backToReadonly = await req(
     "/api/admin/connections/" + shortcutSsh.id + "/permissions",
-    {
-      expected: snapshot(unrestrictedShortcut),
-      readonly: true,
-      sshPolicy: "unrestricted",
-    },
-    token,
-    400,
+    { expected: snapshot(unrestrictedShortcut), readonly: true },
   );
+  assert.equal(backToReadonly.readonly, true);
+  assert.equal(backToReadonly.sshUnrestricted ?? null, null);
   assert(
     (
       await req(
