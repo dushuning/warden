@@ -243,10 +243,6 @@ export const auditMessages = {
   allEnvironments: "All environments",
   detailEnvironment: "Environment",
   filters: "Filters",
-  // Shortcuts above the list while no filter is set
-  quickDenied: "Denied only",
-  quickErrors: "Errors only",
-  quickWrites: "Writes only",
   // The two buttons in the detail panel that step to the neighbouring record (names for screen readers)
   previousEntry: "Previous entry",
   nextEntry: "Next entry",

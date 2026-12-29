@@ -2,9 +2,9 @@
 
 ## 1.3.1
 
-修正 1.3.0 里两处排版：令牌页每个令牌后面的一长排权限标签，改为只标它此刻最高的一档权限；审计页每行开头单独一列的“成功”去掉，命令回到行首。审计详情的侧边面板现在点空白处就能收回。
+修正 1.3.0 里几处排版：令牌页每个令牌后面的一长排权限标签，改为只标它此刻最高的一档权限；审计页每行开头单独一列的“成功”去掉，命令回到行首；列表上方三个“只看…”按钮去掉（筛选面板里本来就有）。审计详情的侧边面板现在点空白处就能收回。
 
-Fixes two layout problems in 1.3.0: the long row of permission tags after each token is replaced by a single tag showing the highest access it has right now, and the separate result column at the start of each audit row is gone, so commands start at the left edge again. The audit detail panel now closes when you click outside it.
+Fixes a few layout problems in 1.3.0: the long row of permission tags after each token is replaced by a single tag showing the highest access it has right now, and the separate result column at the start of each audit row is gone, so commands start at the left edge again; the three shortcut buttons above the audit list are removed (the Filters panel already has them). The audit detail panel now closes when you click outside it.
 
 ### 令牌页：一排标签改为一个“最高权限”标签
 
@@ -14,6 +14,7 @@ Fixes two layout problems in 1.3.0: the long row of permission tags after each t
 ### 审计页：结果回到第二行，侧边面板点空白处收回
 
 - 1.3.0 把结果单独放成每行开头的一列，绝大多数记录是“成功”，这一列灰字只是把命令挤离了行首。现在结果回到第二行开头：成功是灰字，拒绝、失败、结果未知是带色的标签。
+- 列表上方的“只看拒绝 / 只看失败 / 只看写操作”三个按钮去掉：筛选面板里的“结果”和“操作类型”就是同样的筛选，有未读拒绝时页面顶部也已有“只看拒绝”，三个按钮只是多占一行。
 - 详情面板以外的空白处点一下就收回面板。在面板里拖选文字、松手时滑到面板外不算。表单类的弹窗仍然不能点背景关闭，免得丢掉没保存的修改。
 
 验证：类型检查通过，界面测试 207 项通过；用临时测试网关灌入多环境的仿真数据（9 条连接、3 个令牌、十来条审计），在浏览器里实际看过这两页和面板的收回。

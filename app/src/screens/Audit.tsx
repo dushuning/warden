@@ -364,19 +364,7 @@ export function Audit() {
         ) : null
       }
       {() =>
-        !chips().length && items().length ? (
-          <View class="flex-row items-center gap-2">
-            {(["denied", "error"] as const).map((value) => (
-              <Button variant="secondary" size="sm" onPress={() => filter(status)(value)}>
-                {value === "denied" ? m.quickDenied : m.quickErrors}
-              </Button>
-            ))}
-            <Button variant="secondary" size="sm" onPress={() => {
-              operation.set("write");
-              void load(1);
-            }}>{m.quickWrites}</Button>
-          </View>
-        ) : chips().length ? (
+        chips().length ? (
           <View class="flex-row flex-wrap items-center gap-1.5">
             {chips().map((chip) => (
               <Chip

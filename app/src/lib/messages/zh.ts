@@ -222,10 +222,6 @@ export const auditMessages = {
   detailEnvironment: "环境",
   // 筛选收在标题栏的面板里；生效的条件在列表上方逐个列出
   filters: "筛选",
-  // 没有任何筛选时列表上方的快捷入口
-  quickDenied: "只看拒绝",
-  quickErrors: "只看失败",
-  quickWrites: "只看写操作",
   // 详情面板里翻到相邻记录的两个按钮（读屏用的名字）
   previousEntry: "上一条",
   nextEntry: "下一条",
