@@ -225,6 +225,7 @@ export function Connections() {
                             {m.accessDetail(item.token.name, [
                               ...(item.viaAllConnections ? [m.accessViaAll] : []),
                               ...(item.narrowed ? [m.accessNarrowed] : []),
+                              ...(item.restricted ? [m.accessRestricted] : []),
                             ])}
                           </Text>
                         ))}

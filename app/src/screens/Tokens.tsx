@@ -1,4 +1,4 @@
-import { Show } from "solid-js";
+import { createMemo, Show } from "solid-js";
 import { AccessSummary } from "./tokens/AccessSummary";
 // AI 令牌页：签发、验证主密码后再次接入、限定连接范围与吊销。
 import { Text, View } from "../ui/View";
@@ -18,6 +18,7 @@ import { copyText } from "../lib/clipboard";
 import { formatTime, recentTime } from "../lib/format";
 import { accessLineText, accessLines, isWideAccess, tokenUsable } from "../lib/permissions";
 import { mcpAddCommand } from "../lib/gateway";
+import { hasAccessRules } from "../lib/sqlRules";
 import {
   connections,
   page,
@@ -35,6 +36,7 @@ import { Field, Input } from "../ui/Input";
 import { PendingText } from "../ui/PendingText";
 import { SearchInput } from "../ui/SearchInput";
 import { matchesConnection } from "./connections/shared";
+import { AccessRulesInputs, RULES_NOTE_CLASS } from "./connections/AccessRulesSection";
 import { Page } from "../ui/Page";
 import { ListEmpty, ListRow, ListSection } from "../ui/List";
 import { Tooltip } from "../ui/Tooltip";
@@ -161,6 +163,12 @@ export function Tokens() {
     selected,
     scopeQuery,
     modes,
+    rulesText,
+    showTokenRules,
+    rulesTarget,
+    ruleCandidates,
+    tokenRules,
+    setRulesText,
     busy,
     editTarget,
     renewTarget,
@@ -298,6 +306,16 @@ export function Tokens() {
                 </Text>
               </>
             ) : null}
+            {Object.values(t.connectionRules ?? {}).some(hasAccessRules) ? (
+              <>
+                <Text class="text-xs text-muted-foreground">·</Text>
+                <Text class="text-xs text-muted-foreground">
+                  {ui.restrictedScope(
+                    Object.values(t.connectionRules ?? {}).filter(hasAccessRules).length,
+                  )}
+                </Text>
+              </>
+            ) : null}
             {() => {
               const e = t.revoked ? null : expiryLabel(t, expiryNow()) ?? {
                 text: m.permanent, className: "text-muted-foreground",
@@ -352,6 +370,58 @@ export function Tokens() {
       </Text>
     );
   };
+  // 正在填哪条连接的限制：选过的那条不在范围里了（取消勾选、换了范围）就落到第一条。
+  // 只取 id 并缓存，下面的输入框只在换连接时重建，敲字和勾选别的连接都不动它。
+  const rulesTargetId = createMemo(() => {
+    const candidates = ruleCandidates();
+    return (candidates.find((c) => c.id === rulesTarget()) ?? candidates[0])?.id ?? null;
+  });
+  // 令牌自己的表和列限制：连接再多也只占一个下拉框加两段文本，不随连接数变长
+  const tokenRulesEditor = () => (
+    <View class="gap-2">
+      <Disclosure
+        title={ui.tokenRulesTitle}
+        hint={
+          Object.keys(tokenRules()).length
+            ? ui.tokenRulesActive(Object.keys(tokenRules()).length)
+            : ui.tokenRulesHint
+        }
+        open={showTokenRules()}
+        disabled={busy()}
+        onToggle={() => showTokenRules.update((v) => !v)}
+      />
+      {() => {
+        if (!showTokenRules()) return null;
+        const id = rulesTargetId();
+        if (!id) return <Text class={RULES_NOTE_CLASS}>{ui.tokenRulesNone}</Text>;
+        return (
+          <View class="gap-3 pl-6">
+            <Field label={ui.tokenRulesConnectionLabel}>
+              <Select
+                required
+                items={ruleCandidates().map((c) => ({
+                  value: c.id,
+                  title: c.id in tokenRules() ? ui.tokenRulesSet(c.name) : c.name,
+                }))}
+                value={id}
+                disabled={busy()}
+                onChange={(value) => rulesTarget.set(value)}
+                placeholder={ui.tokenRulesConnectionLabel}
+                widthClass="w-full"
+              />
+            </Field>
+            <AccessRulesInputs
+              tables={rulesText()[id]?.tables ?? ""}
+              columns={rulesText()[id]?.columns ?? ""}
+              disabled={busy()}
+              onChange={(tables, columns) => setRulesText(id, tables, columns)}
+            />
+            <Text class={RULES_NOTE_CLASS}>{ui.tokenRulesNote}</Text>
+          </View>
+        );
+      }}
+    </View>
+  );
   // 连接范围勾选：签发第 2 步和编辑范围共用
   const scopePicker = () => (
     <Field label={m.scopeLabel} hint={all() ? ui.allScopeHint : ui.scopeHint}>
@@ -416,10 +486,15 @@ export function Tokens() {
           );
         }}
       </View>
+      {tokenRulesEditor()}
       {/* 最终权限 = 连接权限 × 令牌收紧，签发前把每条连接实际能做什么列出来 */}
       {() => {
         const lines = accessLines(
-          { connections: all() ? null : selected(), connectionModes: modes() },
+          {
+            connections: all() ? null : selected(),
+            connectionModes: modes(),
+            connectionRules: tokenRules(),
+          },
           connections(),
         );
         return (

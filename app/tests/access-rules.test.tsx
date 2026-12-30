@@ -1,14 +1,18 @@
-// 表和列限制：文本解析、令牌页摘要，以及连接表单里的填写、拦截和放宽确认。
-import { render } from "@solidjs/testing-library";
+// 表和列限制：文本解析、令牌页摘要，连接表单里的填写、拦截和放宽确认，以及令牌自己另加的限制。
+import { fireEvent, render, screen } from "@solidjs/testing-library";
 import { beforeEach, expect, test } from "vitest";
-import type { Connection, TypeInfo } from "../src/lib/api";
-import { accessLineText, accessLines } from "../src/lib/permissions";
+import type { Connection, Token, TypeInfo } from "../src/lib/api";
+import { accessLineText, accessLines, tokensWithAccess } from "../src/lib/permissions";
 import { formatDeniedColumns, parseAccessRules } from "../src/lib/sqlRules";
 import { connections, tokens, types } from "../src/lib/store";
 import { Connections } from "../src/screens/Connections";
+import { Tokens } from "../src/screens/Tokens";
 import { type Call, gateway, ok } from "./fakeGateway";
 import {
   byLabel,
+  chooseMenuItem,
+  chooseOption,
+  clearField,
   desktop,
   hasLabel,
   hasText,
@@ -137,4 +141,108 @@ test("SSH 连接没有这一项", () => {
   mount([{ ...db, id: "s", name: "服务器", type: "ssh", port: 22 }]);
   pressLabel("编辑 服务器");
   expect(hasLabel(SECTION)).toBe(false);
+});
+
+// —— 令牌自己的表和列限制：叠加在连接的限制之上 ——
+const TOKEN_SECTION = "这个令牌额外的表和列限制";
+const RULES_CONNECTION = "连接";
+const reports: Connection = { ...db, id: "reports", name: "报表库" };
+const server: Connection = { ...db, id: "s", name: "服务器", type: "ssh", port: 22 };
+const agent: Token = { id: "t1", name: "助手", prefix: "wd_abcd", createdAt: CREATED, connections: null };
+const scopeSaves = () =>
+  gateway.calls.filter((call) => call.method === "POST" && call.path === "/api/admin/tokens/t1/scope");
+function mountTokens(rows: Connection[], token: Token) {
+  types.set(typeList);
+  connections.set(rows);
+  tokens.set([token]);
+  gateway.handler = (call: Call) =>
+    call.method === "POST" && call.path.endsWith("/scope") ? ok({ ok: true }) : undefined;
+  const view = render(() => <Tokens />);
+  pressLabel("操作 助手");
+  chooseMenuItem("编辑范围…");
+  return view;
+}
+
+test("摘要把连接禁的和令牌另禁的分开说；连接页的提示标出带限制的令牌", () => {
+  const scope = {
+    connections: null,
+    connectionRules: { db: { deniedTables: ["audit_log"], deniedColumns: [{ table: "users", columns: ["email"] }] } },
+  };
+  const text = accessLineText(accessLines(scope, [ruled])[0]);
+  expect(text).toContain("1 张表、2 列不可读");
+  expect(text).toContain("这个令牌另禁 1 张表、1 列");
+  expect(accessLineText(accessLines({ connections: null }, [ruled])[0])).not.toContain("另禁");
+  const [access] = tokensWithAccess(ruled, [{ ...agent, connectionRules: scope.connectionRules }]);
+  expect(access.restricted).toBe(true);
+  // 存着空名单不算有限制
+  expect(tokensWithAccess(ruled, [{ ...agent, connectionRules: { db: { deniedTables: [] } } }])[0].restricted).toBe(false);
+});
+
+test("令牌的范围弹窗里默认收起；逐条连接填写，输入框不被重建，随范围一起保存", async () => {
+  mountTokens([db, reports, server], agent);
+  expect(hasLabel(TABLES)).toBe(false);
+  pressLabel(TOKEN_SECTION);
+  const tables = byLabel(TABLES);
+  typeInto(TABLES, "payment_cards");
+  typeInto(TABLES, "\nsecrets");
+  expect(byLabel(TABLES)).toBe(tables);
+  // 摘要随填写更新
+  expect(hasText("订单库：只读；这个令牌另禁 2 张表")).toBe(true);
+  // 换一条连接：各填各的，回来时原文还在；SSH 连接不在可选项里
+  chooseOption(RULES_CONNECTION, "报表库");
+  expect(valueOf(TABLES)).toBe("");
+  typeInto(COLUMNS, "users.phone");
+  fireEvent.click(byLabel(RULES_CONNECTION));
+  const options = screen.getAllByRole("option").map((node) => node.textContent?.replace("✓", ""));
+  expect(options).toEqual(["订单库（已设置）", "报表库（已设置）"]);
+  fireEvent.mouseDown(screen.getAllByRole("option")[0]);
+  expect(valueOf(TABLES)).toBe("payment_cards\nsecrets");
+  pressText("保存");
+  await waitFor(() => expect(scopeSaves().length).toBe(1));
+  expect((scopeSaves()[0].body as Record<string, unknown>).connectionRules).toEqual({
+    db: { deniedTables: ["payment_cards", "secrets"], deniedColumns: [] },
+    reports: { deniedTables: [], deniedColumns: [{ table: "users", columns: ["phone"] }] },
+  });
+  await waitFor(() => expect(hasText("2 个连接另有表列限制")).toBe(true));
+});
+
+test("已有限制的令牌编辑时直接展开；写错的行拦住保存并指出是哪条连接的哪一行", async () => {
+  mountTokens([db, reports], {
+    ...agent,
+    connectionRules: { reports: { deniedColumns: [{ table: "users", columns: ["phone"] }] } },
+  });
+  // 停在带限制的那条连接上，而不是列表里的第一条
+  expect(valueOf(COLUMNS)).toBe("users.phone");
+  typeInto(COLUMNS, "\nemail");
+  pressText("保存");
+  await waitFor(() =>
+    expect(hasText("报表库：「email」无效：请写成 表名.列名，不带库名、引号或空格。")).toBe(true),
+  );
+  expect(scopeSaves().length).toBe(0);
+  expect(valueOf(COLUMNS)).toBe("users.phone\nemail");
+});
+
+test("移出范围的连接不再带着限制保存；清空名单等于取消", async () => {
+  mountTokens([db, reports], {
+    ...agent,
+    connections: ["db", "reports"],
+    connectionRules: {
+      db: { deniedTables: ["payment_cards"] },
+      reports: { deniedTables: ["audit_log"] },
+    },
+  });
+  pressLabel("报表库");
+  clearField(TABLES);
+  pressText("保存");
+  await waitFor(() => expect(scopeSaves().length).toBe(1));
+  const body = scopeSaves()[0].body as Record<string, unknown>;
+  expect(body.connections).toEqual(["db"]);
+  expect(body.connectionRules).toEqual({});
+});
+
+test("范围里没有支持的数据库时说明原因，不给空的输入框", () => {
+  mountTokens([server], agent);
+  pressLabel(TOKEN_SECTION);
+  expect(hasText("所选连接里没有可以设置表和列限制的数据库。")).toBe(true);
+  expect(hasLabel(TABLES)).toBe(false);
 });

@@ -410,7 +410,14 @@ export interface Token {
   /** 允许访问的连接 id；null 表示全部 */
   connections?: string[] | null;
   connectionModes?: Record<string, "readonly">;
+  /** 令牌自己额外禁止的表和列，按连接 id；只能在连接的限制之上再加 */
+  connectionRules?: TokenRules;
 }
+
+/** 一份表和列的禁止名单：连接上存一份；令牌可以按连接 id 各存一份，叠加在连接的那份之上 */
+export type AccessRules = Pick<ConnectionInput, "deniedTables" | "deniedColumns">;
+/** 令牌自己的限制，按连接 id */
+export type TokenRules = Record<string, AccessRules>;
 
 /** 不加密的网关偏好：网关锁定时也要能读到（启动时清理审计、自动锁定）。 */
 export type AutoLock = "never" | "sleep" | "screen";
@@ -729,12 +736,14 @@ export const admin = {
     expiresInDays: number | null = null,
     connectionModes: Record<string, "readonly"> = {},
     expiresAt?: string,
+    connectionRules: TokenRules = {},
   ) =>
     api<IssuedToken>("POST", "/api/admin/tokens", {
       name,
       connections,
       expiresInDays,
       connectionModes,
+      connectionRules,
       expiresAt,
     }),
   /** 续期 / 修改有效期：从现在起算；null 为永久。令牌原文不变 */
@@ -773,10 +782,12 @@ export const admin = {
     id: string,
     connections: TokenScope,
     connectionModes: Record<string, "readonly"> = {},
+    connectionRules: TokenRules = {},
   ) =>
     api("POST", `/api/admin/tokens/${id}/scope`, {
       connections,
       connectionModes,
+      connectionRules,
     }),
   revealToken: (id: string, password: string) =>
     api<{ token: string }>("POST", `/api/admin/tokens/${id}/reveal`, {

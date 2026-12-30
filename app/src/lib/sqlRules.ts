@@ -1,9 +1,12 @@
 // 表和列限制的文本解析：表单里是两段多行文本，网关要的是结构化的名单。
 // 只做拆分和就地提示，不丢弃写错的行——丢掉等于悄悄少保护一张表；最终校验在网关。
-import { type ConnectionInput, type ConnectionType } from "./api";
+import { type AccessRules, type ConnectionInput, type ConnectionType } from "./api";
 import { connectionMessages as m } from "./messages";
 
 export type ColumnRule = NonNullable<ConnectionInput["deniedColumns"]>[number];
+
+export const hasAccessRules = (rules: AccessRules | null | undefined) =>
+  !!rules?.deniedTables?.length || !!rules?.deniedColumns?.length;
 
 /** 支持表和列限制的连接类型，与网关 `catalog::sql` 一致 */
 const SQL_TYPES: ConnectionType[] = ["mysql", "mariadb", "postgres", "sqlite", "clickhouse"];

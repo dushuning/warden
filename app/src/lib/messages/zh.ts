@@ -21,6 +21,17 @@ export const uiMessages = {
     { value: "production", title: "生产" },
   ],
   narrowedScope: (count: number) => `${count} 个连接仅只读`,
+  restrictedScope: (count: number) => `${count} 个连接另有表列限制`,
+  // 令牌自己的表和列限制：叠加在连接的限制之上
+  tokenRulesTitle: "这个令牌额外的表和列限制",
+  tokenRulesHint: "可选：在连接的限制之上再多禁一些",
+  tokenRulesActive: (count: number) => `${count} 条连接`,
+  tokenRulesConnectionLabel: "连接",
+  tokenRulesSet: (name: string) => `${name}（已设置）`,
+  tokenRulesNone: "所选连接里没有可以设置表和列限制的数据库。",
+  tokenRulesNote:
+    "只对这个令牌生效，与连接自己的限制叠加：任何一边禁止的，这个令牌都读不到。连接上已经禁止的，在这里解除不了。",
+  tokenRulesProblem: (name: string, problem: string) => `${name}：${problem}`,
   allScopeHint: "全部连接包含以后新增的连接；未单独收紧的连接跟随连接权限。",
   permissionLabel: "访问权限",
   permissionItems: [
@@ -38,6 +49,8 @@ export const uiMessages = {
   accessSudoRoot: "；可加 sudo 以 root 身份执行",
   accessDenied: (tables: number, columns: number) =>
     `；${[tables ? `${tables} 张表` : "", columns ? `${columns} 列` : ""].filter(Boolean).join("、")}不可读`,
+  accessDeniedByToken: (tables: number, columns: number) =>
+    `；这个令牌另禁 ${[tables ? `${tables} 张表` : "", columns ? `${columns} 列` : ""].filter(Boolean).join("、")}`,
   accessSshUnrestricted: "不限制",
   // 令牌行上的权限标签：地方小，不写条数
   accessSshExtraTag: "额外命令",
@@ -578,6 +591,7 @@ testShort: "测试",
   lastUsedBy: (client: string, time: string) => `最近一次：${client}，${time}`,
   accessViaAll: "全部连接",
   accessNarrowed: "收紧为只读",
+  accessRestricted: "另有表列限制",
   accessDetail: (name: string, notes: string[]) =>
     notes.length ? `${name}（${notes.join("，")}）` : name,
   deleteAction: "删除…",

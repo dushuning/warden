@@ -9,8 +9,44 @@ import { DANGER_TEXT, WARNING_TEXT } from "../../ui/theme";
 import { type ConnectionsModel } from "./model";
 import { Slot } from "../../ui/View";
 
-const NOTE = "text-xs leading-5 text-muted-foreground";
+export const RULES_NOTE_CLASS = "text-xs leading-5 text-muted-foreground";
+const NOTE = RULES_NOTE_CLASS;
 const RULES_INPUT_CLASS = "h-20 font-mono text-xs";
+
+/** 两段名单的输入框。连接表单和令牌的范围弹窗填的是同一种东西，所以共用。 */
+export function AccessRulesInputs(props: {
+  tables: string;
+  columns: string;
+  disabled: boolean;
+  onChange: (tables: string, columns: string) => void;
+}) {
+  return (
+    <>
+      <Field label={m.rulesTablesLabel} hint={m.rulesTablesHint}>
+        <Input
+          label={m.rulesTablesLabel}
+          multiline
+          disabled={props.disabled}
+          placeholder={m.rulesTablesPlaceholder}
+          value={props.tables}
+          onChange={(value) => props.onChange(value, props.columns)}
+          class={RULES_INPUT_CLASS}
+        />
+      </Field>
+      <Field label={m.rulesColumnsLabel} hint={m.rulesColumnsHint}>
+        <Input
+          label={m.rulesColumnsLabel}
+          multiline
+          disabled={props.disabled}
+          placeholder={m.rulesColumnsPlaceholder}
+          value={props.columns}
+          onChange={(value) => props.onChange(props.tables, value)}
+          class={RULES_INPUT_CLASS}
+        />
+      </Field>
+    </>
+  );
+}
 
 /** 表和列限制分区。 */
 export function AccessRulesSection(props: { model: ConnectionsModel }) {
@@ -49,32 +85,12 @@ export function AccessRulesSection(props: { model: ConnectionsModel }) {
             {() =>
               showAccessRules() ? (
                 <View class="gap-3">
-                  <Field label={m.rulesTablesLabel} hint={m.rulesTablesHint}>
-                    <Input
-                      label={m.rulesTablesLabel}
-                      multiline
-                      disabled={pending()}
-                      placeholder={m.rulesTablesPlaceholder}
-                      value={deniedTablesText()}
-                      onChange={(value) =>
-                        setAccessRules(value, deniedColumnsText())
-                      }
-                      class={RULES_INPUT_CLASS}
-                    />
-                  </Field>
-                  <Field label={m.rulesColumnsLabel} hint={m.rulesColumnsHint}>
-                    <Input
-                      label={m.rulesColumnsLabel}
-                      multiline
-                      disabled={pending()}
-                      placeholder={m.rulesColumnsPlaceholder}
-                      value={deniedColumnsText()}
-                      onChange={(value) =>
-                        setAccessRules(deniedTablesText(), value)
-                      }
-                      class={RULES_INPUT_CLASS}
-                    />
-                  </Field>
+                  <AccessRulesInputs
+                    tables={deniedTablesText()}
+                    columns={deniedColumnsText()}
+                    disabled={pending()}
+                    onChange={setAccessRules}
+                  />
                   {() =>
                     attempted() && accessRules().problem ? (
                       <Text class={`text-xs leading-5 ${DANGER_TEXT}`}>

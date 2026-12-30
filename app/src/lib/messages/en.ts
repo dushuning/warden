@@ -43,6 +43,18 @@ export const uiMessages = {
     { value: "production", title: "Production" },
   ],
   narrowedScope: (count: number) => `${plural(count, "connection")} read-only`,
+  restrictedScope: (count: number) =>
+    `${plural(count, "connection")} with extra table and column restrictions`,
+  // The token's own table and column restrictions, on top of the connection's
+  tokenRulesTitle: "Extra table and column restrictions for this token",
+  tokenRulesHint: "Optional: deny more than the connection already does",
+  tokenRulesActive: (count: number) => plural(count, "connection"),
+  tokenRulesConnectionLabel: "Connection",
+  tokenRulesSet: (name: string) => `${name} (set)`,
+  tokenRulesNone: "None of the selected connections is a database that supports table and column restrictions.",
+  tokenRulesNote:
+    "Applies to this token only and adds to the connection's own restrictions: what either side denies, this token cannot read. What the connection denies cannot be lifted here.",
+  tokenRulesProblem: (name: string, problem: string) => `${name}: ${problem}`,
   allScopeHint:
     "All connections includes connections added later. Connections not narrowed individually follow the connection's permission.",
   permissionLabel: "Access",
@@ -60,6 +72,8 @@ export const uiMessages = {
   accessSudoRoot: "; can run with sudo as root",
   accessDenied: (tables: number, columns: number) =>
     `; ${[tables ? plural(tables, "table") : "", columns ? plural(columns, "column") : ""].filter(Boolean).join(", ")} not readable`,
+  accessDeniedByToken: (tables: number, columns: number) =>
+    `; this token also denies ${[tables ? plural(tables, "table") : "", columns ? plural(columns, "column") : ""].filter(Boolean).join(", ")}`,
   accessSshUnrestricted: "Unrestricted",
   // The permission tags on a token row: space is tight, so no count
   accessSshExtraTag: "Extra commands",
@@ -593,6 +607,7 @@ export const connectionMessages = {
   lastUsedBy: (client: string, time: string) => `Last used by ${client}, ${time}`,
   accessViaAll: "All connections",
   accessNarrowed: "Narrowed to read-only",
+  accessRestricted: "Extra table and column restrictions",
   accessDetail: (name: string, notes: string[]) =>
     notes.length ? `${name} (${notes.join(", ")})` : name,
   deleteAction: "Delete…",

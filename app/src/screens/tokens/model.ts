@@ -9,8 +9,16 @@ import {
   type IssuedToken,
   type Token,
   type TokenActivity,
+  type TokenRules,
   type TokenScope,
 } from "../../lib/api";
+import {
+  formatDeniedColumns,
+  formatDeniedTables,
+  hasAccessRules,
+  parseAccessRules,
+  supportsAccessRules,
+} from "../../lib/sqlRules";
 import {
   tokenMessages as m,
   workflowMessages as w,
@@ -186,8 +194,36 @@ export function createTokensModel() {
   // 授权范围里按名称、地址、类型找连接
   const scopeQuery = signal("");
   const modes = signal<Record<string, "readonly">>({});
+  // 令牌自己的表和列限制：每条连接两段原文（和连接表单一样保留原文，写错的行不丢）。
+  // 取消勾选的连接原文还留着，重新勾上不用再填；发给网关的只有仍在范围内的。
+  const rulesText = signal<Record<string, { tables: string; columns: string }>>({});
+  const showTokenRules = signal(false);
+  const rulesTarget = signal<string | null>(null);
+  /** 范围内、类型支持这项限制的连接 */
+  const ruleCandidates = () =>
+    connections().filter(
+      (c) => supportsAccessRules(c.type) && (all() || selected().includes(c.id)),
+    );
+  const parsedRules = () =>
+    ruleCandidates().map((connection) => {
+      const text = rulesText()[connection.id];
+      return { connection, parsed: parseAccessRules(text?.tables ?? "", text?.columns ?? "") };
+    });
+  const tokenRules = (): TokenRules =>
+    Object.fromEntries(
+      parsedRules()
+        .filter(({ parsed }) => hasAccessRules(parsed))
+        .map(({ connection, parsed }) => [
+          connection.id,
+          { deniedTables: parsed.deniedTables, deniedColumns: parsed.deniedColumns },
+        ]),
+    );
+  const setRulesText = (id: string, tables: string, columns: string) => {
+    actionError.set("");
+    rulesText.update((all) => ({ ...all, [id]: { tables, columns } }));
+  };
   const scopeState = () =>
-    JSON.stringify({ connections: scope(), modes: modes() });
+    JSON.stringify({ connections: scope(), modes: modes(), rules: rulesText() });
   const busy = signal(false);
   // 编辑已有令牌的范围
   const editTarget = signal<Token | null>(null);
@@ -219,6 +255,21 @@ export function createTokensModel() {
     all.set(t ? t.connections == null : false);
     selected.set(t?.connections ?? []);
     modes.set(t?.connectionModes ?? {});
+    rulesText.set(
+      Object.fromEntries(
+        Object.entries(t?.connectionRules ?? {}).map(([id, rules]) => [
+          id,
+          {
+            tables: formatDeniedTables(rules.deniedTables),
+            columns: formatDeniedColumns(rules.deniedColumns),
+          },
+        ]),
+      ),
+    );
+    // 已有限制时直接展开并停在第一条带限制的连接上，否则收起
+    const ruled = ruleCandidates().find((c) => hasAccessRules(t?.connectionRules?.[c.id]));
+    showTokenRules.set(!!ruled);
+    rulesTarget.set(ruled?.id ?? null);
     originalScope = scopeState();
     actionError.set("");
   }
@@ -296,6 +347,14 @@ export function createTokensModel() {
       actionError.set(ui.selectScope);
       return false;
     }
+    // 写错的行不能悄悄丢掉（那等于少保护一张表）：停在出错的那条连接上，让人看见
+    const broken = parsedRules().find(({ parsed }) => parsed.problem);
+    if (broken) {
+      showTokenRules.set(true);
+      rulesTarget.set(broken.connection.id);
+      actionError.set(ui.tokenRulesProblem(broken.connection.name, broken.parsed.problem!));
+      return false;
+    }
     return true;
   }
 
@@ -313,6 +372,7 @@ export function createTokensModel() {
         validity.days,
         modes(),
         validity.at,
+        tokenRules(),
       );
       console.log("[tokens] 已签发", created.name);
       // Never put the newly issued secret in the global list.
@@ -345,13 +405,19 @@ export function createTokensModel() {
     actionError.set("");
     busy.set(true);
     const nextScope = scope();
+    const nextRules = tokenRules();
     try {
-      await admin.setTokenScope(t.id, nextScope, modes());
+      await admin.setTokenScope(t.id, nextScope, modes(), nextRules);
       // 服务端确认后更新当前授权，刷新请求失败不能让界面继续展示旧范围。
       tokens.update((items) =>
         items.map((item) =>
           item.id === t.id
-            ? { ...item, connections: nextScope, connectionModes: modes() }
+            ? {
+                ...item,
+                connections: nextScope,
+                connectionModes: modes(),
+                connectionRules: nextRules,
+              }
             : item,
         ),
       );
@@ -523,6 +589,12 @@ export function createTokensModel() {
     selected,
     scopeQuery,
     modes,
+    rulesText,
+    showTokenRules,
+    rulesTarget,
+    ruleCandidates,
+    tokenRules,
+    setRulesText,
     scopeState,
     busy,
     editTarget,

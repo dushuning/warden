@@ -1,7 +1,7 @@
 // 令牌最终能做什么 = 连接自身的权限 × 令牌对该连接的收紧。两处弹窗和列表都要说同一句话，所以放一处。
-import { isGuardedEnvironment, type Connection, type Token } from "./api";
+import { isGuardedEnvironment, type AccessRules, type Connection, type Token } from "./api";
 import { uiMessages as ui } from "./messages";
-import { deniedColumnCount } from "./sqlRules";
+import { deniedColumnCount, hasAccessRules } from "./sqlRules";
 
 export type AccessLevel = "readonly" | "writable" | "sshExtra" | "sshUnrestricted";
 
@@ -15,6 +15,8 @@ export interface TokenAccess {
   viaAllConnections: boolean;
   /** 令牌把这条连接收紧成了只读 */
   narrowed: boolean;
+  /** 令牌在这条连接上另有自己的表和列限制 */
+  restricted: boolean;
 }
 
 /** 哪些还能用的令牌可以访问这条连接；连接页用它回答“这条连接交给了谁” */
@@ -25,6 +27,7 @@ export const tokensWithAccess = (c: Connection, tokens: Token[]): TokenAccess[] 
       token,
       viaAllConnections: token.connections == null,
       narrowed: token.connectionModes?.[c.id] === "readonly",
+      restricted: hasAccessRules(token.connectionRules?.[c.id]),
     }));
 
 /** 一条连接在某个令牌下的实际访问级别；mode 是令牌对它的收紧（只能收紧为只读） */
@@ -53,11 +56,13 @@ export interface AccessLine {
   level: AccessLevel;
   /** 生产环境单独标出来，摘要里最该被看见 */
   production: boolean;
+  /** 令牌在连接的限制之上另加的名单；连接类型不支持时即使存着也不算 */
+  tokenRules?: AccessRules;
 }
 
 /** 按令牌范围（null = 全部）和收紧，给出每条可访问连接的最终级别；生产库排前面 */
 export function accessLines(
-  scope: Pick<Token, "connections" | "connectionModes">,
+  scope: Pick<Token, "connections" | "connectionModes" | "connectionRules">,
   all: Connection[],
 ): AccessLine[] {
   const allowed =
@@ -69,6 +74,7 @@ export function accessLines(
       connection: c,
       level: effectiveAccess(c, scope.connectionModes?.[c.id]),
       production: isGuardedEnvironment(c.environment),
+      tokenRules: scope.connectionRules?.[c.id],
     }))
     .sort(
       (a, b) =>
@@ -90,5 +96,10 @@ export function accessLineText(line: AccessLine): string {
   const deniedColumns = deniedColumnCount(line.connection.deniedColumns);
   const denied =
     deniedTables || deniedColumns ? ui.accessDenied(deniedTables, deniedColumns) : "";
-  return base + sudo + denied;
+  // 令牌自己加的单独说：两边各禁了什么，要在这一行里分得清
+  const tokenTables = line.tokenRules?.deniedTables?.length ?? 0;
+  const tokenColumns = deniedColumnCount(line.tokenRules?.deniedColumns);
+  const deniedByToken =
+    tokenTables || tokenColumns ? ui.accessDeniedByToken(tokenTables, tokenColumns) : "";
+  return base + sudo + denied + deniedByToken;
 }
