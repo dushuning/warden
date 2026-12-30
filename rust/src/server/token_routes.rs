@@ -27,7 +27,7 @@ pub(super) fn dispatch(
             // 有效期：不传为永久；界面提供 30 / 90 天。
             let expires_at = expires_at(&body)?;
             let token = format!("wd_{}", crate::random_token());
-            let item = json!({"id":uuid::Uuid::new_v4().to_string(),"name":body["name"],"prefix":&token[..7],"hash":crate::hash_token(&token),"secret":token,"createdAt":now(),"expiresAt":expires_at,"revoked":false,"connections":normalize_scope(&body,&s)?,"connectionModes":normalize_modes(&body,&s)?});
+            let item = json!({"id":uuid::Uuid::new_v4().to_string(),"name":body["name"],"prefix":&token[..7],"hash":crate::hash_token(&token),"secret":token,"createdAt":now(),"expiresAt":expires_at,"revoked":false,"connections":normalize_scope(&body,&s)?,"connectionModes":normalize_modes(&body,&s)?,TOKEN_RULES_FIELD:normalize_rules(&body,&s)?});
             let mut data = s.vault.data.clone();
             data["tokens"].as_array_mut().unwrap().push(item.clone());
             s.vault.commit(data)?;
@@ -190,6 +190,14 @@ pub(super) fn dispatch(
             } else {
                 Value::Null
             };
+            let rules = if *action == "scope" {
+                normalize_rules(&body, &s)?
+            } else {
+                Value::Null
+            };
+            // Lifting a restriction widens what the AI can read, so it gets its own audit line
+            // instead of hiding inside "scope changed"; tokens saved before this field count as empty.
+            let mut rules_changed = false;
             let mut data = s.vault.data.clone();
             let item = data["tokens"]
                 .as_array_mut()
@@ -200,9 +208,19 @@ pub(super) fn dispatch(
             if *action == "scope" {
                 item["connections"] = scope;
                 item["connectionModes"] = modes;
+                rules_changed = item[TOKEN_RULES_FIELD]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default()
+                    != rules.as_object().cloned().unwrap_or_default();
+                item[TOKEN_RULES_FIELD] = rules;
             } else {
                 item["revoked"] = json!(true);
             }
+            let rules_event = rules_changed.then(|| match token_rules_size(item) {
+                0 => reasons::event_token_rules_none(text(item, "name")),
+                count => reasons::event_token_rules_some(text(item, "name"), count),
+            });
             let name = text(item, "name");
             let what = if *action != "scope" {
                 reasons::event_token_revoked(name)
@@ -225,6 +243,9 @@ pub(super) fn dispatch(
                 &Value::Null,
                 what,
             );
+            if let Some(what) = rules_event {
+                admin_record(&audit, "token_rules_changed", &Value::Null, what);
+            }
             crate::log(
                 if *action == "scope" {
                     "token_scope_changed"

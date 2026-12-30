@@ -566,6 +566,21 @@
     "template": "This connection denies reading the column {table}.{column} (the name must not appear in statements that involve {table}; other columns can be queried as usual)"
   },
   {
+    "code": "rules_table_denied_by_token",
+    "params": [
+      "table"
+    ],
+    "template": "This token is denied access to the table {table} on this connection (the name must not appear in the statement)"
+  },
+  {
+    "code": "rules_column_denied_by_token",
+    "params": [
+      "table",
+      "column"
+    ],
+    "template": "This token is denied reading the column {table}.{column} on this connection (the name must not appear in statements that involve {table}; other columns can be queried as usual)"
+  },
+  {
     "code": "rules_word_denied",
     "params": [
       "word"
@@ -1925,6 +1940,21 @@
       "fields"
     ],
     "template": "Changed the access rules: {fields}"
+  },
+  {
+    "code": "event_token_rules_some",
+    "params": [
+      "name",
+      "count"
+    ],
+    "template": "Changed the table and column restrictions of the token \"{name}\": now on {count} connections"
+  },
+  {
+    "code": "event_token_rules_none",
+    "params": [
+      "name"
+    ],
+    "template": "Removed the table and column restrictions of the token \"{name}\""
   },
   {
     "code": "event_connection_deleted",

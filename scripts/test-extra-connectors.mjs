@@ -585,6 +585,115 @@ try {
     sql: "DELETE FROM items WHERE name='absent'",
   });
   token = full;
+  // A token's own table and column restrictions: added to the connection's, visible to the AI,
+  // named as the token's in the refusal, and gone again when the token drops them.
+  await save("sqlite", {
+    ...sqlite,
+    name: "sqlite",
+    deniedTables: ["items"],
+  });
+  await request("/api/admin/tokens/" + narrow.id + "/scope", {
+    connections: [sqlite.id],
+    connectionRules: {
+      [sqlite.id]: {
+        deniedTables: [],
+        deniedColumns: [{ table: "accounts", columns: ["note"] }],
+      },
+      "no-such-connection": { deniedTables: ["x"] },
+    },
+  });
+  const tokenRuled = (await request("/api/admin/tokens")).find(
+    (t) => t.id === narrow.id,
+  );
+  assert.deepEqual(tokenRuled.connectionRules, {
+    [sqlite.id]: {
+      deniedTables: null,
+      deniedColumns: [{ table: "accounts", columns: ["note"] }],
+    },
+  });
+  token = narrow.token;
+  const both = (await ai("list_connections"))[0];
+  assert.deepEqual(both.deniedTables, ["items"]);
+  assert.deepEqual(both.deniedColumns, ["accounts.note"]);
+  const byToken = await ai(
+    "sqlite_query",
+    { connection: "sqlite", sql: "SELECT note FROM accounts" },
+    "policy_denied",
+  );
+  assert.match(JSON.stringify(byToken), /This token is denied/);
+  const byConnection = await ai(
+    "sqlite_query",
+    { connection: "sqlite", sql: "SELECT * FROM items" },
+    "policy_denied",
+  );
+  assert.match(JSON.stringify(byConnection), /This connection denies/);
+  assert.equal(
+    (await ai("check_policy", { connection: "sqlite", sql: "SELECT note FROM accounts" }))
+      .allowed,
+    false,
+  );
+  const starred = await ai("sqlite_query", {
+    connection: "sqlite",
+    sql: "SELECT * FROM accounts",
+  });
+  assert.equal(starred.rows[0].note, "******");
+  assert.deepEqual(starred.maskedColumns, ["note"]);
+  // Another token on the same connection is held only to what the connection denies.
+  token = full;
+  assert.equal(
+    (
+      await ai("sqlite_query", {
+        connection: "sqlite",
+        sql: "SELECT note FROM accounts",
+      })
+    ).rows[0].note,
+    "plain",
+  );
+  await ai(
+    "sqlite_query",
+    { connection: "sqlite", sql: "SELECT * FROM items" },
+    "policy_denied",
+  );
+  for (const bad of [
+    { [sqlite.id]: { deniedTables: ["main.items"] } },
+    { [sqlite.id]: { deniedColumns: [{ table: "accounts", columns: [] }] } },
+    { [sqlite.id]: ["items"] },
+    ["items"],
+  ])
+    await request(
+      "/api/admin/tokens/" + narrow.id + "/scope",
+      { connections: [sqlite.id], connectionRules: bad },
+      400,
+    );
+  await request("/api/admin/tokens/" + narrow.id + "/scope", {
+    connections: [sqlite.id],
+  });
+  token = narrow.token;
+  assert.equal(
+    (
+      await ai("sqlite_query", {
+        connection: "sqlite",
+        sql: "SELECT note FROM accounts",
+      })
+    ).rows[0].note,
+    "plain",
+  );
+  // The connection's own restriction is not the token's to lift.
+  await ai(
+    "sqlite_query",
+    { connection: "sqlite", sql: "SELECT * FROM items" },
+    "policy_denied",
+  );
+  token = full;
+  const ruleEvents = (
+    await request("/api/admin/audit?limit=100&offset=0")
+  ).items.filter((e) => e.action === "token_rules_changed");
+  assert.equal(ruleEvents.length, 2);
+  await save("sqlite", {
+    ...sqlite,
+    name: "sqlite",
+    deniedTables: [],
+  });
   // Response caps must not change the SQL itself or allow malformed-limit writes to execute.
   const many =
     "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<250) SELECT x FROM n";
@@ -793,6 +902,7 @@ try {
   await request("/api/admin/tokens/" + narrow.id + "/scope", {
     connections: [prod.id],
     connectionModes: { [prod.id]: "readonly" },
+    connectionRules: { [prod.id]: { deniedTables: ["payments"] } },
   });
   const deleted = await fetch(BASE + "/api/admin/connections/" + prod.id, {
     method: "DELETE",
@@ -807,6 +917,7 @@ try {
   );
   assert.deepEqual(cleaned.connections, []);
   assert.deepEqual(cleaned.connectionModes, {});
+  assert.deepEqual(cleaned.connectionRules, {});
   const audit = await request("/api/admin/audit?limit=100&offset=0");
   assert(
     audit.items.some(

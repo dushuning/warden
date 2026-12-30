@@ -22,6 +22,12 @@ use std::sync::LazyLock;
 
 pub const DENIED_TABLES: &str = "deniedTables";
 pub const DENIED_COLUMNS: &str = "deniedColumns";
+/// Where a token's own restrictions travel inside the connection as that token sees it. They sit
+/// beside the connection's lists instead of being folded into them so that a refusal can say
+/// which side asked for it; a person looking at the connection would otherwise not find the name.
+/// Never stored on a connection: `with_token_rules` sets or clears them on every use.
+const TOKEN_DENIED_TABLES: &str = "_tokenDeniedTables";
+const TOKEN_DENIED_COLUMNS: &str = "_tokenDeniedColumns";
 pub const MAX_DENIED_TABLES: usize = 200;
 pub const MAX_COLUMN_RULE_TABLES: usize = 200;
 pub const MAX_COLUMNS_PER_TABLE: usize = 100;
@@ -107,31 +113,40 @@ const COUNT: &str = "count";
 static UNICODE_ESCAPE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r#"(?i)\bu&\s*["']"#).unwrap());
 
+struct TableRule {
+    table: String,
+    by_token: bool,
+}
 struct ColumnRule {
     table: String,
     columns: Vec<String>,
+    by_token: bool,
 }
-/// Lower-cased view of what the connection stores: every supported database either folds
-/// unquoted identifiers or compares them without case, so one case is the conservative choice.
+/// Lower-cased view of what the connection stores, followed by what the token adds: every
+/// supported database either folds unquoted identifiers or compares them without case, so one
+/// case is the conservative choice. The two sides are only ever added together, which is what
+/// makes a token unable to lift anything the connection denies.
 struct Rules {
-    tables: Vec<String>,
+    tables: Vec<TableRule>,
     columns: Vec<ColumnRule>,
 }
 impl Rules {
     fn of(conn: &Value) -> Self {
         let lower = |v: &Value| v.as_str().map(str::to_lowercase);
-        Rules {
-            tables: conn[DENIED_TABLES]
+        let tables = |field: &str, by_token: bool| {
+            conn[field]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(lower)
-                .collect(),
-            columns: conn[DENIED_COLUMNS]
+                .map(move |table| TableRule { table, by_token })
+        };
+        let columns = |field: &str, by_token: bool| {
+            conn[field]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|entry| ColumnRule {
+                .map(move |entry| ColumnRule {
                     table: text(entry, "table").to_lowercase(),
                     columns: entry["columns"]
                         .as_array()
@@ -139,13 +154,39 @@ impl Rules {
                         .flatten()
                         .filter_map(lower)
                         .collect(),
+                    by_token,
                 })
+        };
+        Rules {
+            tables: tables(DENIED_TABLES, false)
+                .chain(tables(TOKEN_DENIED_TABLES, true))
+                .collect(),
+            columns: columns(DENIED_COLUMNS, false)
+                .chain(columns(TOKEN_DENIED_COLUMNS, true))
                 .collect(),
         }
     }
     fn is_empty(&self) -> bool {
         self.tables.is_empty() && self.columns.is_empty()
     }
+}
+/// The connection as a token with its own restrictions sees it. `extra` is that token's entry for
+/// this connection (already through `normalize`), or null.
+pub fn with_token_rules(mut conn: Value, extra: &Value) -> Value {
+    for (carried, stored) in [
+        (TOKEN_DENIED_TABLES, DENIED_TABLES),
+        (TOKEN_DENIED_COLUMNS, DENIED_COLUMNS),
+    ] {
+        match extra[stored].as_array().filter(|items| !items.is_empty()) {
+            Some(items) => conn[carried] = json!(items),
+            None => {
+                if let Some(fields) = conn.as_object_mut() {
+                    fields.remove(carried);
+                }
+            }
+        }
+    }
+    conn
 }
 pub fn configured(conn: &Value) -> bool {
     !Rules::of(conn).is_empty()
@@ -231,7 +272,13 @@ pub fn normalize(next: &mut Value) -> Result<()> {
     Ok(())
 }
 /// What the AI is told, so it does not spend calls discovering the boundary by being refused.
+/// One list for both sides: to the AI it makes no difference who denied a name.
 pub fn describe(conn: &Value) -> (Vec<String>, Vec<String>) {
+    fn add(list: &mut Vec<String>, name: String) {
+        if !list.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
+            list.push(name);
+        }
+    }
     let names = |v: &Value| -> Vec<String> {
         v.as_array()
             .into_iter()
@@ -240,18 +287,21 @@ pub fn describe(conn: &Value) -> (Vec<String>, Vec<String>) {
             .map(str::to_string)
             .collect()
     };
-    let columns = conn[DENIED_COLUMNS]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|entry| {
-            let table = text(entry, "table").to_string();
-            names(&entry["columns"])
-                .into_iter()
-                .map(move |column| format!("{table}.{column}"))
-        })
-        .collect();
-    (names(&conn[DENIED_TABLES]), columns)
+    let (mut tables, mut columns) = (Vec::new(), Vec::new());
+    for field in [DENIED_TABLES, TOKEN_DENIED_TABLES] {
+        for table in names(&conn[field]) {
+            add(&mut tables, table);
+        }
+    }
+    for field in [DENIED_COLUMNS, TOKEN_DENIED_COLUMNS] {
+        for entry in conn[field].as_array().into_iter().flatten() {
+            let table = text(entry, "table");
+            for column in names(&entry["columns"]) {
+                add(&mut columns, format!("{table}.{column}"));
+            }
+        }
+    }
+    (tables, columns)
 }
 /// Every name the statement could be using as an identifier, lower-cased, plus the statement with
 /// quotes and comments removed. Two readers are combined because each misses what the other sees:
@@ -479,8 +529,12 @@ fn check_rules(rules: &Rules, kind: &str, command: &str) -> Result<()> {
             .any(|range| range.contains(&(c as u32))))),
         reasons::rules_confusable_name()
     );
-    if let Some(table) = rules.tables.iter().find(|table| words.contains(*table)) {
-        bail!(reasons::rules_table_denied(table));
+    if let Some(rule) = rules.tables.iter().find(|rule| words.contains(&rule.table)) {
+        bail!(if rule.by_token {
+            reasons::rules_table_denied_by_token(&rule.table)
+        } else {
+            reasons::rules_table_denied(&rule.table)
+        });
     }
     let restricted: Vec<&ColumnRule> = rules
         .columns
@@ -489,7 +543,11 @@ fn check_rules(rules: &Rules, kind: &str, command: &str) -> Result<()> {
         .collect();
     for rule in &restricted {
         if let Some(column) = rule.columns.iter().find(|column| words.contains(*column)) {
-            bail!(reasons::rules_column_denied(&rule.table, column));
+            bail!(if rule.by_token {
+                reasons::rules_column_denied_by_token(&rule.table, column)
+            } else {
+                reasons::rules_column_denied(&rule.table, column)
+            });
         }
     }
     if let Some(word) = BYPASS_WORDS.iter().find(|word| words.contains(**word)) {

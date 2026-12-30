@@ -101,6 +101,8 @@ reasons! {
     rules_confusable_name() => "A connection with table or column restrictions does not accept names with diacritics or full-width letters (the database may treat them as plain letters)";
     rules_table_denied(table) => "This connection denies access to the table {table} (the name must not appear in the statement)";
     rules_column_denied(table, column) => "This connection denies reading the column {table}.{column} (the name must not appear in statements that involve {table}; other columns can be queried as usual)";
+    rules_table_denied_by_token(table) => "This token is denied access to the table {table} on this connection (the name must not appear in the statement)";
+    rules_column_denied_by_token(table, column) => "This token is denied reading the column {table}.{column} on this connection (the name must not appear in statements that involve {table}; other columns can be queried as usual)";
     rules_word_denied(word) => "A connection with table or column restrictions does not allow {word} (it can read data around the restrictions)";
     rules_double_dash() => "A connection with table or column restrictions requires a space after -- (a comment), or consecutive minus signs written as a - -b";
     rules_unparsed(detail) => "This connection has table or column restrictions and this SQL could not be parsed, so it was refused: {detail}";
@@ -358,6 +360,8 @@ reasons! {
     event_connection_created_readonly() => "Added a connection (read-only)";
     event_connection_created_writable() => "Added a connection (writable)";
     event_rules_changed(fields) => "Changed the access rules: {fields}";
+    event_token_rules_some(name, count) => "Changed the table and column restrictions of the token \"{name}\": now on {count} connections";
+    event_token_rules_none(name) => "Removed the table and column restrictions of the token \"{name}\"";
     event_connection_deleted() => "Deleted the connection";
     event_token_issued_some(name, count) => "Issued the token \"{name}\" for {count} connections";
     event_token_issued_all(name) => "Issued the token \"{name}\" for all connections, including future ones";

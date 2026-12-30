@@ -22,6 +22,7 @@ pub(super) fn execute(
                         && usable(x)
                         && x["connections"] == t["connections"]
                         && x["connectionModes"] == t["connectionModes"]
+                        && x[TOKEN_RULES_FIELD] == t[TOKEN_RULES_FIELD]
                 })
             });
         if !live {

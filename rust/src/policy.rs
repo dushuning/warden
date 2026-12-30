@@ -1353,7 +1353,7 @@ pub fn denial_hint(effective: &Value, content: &str) -> String {
             "This connection denies some paths (see deniedPaths from list_connections). Use a path that is not under them.".to_string()
         }
     } else if crate::catalog::sql(kind) && crate::sql_rules::check(effective, content).is_err() {
-        "This connection restricts access to some tables or columns (see deniedTables / deniedColumns from list_connections). A denied table must not appear in the statement; a denied column must not appear in statements that involve its table, and other columns can be queried as usual. For whole rows, use SELECT * in the outermost query, where denied columns come back as ******; in subqueries, CTEs and UNIONs list the columns by name.".to_string()
+        "This connection, or your token on it, restricts access to some tables or columns (see deniedTables / deniedColumns from list_connections). A denied table must not appear in the statement; a denied column must not appear in statements that involve its table, and other columns can be queried as usual. For whole rows, use SELECT * in the outermost query, where denied columns come back as ******; in subqueries, CTEs and UNIONs list the columns by name.".to_string()
     } else if crate::catalog::sql(kind) {
         if readonly {
             "This connection is read-only for you: only queries such as SELECT / SHOW / DESCRIBE / EXPLAIN run, one statement at a time. Writes, DDL and multiple statements are not let through; if the goal is only to look at data, rewrite it as a query.".to_string()

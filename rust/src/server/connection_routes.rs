@@ -247,6 +247,9 @@ pub(super) fn dispatch(
                 if let Some(modes) = token["connectionModes"].as_object_mut() {
                     modes.remove(*id);
                 }
+                if let Some(rules) = token[TOKEN_RULES_FIELD].as_object_mut() {
+                    rules.remove(*id);
+                }
             }
             // Only the labels: the audit line has no use for the connection's secrets.
             let removed = connections(&s)

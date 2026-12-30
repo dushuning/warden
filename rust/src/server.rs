@@ -812,8 +812,9 @@ fn list(s: &State, t: &Value) -> Result<Value> {
         }
         // Telling the AI the boundary up front costs nothing: table and column names are not the
         // secret, the rows are.
-        if crate::sql_rules::configured(c) {
-            let (tables, columns) = crate::sql_rules::describe(c);
+        // `effective` so that what this token adds on its own is listed with the rest.
+        if crate::sql_rules::configured(&effective) {
+            let (tables, columns) = crate::sql_rules::describe(&effective);
             value[crate::sql_rules::DENIED_TABLES] = json!(tables);
             value[crate::sql_rules::DENIED_COLUMNS] = json!(columns);
             value["accessRuleUsage"] = json!(if effective["readonly"] == true {
@@ -877,18 +878,63 @@ fn normalize_modes(body: &Value, s: &State) -> Result<Value> {
     }
     Ok(Value::Object(modes))
 }
-/// The connection as this token sees it. A token can only tighten, and only to read-only: for
-/// SSH that leaves the view commands and nothing the user added on top of them.
+/// A token's own table and column restrictions, per connection id. They are added to what the
+/// connection denies and can never take anything away from it.
+const TOKEN_RULES_FIELD: &str = "connectionRules";
+/// Same shape and the same checks as the lists saved on a connection, so a name that would be
+/// refused there is refused here. Entries for connections outside the token's scope are dropped,
+/// like read-only overrides; an entry that ends up empty is not stored.
+fn normalize_rules(body: &Value, s: &State) -> Result<Value> {
+    let mut rules = serde_json::Map::new();
+    if let Some(value) = body.get(TOKEN_RULES_FIELD).filter(|value| !value.is_null()) {
+        let input = value
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!(reasons::rules_shape()))?;
+        let scope = normalize_scope(body, s)?;
+        for (id, entry) in input {
+            let Some(conn) = connections(s).iter().find(|c| c["id"] == *id) else {
+                continue;
+            };
+            if !(scope.is_null() || scope.as_array().unwrap().iter().any(|v| v == id)) {
+                continue;
+            }
+            ensure!(entry.is_object(), reasons::rules_shape());
+            // The connection's type decides whether restrictions are offered at all.
+            let mut next = json!({
+                "type": conn["type"],
+                crate::sql_rules::DENIED_TABLES: entry[crate::sql_rules::DENIED_TABLES],
+                crate::sql_rules::DENIED_COLUMNS: entry[crate::sql_rules::DENIED_COLUMNS],
+            });
+            crate::sql_rules::normalize(&mut next)?;
+            if crate::sql_rules::configured(&next) {
+                next.as_object_mut().unwrap().remove("type");
+                rules.insert(id.clone(), next);
+            }
+        }
+    }
+    Ok(Value::Object(rules))
+}
+/// How many connections a token restricts on its own, for the audit line.
+fn token_rules_size(token: &Value) -> usize {
+    token[TOKEN_RULES_FIELD]
+        .as_object()
+        .map_or(0, |rules| rules.len())
+}
+/// The connection as this token sees it. A token can only tighten: to read-only (for SSH that
+/// leaves the view commands and nothing the user added on top of them), and by denying more
+/// tables and columns than the connection already does.
 fn effective_connection(t: &Value, c: &Value) -> Value {
-    if t["connectionModes"][text(c, "id")] != "readonly" {
-        return c.clone();
-    }
-    if c["type"] == "ssh" {
-        return policy::ssh_view_only(c);
-    }
-    let mut effective = c.clone();
-    effective["readonly"] = json!(true);
-    effective
+    let id = text(c, "id");
+    let narrowed = if t["connectionModes"][id] != "readonly" {
+        c.clone()
+    } else if c["type"] == "ssh" {
+        policy::ssh_view_only(c)
+    } else {
+        let mut effective = c.clone();
+        effective["readonly"] = json!(true);
+        effective
+    };
+    crate::sql_rules::with_token_rules(narrowed, &t[TOKEN_RULES_FIELD][id])
 }
 fn private_key(body: &mut Value) -> Result<()> {
     if !text(body, "privateKeyPath").is_empty() {
@@ -2821,6 +2867,67 @@ mod narrowed_grants {
             .is_err()
         );
         assert_eq!(write["readonly"], false);
+    }
+    #[test]
+    fn token_rules_add_to_the_connection_and_never_lift_it() {
+        let conn = json!({"id":"db","type":"mysql","readonly":true,
+            "deniedTables":["secrets"],
+            "deniedColumns":[{"table":"users","columns":["phone"]}]});
+        let token = json!({"connectionRules":{"db":{
+            "deniedTables":["payments"],
+            "deniedColumns":[{"table":"users","columns":["email"]}]}}});
+        let effective = effective_connection(&token, &conn);
+        let reason = |c: &Value, sql: &str| policy::check(c, sql).unwrap_err().to_string();
+        // What the token adds is refused for it and open to everyone else.
+        for sql in ["SELECT * FROM payments", "SELECT email FROM users"] {
+            assert!(policy::check(&conn, sql).is_ok(), "{sql}");
+            assert!(
+                reason(&effective, sql).contains("This token is denied"),
+                "{sql}"
+            );
+        }
+        // What the connection denies stays denied, and is reported as the connection's.
+        for sql in ["SELECT * FROM secrets", "SELECT phone FROM users"] {
+            assert!(
+                reason(&effective, sql).contains("This connection denies"),
+                "{sql}"
+            );
+        }
+        assert!(policy::check(&effective, "SELECT id, name FROM users").is_ok());
+        // A token entry that lists nothing, or one for another connection, changes nothing: there
+        // is no way to spell "allow" in it.
+        for token in [
+            json!({"connectionRules":{"db":{"deniedTables":[],"deniedColumns":null}}}),
+            json!({"connectionRules":{"other":{"deniedTables":["users"]}}}),
+            json!({}),
+        ] {
+            assert_eq!(effective_connection(&token, &conn), conn);
+        }
+        // The AI is told one merged list, without duplicates.
+        let repeated = json!({"connectionRules":{"db":{"deniedTables":["Secrets","payments"]}}});
+        let (tables, columns) = crate::sql_rules::describe(&effective_connection(&repeated, &conn));
+        assert_eq!(tables, ["secrets", "payments"]);
+        assert_eq!(columns, ["users.phone"]);
+        // Both tightenings combine: read-only from the mode, the extra table from the rules.
+        let writable = json!({"id":"db","type":"mysql","readonly":false});
+        let both = json!({"connectionModes":{"db":"readonly"},
+            "connectionRules":{"db":{"deniedTables":["payments"]}}});
+        let effective = effective_connection(&both, &writable);
+        assert!(policy::check(&effective, "DELETE FROM items").is_err());
+        assert!(policy::check(&effective, "SELECT * FROM payments").is_err());
+        assert!(policy::check(&effective, "SELECT * FROM items").is_ok());
+    }
+    #[test]
+    fn token_rules_mask_wildcard_results_like_the_connection_rules_do() {
+        let conn = json!({"id":"db","type":"mysql","readonly":true});
+        let token = json!({"connectionRules":{"db":{
+            "deniedColumns":[{"table":"users","columns":["phone"]}]}}});
+        let effective = effective_connection(&token, &conn);
+        let mut result = json!({"rows":[{"id":1,"phone":"13800000000"}]});
+        let mut masked = std::collections::BTreeSet::new();
+        crate::sql_rules::mask_denied(&effective, "SELECT * FROM users", &mut result, &mut masked);
+        assert_eq!(result["rows"][0]["phone"], policy::MASKED_VALUE);
+        assert!(masked.contains("phone"));
     }
     #[test]
     fn ssh_narrowing_leaves_the_view_commands_and_drops_the_extra_ones() {
